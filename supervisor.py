@@ -9,10 +9,12 @@ import signal
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 from threading import Event
 
-from pipeline import PHASES, Cancelled, Config, Pipeline, new_destination, python_cli
+import voices
+from pipeline import PHASES, Cancelled, Config, Pipeline, model_environment, new_destination, python_cli
 
 IDLE_SECONDS = 15 * 60
 EVENT_BATCH = 128
@@ -33,9 +35,16 @@ def _worker():
             print(json.dumps([kind, value], ensure_ascii=False), file=journal, flush=True)
 
         try:
-            pipe = Pipeline(config, lambda s: send('log', s), lambda p: send('progress', p),
-                            Event(), stage=lambda s: send('stage', s))
-            pipe.run_phase(phase, dest)
+            def stage(text):
+                send('stage', text)
+
+            if phase == 'voice_preview':
+                model_environment()
+                voices.preview(config.voice, config.speaker_id, dest, stage)
+            else:
+                pipe = Pipeline(config, lambda s: send('log', s), lambda p: send('progress', p),
+                                Event(), stage=stage)
+                pipe.run_phase(phase, dest)
         except Exception as exc:
             send('error', str(exc) or type(exc).__name__)
             raise
@@ -170,17 +179,31 @@ class VideoJob:
         self.dest = None
 
     def run(self):
+        limit = self._limit()
+        self.dest = new_destination(self.cfg.output)
+        self.log(f'Thư mục kết quả: {self.dest}')
+        self._execute(PHASES, limit)
+        return self.dest
+
+    def preview_voice(self):
+        limit = self._limit()
+        with tempfile.TemporaryDirectory(prefix='DoRa-preview-') as folder:
+            self.dest = Path(folder)
+            self._execute(('voice_preview',), limit)
+
+    def _limit(self):
         if self.stop.is_set():
             raise Cancelled('Đã yêu cầu dừng.')
         limit = float(os.environ.get('DORA_IDLE_TIMEOUT', IDLE_SECONDS))
         if not math.isfinite(limit) or limit <= 0:
             raise ValueError('DORA_IDLE_TIMEOUT phải là số giây dương hữu hạn.')
-        self.dest = new_destination(self.cfg.output)
-        self.log(f'Thư mục kết quả: {self.dest}')
+        return limit
+
+    def _execute(self, phases, limit):
         env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
         env.pop('OPENAI_API_KEY', None)
         with (self.dest / 'worker.log').open('ab') as log, (self.dest / 'progress.jsonl').open('w+b') as events:
-            for phase in PHASES:
+            for phase in phases:
                 if self.stop.is_set():
                     raise Cancelled('Đã yêu cầu dừng.')
                 env['DORA_VIDEO_CONFIG'] = json.dumps(
@@ -200,7 +223,6 @@ class VideoJob:
                     self._watch(proc, events, limit, phase)
                 finally:
                     _stop_tree(proc, job)
-        return self.dest
 
     def _watch(self, proc, events, limit, phase):
         stage = f'Khởi động {phase}'
@@ -244,6 +266,8 @@ class VideoJob:
                 if code == 0 and done and not failure:
                     return
                 detail = failure or f'Tiến trình thoát bất thường (mã {code}, 0x{code & 0xffffffff:08X}).'
+                if phase == 'voice_preview':
+                    raise RuntimeError(f'{stage} — {detail}')
                 raise RuntimeError(f'{stage} — {detail} Xem {self.dest / "worker.log"}')
             if self.stop.is_set():
                 raise Cancelled(f'Đã dừng tại bước {stage}.')
@@ -261,6 +285,8 @@ class VideoJob:
                 self.status(f'{stage} · {elapsed // 60:02d}:{elapsed % 60:02d}')
                 next_tick = now + 1
                 if now - last >= limit:
+                    if phase == 'voice_preview':
+                        raise TimeoutError(f'{stage} — đã dừng nghe thử sau {limit:g} giây không có tiến triển.')
                     raise TimeoutError(
                         f'{stage} — không có tiến triển trong {limit:g} giây. '
                         f'Đã dừng video này. Xem {self.dest / "worker.log"} và thư mục _work.'

@@ -81,6 +81,7 @@ class JobHistory(unittest.TestCase):
 
     def test_empty_quoted_source_is_rejected_before_launch(self):
         window = Mock(worker=None)
+        window._video_options = lambda: App._video_options(window)
         window.sources.get.return_value = '  ""  \n'
         window.output.get.return_value = 'ket-qua'
         with patch('app.tool') as tool, patch('app.messagebox.showerror') as show_error:
@@ -129,6 +130,8 @@ class UiResponsiveness(unittest.TestCase):
         window.output.get.return_value = 'output'
         window.music.get.return_value = 40
         window.mask.get.return_value = 0
+        window._video_options = lambda: App._video_options(window)
+        window._voice_options.return_value = dict(voice='vi_VN-vais1000-medium', speaker_id=0)
         with patch('app.tool'), patch('app.threading.Thread') as thread, patch('app.messagebox.showerror') as show:
             thread.return_value.start.side_effect = RuntimeError("can't start new thread")
             App.start(window)

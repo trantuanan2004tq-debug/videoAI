@@ -16,8 +16,9 @@ from threading import Event
 from typing import Callable
 from urllib.parse import urlparse
 
+import voices
+
 ROOT = Path(__file__).resolve().parent
-VOICE = 'vi_VN-vais1000-medium'
 DATA = Path(os.getenv('LOCALAPPDATA', str(Path.home() / '.local' / 'share'))) / 'DoRaStudio'
 
 def python_cli():
@@ -44,6 +45,11 @@ class Config:
     burn: bool = True
     music_volume: float = 0.30
     mask_percent: int = 0  # optional fixed bottom band, not OCR
+    voice: str = voices.DEFAULT_VOICE
+    speaker_id: int = 0
+
+    def __post_init__(self):
+        voices.select_voice(self.voice, self.speaker_id)
 
 @dataclass
 class Segment:
@@ -383,24 +389,11 @@ class Pipeline:
                 self.log(f'Dịch {offset+len(batch)}/{len(rows)} đoạn.')
 
     def voice_model(self):
-        self.stage('Piper · Chuẩn bị giọng nữ tiếng Việt')
-        from huggingface_hub import hf_hub_download
-        from piper import PiperVoice
-        prefix = 'vi/vi_VN/vais1000/medium/' + VOICE + '.onnx'
-        from huggingface_hub.errors import LocalEntryNotFoundError
-        def get(name):
-            try:
-                return hf_hub_download('rhasspy/piper-voices', name, revision='e929968', local_files_only=True)
-            except LocalEntryNotFoundError:
-                self.stage(f'Piper · Tải {Path(name).name}')
-                return hf_hub_download('rhasspy/piper-voices', name, revision='e929968')
-        model, config = get(prefix), get(prefix+'.json')
-        self.stage('Piper · Nạp mô hình giọng nói')
-        return PiperVoice.load(model, config_path=config)
+        return voices.load_voice(self.cfg.voice, self.cfg.speaker_id, self.stage)
 
     def synthesize(self, voice, text, path):
-        with wave.open(str(path), 'wb') as output:
-            voice.synthesize_wav(text, output)
+        self.check()
+        voices.synthesize(voice, self.cfg.speaker_id, text, path)
 
     def separate(self, audio: Path) -> Path:
         self.stage('Demucs · Tách nhạc nền trên CPU')
@@ -535,6 +528,10 @@ class Pipeline:
         self.progress(65)
         voice = self.dest / 'voice_vi.wav'
         self.dub(rows,duration,voice)
+        spec = voices.select_voice(self.cfg.voice, self.cfg.speaker_id)
+        details = dict(voice=spec.key, speaker_id=self.cfg.speaker_id, label=spec.describe(self.cfg.speaker_id),
+                       revision=voices.REVISION, output_sample_rate=RATE)
+        (self.dest / 'voice.json').write_text(json.dumps(details, ensure_ascii=False, indent=2), encoding='utf-8')
         self.stage('FFmpeg · Ghép âm thanh tiếng Việt')
         mix = self.dest / 'audio_mix.wav'
         if background:
