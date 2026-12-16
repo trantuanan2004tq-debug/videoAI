@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from threading import Event
 from types import ModuleType, SimpleNamespace
@@ -56,6 +57,18 @@ class SelectionTests(unittest.TestCase):
             self.assertTrue(api.PiperVoice.load.call_args.args[0].endswith('vi_VN-vivos-x_low.onnx'))
             pipe.synthesize(voice, 'Xin chào', Path(folder) / 'test.wav')
             api.SynthesisConfig.assert_called_once_with(speaker_id=64)
+
+    def test_punctuation_only_produces_valid_empty_wav_but_preview_reports_it(self):
+        model = Mock()
+        model.config.sample_rate = 16000
+        with tempfile.TemporaryDirectory() as directory, patch('voices._piper'), patch('voices.load_voice', return_value=model):
+            output = Path(directory) / 'silent.wav'
+            self.assertEqual(voices.synthesize(model, 0, '...', output), 0)
+            with wave.open(str(output), 'rb') as f:
+                self.assertEqual(f.getnframes(), 0)
+                self.assertEqual(f.getframerate(), 16000)
+            with self.assertRaisesRegex(RuntimeError, 'không tạo được âm thanh'):
+                voices.preview(voices.DEFAULT_VOICE, 0, Path(directory), Mock())
 
     def test_incompatible_speaker_count_is_rejected(self):
         with patch('voices._asset', return_value=Path('model')), patch('voices._piper') as api:

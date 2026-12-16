@@ -28,6 +28,8 @@ def _worker():
     phase = data.pop('phase')
     config = Config(**data)
     config.output = Path(config.output)
+    if config.cookies_file:
+        config.cookies_file = Path(config.cookies_file)
     with (dest / 'progress.jsonl').open('a', encoding='utf-8', buffering=1) as journal:
         def send(kind, value):
             if isinstance(value, str) and len(value) > 8000:
@@ -146,7 +148,10 @@ def _bytes_written(dest):
     # Count media, never retries, log spam or the UI clock.
     work = dest / '_work'
     size = 0
-    for path in [*dest.glob('*.wav'), *work.glob('*')]:
+    candidates = list(dest.glob('*.wav'))
+    if work.is_dir():
+        candidates.extend(work.rglob('*'))
+    for path in candidates:
         try:
             if path.suffix != '.log' and path.is_file():
                 size += path.stat().st_size
@@ -155,21 +160,43 @@ def _bytes_written(dest):
     return size
 
 
-def _tool_progress(path):
-    """Return the latest tqdm transfer/separation counter, ignoring elapsed time."""
+_TQDM_RE = re.compile(
+    rb'(?<![\d.])(\d{1,20}(?:\.\d{1,9})?)([kKMGT]?)/(\d{1,20}(?:\.\d{1,9})?)([kKMGT]?)\s*\['
+)
+
+
+def _scale_unit(value: bytes, unit: bytes) -> float:
+    return float(value) * 1000 ** (b'KMGT'.index(unit.upper()) + 1 if unit else 0)
+
+
+def _read_tqdm(path: Path, min_offset: int = 0) -> tuple[float, float] | None:
     try:
         with path.open('rb') as f:
-            f.seek(max(0, path.stat().st_size - 8192))
-            counters = re.findall(
-                rb'(?<![\d.])(\d{1,20}(?:\.\d{1,9})?)([kKMGT]?)/\d{1,20}(?:\.\d{1,9})?[kKMGT]?\s*\[',
-                f.read(8192),
-            )
+            file_size = path.stat().st_size
+            if file_size <= min_offset:
+                return None
+            start = max(min_offset, file_size - 8192)
+            f.seek(start)
+            counters = _TQDM_RE.findall(f.read(file_size - start))
     except OSError:
         return None
     if not counters:
         return None
-    value, unit = counters[-1]
-    return float(value) * 1000 ** (b'KMGT'.index(unit.upper()) + 1 if unit else 0)
+    value, unit, total, total_unit = counters[-1]
+    return _scale_unit(value, unit), _scale_unit(total, total_unit)
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _tool_progress(path):
+    """Return the latest tqdm transfer/separation counter, ignoring elapsed time."""
+    parsed = _read_tqdm(path)
+    return parsed[0] if parsed is not None else None
 
 
 class VideoJob:
@@ -224,12 +251,18 @@ class VideoJob:
                 finally:
                     _stop_tree(proc, job)
 
+    def _stage_log(self, stage: str) -> Path:
+        return self.dest / ('_work/process.log' if stage.startswith(('Demucs', 'yt-dlp')) else 'worker.log')
+
     def _watch(self, proc, events, limit, phase):
         stage = f'Khởi động {phase}'
         last = started = time.monotonic()
         next_tick = 0
         percent = written = 0
         counter = None
+        counter_total = None
+        log_start = _file_size(self._stage_log(stage))
+        last_log_size = log_start
         done = False
         failure = None
         while True:
@@ -246,6 +279,9 @@ class VideoJob:
                     last = started = time.monotonic()
                     next_tick = written = 0
                     counter = None
+                    counter_total = None
+                    log_start = _file_size(self._stage_log(stage))
+                    last_log_size = log_start
                 elif kind == 'log':
                     self.log(value)
                 elif kind == 'progress':
@@ -275,12 +311,22 @@ class VideoJob:
             now = time.monotonic()
             if now >= next_tick or now - last >= limit:
                 size = _bytes_written(self.dest)
-                path = self.dest / ('_work/process.log' if stage.startswith('Demucs') else 'worker.log')
-                current = _tool_progress(path)
+                path = self._stage_log(stage)
+                log_size = _file_size(path)
+                parsed = _read_tqdm(path, log_start) if log_size > log_start else None
+                current = _tool_progress(path) if (log_start == 0 or parsed is not None) else None
+                total = parsed[1] if parsed is not None else None
                 if size > written:
                     written, last = size, now
-                if current is not None and (counter is None or current > counter):
-                    counter, last = current, now
+                if current is not None:
+                    # Reset counter when a new tqdm bar with a different total begins in fresh log output.
+                    if total is not None and counter_total is not None and total != counter_total and log_size > last_log_size:
+                        counter, counter_total, last = current, total, now
+                    elif counter is None or current > counter:
+                        counter, last = current, now
+                        if total is not None:
+                            counter_total = total
+                last_log_size = max(last_log_size, log_size)
                 elapsed = int(now - started)
                 self.status(f'{stage} · {elapsed // 60:02d}:{elapsed % 60:02d}')
                 next_tick = now + 1

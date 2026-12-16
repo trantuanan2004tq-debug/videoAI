@@ -110,17 +110,18 @@ def load_voice(key: str, speaker_id: int, stage):
 def synthesize(voice, speaker_id: int, text: str, path: Path):
     settings = _piper().SynthesisConfig(speaker_id=speaker_id)
     with wave.open(str(path), 'wb') as output:
+        # A punctuation-only segment may yield no chunks. Let the timeline keep it silent.
+        output.setparams((1, 2, voice.config.sample_rate, 0, 'NONE', ''))
         voice.synthesize_wav(text, output, syn_config=settings)
-    with wave.open(str(path), 'rb') as audio:
-        if not audio.getnframes():
-            raise RuntimeError('Piper không tạo được âm thanh.')
+        return output.getnframes()
 
 
 def preview(key: str, speaker_id: int, folder: Path, stage):
     voice = load_voice(key, speaker_id, stage)
     stage('Piper · Tạo câu nghe thử')
     sample = folder / 'preview.wav'
-    synthesize(voice, speaker_id, PREVIEW_TEXT, sample)
+    if not synthesize(voice, speaker_id, PREVIEW_TEXT, sample):
+        raise RuntimeError('Piper không tạo được âm thanh nghe thử.')
     stage('Piper · Đang phát mẫu')
     try:
         import winsound

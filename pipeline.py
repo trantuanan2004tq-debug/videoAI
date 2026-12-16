@@ -43,8 +43,10 @@ class Config:
     whisper: str = 'small'
     keep_music: bool = True
     burn: bool = True
-    music_volume: float = 0.30
+    export_clean: bool = True
+    music_volume: float = 0.35
     mask_percent: int = 0  # optional fixed bottom band, not OCR
+    cookies_file: Path | None = None
     voice: str = voices.DEFAULT_VOICE
     speaker_id: int = 0
 
@@ -247,6 +249,55 @@ def _render_size(stream: dict) -> tuple[int, int]:
     return 1920, 1080
 
 
+_URL_RE = re.compile(r'https?://[^\s<>"\'`]+')
+_URL_TRAILING = '.,;:!?)]}。，！？；：\'\"»》】）'
+
+
+def extract_source(raw: str) -> str:
+    """Return a local path or extract an embedded HTTP(S) URL from share text."""
+    cleaned = raw.strip().strip('"').strip()
+    if not cleaned:
+        return ''
+    if urlparse(cleaned).scheme in ('http', 'https'):
+        return cleaned
+    try:
+        if Path(cleaned).expanduser().is_file():
+            return cleaned
+    except OSError:
+        pass
+    match = _URL_RE.search(cleaned)
+    if match:
+        candidate = match.group(0).rstrip(_URL_TRAILING)
+        if urlparse(candidate).scheme in ('http', 'https') and urlparse(candidate).netloc:
+            return candidate
+    return cleaned
+
+
+def _wav_duration(path: Path) -> float | None:
+    try:
+        with wave.open(str(path), 'rb') as wav:
+            rate = wav.getframerate()
+            return wav.getnframes() / rate if rate > 0 else 0.0
+    except (OSError, wave.Error, EOFError):
+        return None
+
+
+def _subtitle_style(tw: int, th: int, mask_percent: int) -> str:
+    """Choose libass subtitle sizing suited for portrait, square, or landscape output."""
+    # For SRT input libass defaults to PlayResY=288, so FontSize and MarginV scale with height.
+    if th > tw:
+        font_size, margin_h, default_margin_v = 12, 16, 36
+    elif th == tw:
+        font_size, margin_h, default_margin_v = 14, 20, 20
+    else:
+        font_size, margin_h, default_margin_v = 16, 24, 18
+    margin_v = max(10, round(288 * mask_percent / 100 * 0.25)) if mask_percent > 0 else default_margin_v
+    return (
+        f'FontName=Arial,FontSize={font_size},Outline=2,Shadow=0,Alignment=2,'
+        f'MarginL={margin_h},MarginR={margin_h},MarginV={margin_v}'
+    )
+
+
 def new_destination(output: Path) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     prefix = 'DoRa_' + time.strftime('%Y%m%d_%H%M%S') + '_'
@@ -311,15 +362,23 @@ class Pipeline:
         return json.loads(p.stdout)
 
     def acquire(self) -> Path:
-        source = self.cfg.source.strip()
+        source = extract_source(self.cfg.source)
         if urlparse(source).scheme in ('http', 'https'):
             self.stage('yt-dlp · Tải video')
-            self.run_command([python_cli(), '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--no-mtime',
-                              '--match-filters', '!is_live', '--socket-timeout', '30', '--retries', '3',
-                              '--fragment-retries', '3', '--newline', '--progress-delta', '5',
-                              '--ffmpeg-location', str(Path(self.ffmpeg).parent),
-                              '-f', 'bv*[height<=1920]+ba/b[height<=1920]/b', '--merge-output-format', 'mp4',
-                              '-o', str(self.work / 'source.%(ext)s'), '--', source])
+            args = [
+                python_cli(), '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--no-mtime',
+                '--match-filters', '!is_live', '--socket-timeout', '30', '--retries', '3',
+                '--fragment-retries', '3', '--newline', '--progress-delta', '5',
+                '--ffmpeg-location', str(Path(self.ffmpeg).parent),
+                '-f', 'bv*[height<=1920]+ba/b[height<=1920]/b', '--merge-output-format', 'mp4',
+            ]
+            if self.cfg.cookies_file:
+                cookies = Path(self.cfg.cookies_file).expanduser().resolve()
+                if not cookies.is_file():
+                    raise RuntimeError(f'File cookies không tồn tại: {cookies}')
+                args.extend(['--cookies', str(cookies)])
+            args.extend(['-o', str(self.work / 'source.%(ext)s'), '--', source])
+            self.run_command(args)
             candidates = [p for p in self.work.glob('source.*') if p.suffix.lower() in {'.mp4','.webm','.mkv','.mov','.flv','.m4v','.avi','.ts'}]
             if len(candidates) != 1:
                 raise RuntimeError('Cần một video tải hoàn chỉnh. Không hỗ trợ phát trực tiếp. Bạn có thể chọn tệp video trên máy.')
@@ -335,6 +394,11 @@ class Pipeline:
         try:
             model = WhisperModel(self.cfg.whisper, device='cpu', compute_type='int8', local_files_only=True)
         except (OSError, ValueError):
+            if os.environ.get('HF_HUB_OFFLINE', '').lower() in ('1', 'true', 'yes'):
+                raise RuntimeError(
+                    f'Whisper {self.cfg.whisper} chưa sẵn sàng để chạy offline. '
+                    'Kết nối Internet để tải mô hình một lần.'
+                )
             self.stage(f'Whisper {self.cfg.whisper} · Tải mô hình')
             model = WhisperModel(self.cfg.whisper, device='cpu', compute_type='int8')
         self.check()
@@ -408,37 +472,56 @@ class Pipeline:
         voice = self.voice_model()
         self.stage('Piper · Lồng tiếng và căn thời gian')
         total = round(duration * RATE)
+        gap_pad = round(0.04 * RATE)
         cursor = 0
         with wave.open(str(outpath), 'wb') as out:
             out.setnchannels(1); out.setsampwidth(2); out.setframerate(RATE)
             for i, s in enumerate(rows, 1):
                 self.check()
                 start = max(cursor, round(s.start * RATE))
-                end = min(total, round(s.end * RATE))
-                if end <= start:
+                natural_end = min(total, round(s.end * RATE))
+                next_start = round(rows[i].start * RATE) if i < len(rows) else total
+                max_end = max(natural_end, min(total, next_start - gap_pad if i < len(rows) else total))
+                if max_end <= start:
                     continue
                 mp3, pcm = self.work / 'tts_source.wav', self.work / 'tts.wav'
                 self.synthesize(voice, s.vi, mp3)
                 self.check()
-                data = self.probe(mp3)
-                actual = float(data['format']['duration'])
-                slot = (end-start)/RATE
+                actual = _wav_duration(mp3)
+                if actual is None:
+                    try:
+                        data = self.probe(mp3)
+                        actual = float((data.get('format') or {}).get('duration', 0))
+                    except (RuntimeError, ValueError, TypeError):
+                        actual = 0.0
                 if not math.isfinite(actual) or actual <= 0:
-                    raise RuntimeError('TTS trả về âm thanh không hợp lệ.')
+                    self.log(f'Cảnh báo đoạn {i}: không tạo được giọng đọc (có thể chỉ có dấu câu), giữ im lặng đoạn này.')
+                    if natural_end > cursor:
+                        silence(out, natural_end - cursor)
+                        cursor = natural_end
+                    self.progress(65 + 23 * i / len(rows))
+                    continue
+                natural_slot = max(0.0, (natural_end - start) / RATE)
+                if actual <= natural_slot and natural_end > start:
+                    end = natural_end
+                else:
+                    end = max(natural_end, min(max_end, start + math.ceil(actual * RATE)))
+                slot = (end - start) / RATE
                 factor = max(1.0, actual / slot * 1.03) if actual > slot else 1.0
                 if factor > 1.6:
                     self.log(f'Cảnh báo đoạn {i}: lời Việt dài, cần tăng tốc {factor:.2f}x; nên kiểm tra lại.')
-                self.ff('-i', mp3, '-af', atempo_filters(factor) + ',apad', '-t', f'{slot:.8f}', '-ar', RATE, '-ac', '1', '-c:a', 'pcm_s16le', pcm)
-                silence(out, start-cursor)
+                af = f'{atempo_filters(factor)},apad' if factor > 1.0 else 'apad'
+                self.ff('-i', mp3, '-af', af, '-t', f'{slot:.8f}', '-ar', RATE, '-ac', '1', '-c:a', 'pcm_s16le', pcm)
+                silence(out, start - cursor)
                 with wave.open(str(pcm), 'rb') as part:
-                    frames = part.readframes(end-start)
+                    frames = part.readframes(end - start)
                 out.writeframesraw(frames)
-                silence(out, end-start-len(frames)//2)
+                silence(out, end - start - len(frames) // 2)
                 cursor = end
-                self.progress(65 + 23*i/len(rows))
+                self.progress(65 + 23 * i / len(rows))
                 if i == len(rows) or i % 5 == 0:
                     self.log(f'Lồng tiếng {i}/{len(rows)} đoạn.')
-            silence(out, total-cursor)
+            silence(out, total - cursor)
 
     def _render_mp4(self, filename: str, *args, cwd=None):
         staged = self.work / filename
@@ -542,21 +625,28 @@ class Pipeline:
         if self.cfg.mask_percent:
             band = max(2, int(th*self.cfg.mask_percent/100)//2*2)
             vf += f',drawbox=x=0:y={th-band}:w=iw:h={band}:color=black:t=fill'
-        self.stage('FFmpeg · Xuất video_vi_clean.mp4')
-        self._render_mp4(
-            'video_vi_clean.mp4', '-i', source, '-i', mix, '-map', f'0:{video_index}', '-map', '1:a:0',
-            '-vf', vf, '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac', '-b:a', '192k', '-t', str(duration), '-movflags', '+faststart',
-        )
-        self.progress(95)
+        source_path = str(Path(source).resolve())
+        mix_path = str(mix.resolve())
+        want_clean = self.cfg.export_clean or not self.cfg.burn
+        if want_clean:
+            self.stage('FFmpeg · Xuất video_vi_clean.mp4')
+            self._render_mp4(
+                'video_vi_clean.mp4', '-i', source_path, '-i', mix_path, '-map', f'0:{video_index}', '-map', '1:a:0',
+                '-vf', vf, '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '192k', '-t', str(duration), '-movflags', '+faststart',
+            )
+        self.progress(92 if (want_clean and self.cfg.burn) else 95)
         if self.cfg.burn:
             self.stage('FFmpeg · Xuất video_vi_sub.mp4')
-            # Relative ASCII subtitle filename avoids Windows drive-colon escaping.
+            # Relative ASCII subtitle filename avoids Windows drive-colon escaping;
+            # render directly from source to avoid a second lossy H.264 re-encode.
+            style = _subtitle_style(tw, th, self.cfg.mask_percent)
+            vf_sub = f"{vf},subtitles=subtitle_vi.srt:force_style='{style}'"
             self._render_mp4(
-                'video_vi_sub.mp4', '-i', 'video_vi_clean.mp4', '-vf',
-                "subtitles=subtitle_vi.srt:force_style='FontName=Arial,FontSize=20,Outline=2,Shadow=0,Alignment=2,MarginV=20'",
-                '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'copy',
-                '-movflags', '+faststart', cwd=self.dest,
+                'video_vi_sub.mp4', '-i', source_path, '-i', mix_path, '-map', f'0:{video_index}', '-map', '1:a:0',
+                '-vf', vf_sub, '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                '-c:a', 'aac', '-b:a', '192k', '-t', str(duration), '-movflags', '+faststart',
+                cwd=self.dest,
             )
         self.check()
         self._cleanup_work()

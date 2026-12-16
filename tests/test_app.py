@@ -94,6 +94,8 @@ class UiResponsiveness(unittest.TestCase):
     def window(self):
         window = Mock(worker=None, stop=Event(), events=UiEvents())
         window.poll = lambda: App.poll(window)
+        window._video_options = lambda: App._video_options(window)
+        window._voice_options.return_value = dict(voice='vi_VN-vais1000-medium', speaker_id=0)
         window.progress.get.return_value = 0
         return window
 
@@ -130,8 +132,6 @@ class UiResponsiveness(unittest.TestCase):
         window.output.get.return_value = 'output'
         window.music.get.return_value = 40
         window.mask.get.return_value = 0
-        window._video_options = lambda: App._video_options(window)
-        window._voice_options.return_value = dict(voice='vi_VN-vais1000-medium', speaker_id=0)
         with patch('app.tool'), patch('app.threading.Thread') as thread, patch('app.messagebox.showerror') as show:
             thread.return_value.start.side_effect = RuntimeError("can't start new thread")
             App.start(window)
@@ -139,6 +139,46 @@ class UiResponsiveness(unittest.TestCase):
         window.startbtn.configure.assert_called_with(state='normal')
         window.stopbtn.configure.assert_called_with(state='disabled')
         show.assert_called_once()
+
+    def test_open_output_strips_quotes_and_expands_path(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            target = Path(workspace) / 'KetQua'
+            window = self.window()
+            window.last = None
+            window.output.get.return_value = f'  "{target}"  '
+            with patch('app.open_path') as opener:
+                App.open_output(window)
+            self.assertTrue(target.is_dir())
+            opener.assert_called_once_with(target)
+
+    def test_preview_falls_back_to_clean_video_when_sub_missing(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            dest = Path(workspace)
+            clean = dest / 'video_vi_clean.mp4'
+            clean.write_bytes(b'mp4')
+            window = self.window()
+            window.last = dest
+            with patch('app.open_path') as opener:
+                App.preview(window)
+            opener.assert_called_once_with(clean)
+
+    def test_start_rejects_missing_cookies_and_extracts_share_url(self):
+        window = self.window()
+        window.sources.get.return_value = '7.12 复制打开抖音 https://v.douyin.com/xyz/！\n'
+        window.output.get.return_value = 'output'
+        window.music.get.return_value = 35
+        window.mask.get.return_value = 0
+        window.cookies.get.return_value = '/nonexistent/cookies.txt'
+        with patch('app.tool'), patch('app.messagebox.showerror') as show:
+            App.start(window)
+        show.assert_called_once()
+        self.assertIn('cookies', show.call_args.args[1].lower())
+
+        window.cookies.get.return_value = ''
+        with patch('app.tool'), patch('app.threading.Thread') as thread:
+            App.start(window)
+        sources_arg = thread.call_args.kwargs['args'][0]
+        self.assertEqual(sources_arg, ['https://v.douyin.com/xyz/'])
 
 
 if __name__ == '__main__':
