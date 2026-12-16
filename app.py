@@ -3,11 +3,343 @@ import os, sqlite3, subprocess, sys, threading, traceback
 from contextlib import closing, contextmanager
 from collections import deque
 from pathlib import Path
-from tkinter import Tk, TclError, StringVar, BooleanVar, DoubleVar, IntVar, Text, Frame, Label, END, messagebox, filedialog, ttk
+from tkinter import (
+    Tk, Toplevel, TclError, StringVar, BooleanVar, DoubleVar, IntVar,
+    Text, Frame, Label, Entry, Canvas, END, messagebox, filedialog, ttk,
+)
 from pipeline import Config, Cancelled, DATA, extract_source, tool
 from supervisor import VideoJob
 from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
 from version import APP_VERSION
+
+
+THEME = {
+    'bg': '#0B1120',
+    'header': '#0F172A',
+    'card': '#111827',
+    'card_alt': '#162033',
+    'border': '#1F2937',
+    'border_focus': '#38BDF8',
+    'input_bg': '#090E1A',
+    'input_border': '#263248',
+    'text': '#F1F5F9',
+    'muted': '#94A3B8',
+    'dim': '#64748B',
+    'accent': '#2563EB',
+    'accent_hover': '#3B82F6',
+    'accent_soft': '#172554',
+    'cyan': '#38BDF8',
+    'success': '#10B981',
+    'success_soft': '#064E3B',
+    'warning': '#F59E0B',
+    'warning_hover': '#FBBF24',
+    'danger': '#DC2626',
+    'danger_hover': '#EF4444',
+    'btn': '#1E293B',
+    'btn_hover': '#2B3B55',
+    'btn_disabled_bg': '#151E2E',
+    'btn_disabled_fg': '#475569',
+}
+
+UI_FONT = 'Segoe UI' if sys.platform == 'win32' else 'DejaVu Sans'
+MONO_FONT = 'Cascadia Mono' if sys.platform == 'win32' else 'DejaVu Sans Mono'
+PLACEHOLDER_TEXT = (
+    'Dán link YouTube, Douyin, TikTok... (mỗi dòng 1 link)\n'
+    'hoặc bấm "+ Thêm file" để chọn video có sẵn trên máy.'
+)
+PIPELINE_STEPS = ('Tải video', 'Nhận diện', 'Dịch Việt', 'Lồng tiếng', 'Xuất MP4')
+
+
+def _enable_windows_polish(window: Tk | None = None):
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        if window is None:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+            return
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1)
+        for attr in (20, 19):
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception:
+        pass
+
+
+def _round_rect(canvas: Canvas, x1, y1, x2, y2, radius=10, **kwargs):
+    r = max(1, min(radius, (x2 - x1) / 2, (y2 - y1) / 2))
+    points = (
+        x1 + r, y1,
+        x2 - r, y1,
+        x2, y1, x2, y1 + r,
+        x2, y2 - r,
+        x2, y2, x2 - r, y2,
+        x1 + r, y2,
+        x1, y2, x1, y2 - r,
+        x1, y1 + r,
+        x1, y1, x1 + r, y1,
+    )
+    return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
+
+
+class ModernButton(Canvas):
+    """Flat rounded button compatible with ttk.Button.configure(state=..., text=...)."""
+    def __init__(
+        self, master, text='', command=None, *,
+        bg_color=THEME['btn'], hover_color=THEME['btn_hover'],
+        fg_color=THEME['text'], border_color='',
+        font=(UI_FONT, 10, 'bold'), width=120, height=36, radius=9,
+        state='normal', parent_bg=None,
+    ):
+        bg = parent_bg or master.cget('bg')
+        super().__init__(master, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
+        self._text = text
+        self._command = command
+        self._bg_color = bg_color
+        self._hover_color = hover_color
+        self._fg_color = fg_color
+        self._border_color = border_color
+        self._font = font
+        self._radius = radius
+        self._state = state
+        self._hover = False
+        self._pressed = False
+        self.bind('<Configure>', lambda e: self._draw())
+        self.bind('<Enter>', self._on_enter)
+        self.bind('<Leave>', self._on_leave)
+        self.bind('<ButtonPress-1>', self._on_press)
+        self.bind('<ButtonRelease-1>', self._on_release)
+        self._sync_cursor()
+        self._draw()
+
+    def _sync_cursor(self):
+        super().configure(cursor='hand2' if self._state == 'normal' else 'arrow')
+
+    def _draw(self):
+        self.delete('all')
+        w = max(2, self.winfo_width() if self.winfo_width() > 1 else int(self['width']))
+        h = max(2, self.winfo_height() if self.winfo_height() > 1 else int(self['height']))
+        if self._state != 'normal':
+            fill = THEME['btn_disabled_bg']
+            fg = THEME['btn_disabled_fg']
+            outline = THEME['border']
+        else:
+            fill = self._hover_color if self._hover else self._bg_color
+            fg = self._fg_color
+            outline = self._border_color or fill
+        _round_rect(self, 1, 1, w - 1, h - 1, radius=self._radius, fill=fill, outline=outline, width=1)
+        self.create_text(w / 2, h / 2, text=self._text, fill=fg, font=self._font, justify='center')
+
+    def _on_enter(self, _):
+        if self._state == 'normal':
+            self._hover = True
+            self._draw()
+
+    def _on_leave(self, _):
+        self._hover = False
+        self._pressed = False
+        self._draw()
+
+    def _on_press(self, _):
+        if self._state == 'normal':
+            self._pressed = True
+
+    def _on_release(self, event):
+        was_pressed = self._pressed
+        self._pressed = False
+        if was_pressed and self._state == 'normal' and self._command:
+            w, h = self.winfo_width(), self.winfo_height()
+            if 0 <= event.x <= w and 0 <= event.y <= h:
+                self._command()
+
+    def configure(self, cnf=None, **kw):
+        if isinstance(cnf, dict):
+            kw = {**cnf, **kw}
+        redraw = False
+        if 'state' in kw:
+            self._state = kw.pop('state')
+            self._sync_cursor()
+            redraw = True
+        if 'text' in kw:
+            self._text = kw.pop('text')
+            redraw = True
+        if 'bg_color' in kw:
+            self._bg_color = kw.pop('bg_color')
+            redraw = True
+        if 'hover_color' in kw:
+            self._hover_color = kw.pop('hover_color')
+            redraw = True
+        if 'fg_color' in kw:
+            self._fg_color = kw.pop('fg_color')
+            redraw = True
+        if 'border_color' in kw:
+            self._border_color = kw.pop('border_color')
+            redraw = True
+        if kw:
+            super().configure(**kw)
+        if redraw:
+            self._draw()
+
+    config = configure
+
+
+class ToggleSwitch(Canvas):
+    """Smooth modern pill toggle bound to a Tkinter BooleanVar."""
+    def __init__(self, master, variable: BooleanVar, *, active_color=THEME['success'], parent_bg=None):
+        bg = parent_bg or master.cget('bg')
+        super().__init__(master, width=44, height=24, bg=bg, highlightthickness=0, bd=0, cursor='hand2')
+        self.var = variable
+        self.active_color = active_color
+        self.bind('<Button-1>', lambda e: self.toggle())
+        self.var.trace_add('write', lambda *_: self._draw())
+        self._draw()
+
+    def toggle(self):
+        self.var.set(not self.var.get())
+
+    def _draw(self):
+        self.delete('all')
+        on = bool(self.var.get())
+        track = self.active_color if on else '#334155'
+        _round_rect(self, 1, 2, 43, 22, radius=10, fill=track, outline='')
+        cx = 32 if on else 12
+        self.create_oval(cx - 8, 4, cx + 8, 20, fill='#FFFFFF', outline='')
+
+
+class ModernSlider(Canvas):
+    """Slim flat slider bound to a DoubleVar or IntVar."""
+    def __init__(
+        self, master, variable: DoubleVar | IntVar, *,
+        from_=0, to=100, integer=False, accent=THEME['cyan'], parent_bg=None, height=24,
+    ):
+        bg = parent_bg or master.cget('bg')
+        super().__init__(master, height=height, bg=bg, highlightthickness=0, bd=0, cursor='hand2')
+        self.var = variable
+        self.from_ = float(from_)
+        self.to = float(to)
+        self.integer = integer
+        self.accent = accent
+        self.bind('<Configure>', lambda e: self._draw())
+        self.bind('<Button-1>', self._set_from_x)
+        self.bind('<B1-Motion>', self._set_from_x)
+        self.var.trace_add('write', lambda *_: self._draw())
+
+    def _value(self) -> float:
+        try:
+            v = float(self.var.get())
+        except (TclError, ValueError, TypeError):
+            v = self.from_
+        return max(self.from_, min(self.to, v))
+
+    def _set_from_x(self, event):
+        w = max(32, self.winfo_width())
+        pad = 10
+        ratio = max(0.0, min(1.0, (event.x - pad) / max(1, w - 2 * pad)))
+        val = self.from_ + ratio * (self.to - self.from_)
+        self.var.set(int(round(val)) if self.integer else round(val))
+
+    def _draw(self):
+        self.delete('all')
+        w = max(40, self.winfo_width() if self.winfo_width() > 1 else 160)
+        h = max(20, self.winfo_height() if self.winfo_height() > 1 else 24)
+        cy = h / 2
+        pad = 10
+        span = max(1, w - 2 * pad)
+        ratio = (self._value() - self.from_) / max(1e-9, self.to - self.from_)
+        knob_x = pad + ratio * span
+        _round_rect(self, pad, cy - 3, w - pad, cy + 3, radius=3, fill='#1E293B', outline='')
+        if knob_x > pad + 2:
+            _round_rect(self, pad, cy - 3, knob_x, cy + 3, radius=3, fill=self.accent, outline='')
+        self.create_oval(knob_x - 8, cy - 8, knob_x + 8, cy + 8, fill='#F8FAFC', outline=THEME['accent'], width=2)
+
+
+class RoundedProgressBar(Canvas):
+    """Slim rounded progress bar synced with a DoubleVar (0..100)."""
+    def __init__(self, master, variable: DoubleVar, *, height=10, parent_bg=None):
+        bg = parent_bg or master.cget('bg')
+        super().__init__(master, height=height, bg=bg, highlightthickness=0, bd=0)
+        self.var = variable
+        self.bind('<Configure>', lambda e: self._draw())
+        self.var.trace_add('write', lambda *_: self._draw())
+
+    def _draw(self):
+        self.delete('all')
+        w = max(20, self.winfo_width() if self.winfo_width() > 1 else 300)
+        h = max(8, self.winfo_height() if self.winfo_height() > 1 else 10)
+        r = h / 2
+        _round_rect(self, 0, 0, w, h, radius=r, fill='#1E293B', outline='')
+        try:
+            pct = max(0.0, min(100.0, float(self.var.get())))
+        except (TclError, ValueError, TypeError):
+            pct = 0.0
+        if pct > 0:
+            fill_w = max(h, w * pct / 100.0)
+            color = THEME['success'] if pct >= 99.9 else THEME['cyan']
+            _round_rect(self, 0, 0, fill_w, h, radius=r, fill=color, outline='')
+
+
+class PipelineStepper(Canvas):
+    """Visual 5-step indicator showing which stage of the video pipeline is active."""
+    def __init__(self, master, *, parent_bg=None):
+        bg = parent_bg or master.cget('bg')
+        super().__init__(master, height=54, bg=bg, highlightthickness=0, bd=0)
+        self._active = -1  # -1 idle, 0..4 active step, 5 all completed
+        self._failed = False
+        self.bind('<Configure>', lambda e: self._draw())
+
+    def set_state(self, active_index: int, *, failed: bool = False):
+        if self._active == active_index and self._failed == failed:
+            return
+        self._active = active_index
+        self._failed = failed
+        self._draw()
+
+    def _draw(self):
+        self.delete('all')
+        w = max(320, self.winfo_width() if self.winfo_width() > 1 else 520)
+        n = len(PIPELINE_STEPS)
+        pad = 44
+        step_w = (w - 2 * pad) / max(1, n - 1)
+        cy = 18
+        for i in range(n - 1):
+            x1 = pad + i * step_w
+            x2 = pad + (i + 1) * step_w
+            done_line = self._active > i and not (self._failed and self._active == i)
+            color = THEME['success'] if done_line else '#1F2937'
+            self.create_line(x1 + 12, cy, x2 - 12, cy, fill=color, width=2)
+        for i, label in enumerate(PIPELINE_STEPS):
+            cx = pad + i * step_w
+            if self._active >= n or i < self._active:
+                fill, outline, text_c, sym, lbl_c = THEME['success'], THEME['success'], '#042F2E', '✓', THEME['text']
+            elif i == self._active:
+                if self._failed:
+                    fill, outline, text_c, sym, lbl_c = THEME['danger'], THEME['danger'], '#FFFFFF', '!', '#FCA5A5'
+                else:
+                    fill, outline, text_c, sym, lbl_c = THEME['accent'], THEME['cyan'], '#FFFFFF', str(i + 1), THEME['cyan']
+            else:
+                fill, outline, text_c, sym, lbl_c = '#1E293B', '#334155', THEME['muted'], str(i + 1), THEME['dim']
+            self.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, fill=fill, outline=outline, width=1.5)
+            self.create_text(cx, cy, text=sym, fill=text_c, font=(UI_FONT, 8, 'bold'))
+            self.create_text(cx, 42, text=label, fill=lbl_c, font=(UI_FONT, 8, 'bold' if i == self._active else 'normal'))
+
+
+def _step_index_from_status(text: str) -> int:
+    lower = text.lower()
+    if any(k in lower for k in ('xuất video', 'video_vi_')):
+        return 4
+    if any(k in lower for k in ('demucs', 'piper', 'lồng tiếng', 'nhạc nền', 'ghép âm thanh')):
+        return 3
+    if 'marianmt' in lower or 'dịch' in lower:
+        return 2
+    if any(k in lower for k in ('whisper', 'ffprobe', 'trích âm thanh', 'recognize')):
+        return 1
+    if 'yt-dlp' in lower or 'tải video' in lower:
+        return 0
+    return -1
 
 
 @contextmanager
@@ -110,46 +442,456 @@ class UiEvents:
 class App(Tk):
     def __init__(self):
         super().__init__()
-        self.title(f'DoRa Studio {APP_VERSION} | AI Video Translator'); self.geometry('960x760'); self.minsize(820,650)
-        self.configure(bg='#f3f6fa'); self.events=UiEvents(); self.stop=threading.Event(); self.worker=None; self.update_check_worker=None; self.last=None
-        self.output=StringVar(value=str(Path.home()/'DoRaStudio')); self.whisper=StringVar(value='small'); self.keep=BooleanVar(value=True)
-        self.burn=BooleanVar(value=True); self.export_clean=BooleanVar(value=False); self.cookies=StringVar(value='')
-        self.music=DoubleVar(value=35); self.mask=IntVar(value=0); self.progress=DoubleVar(value=0); self.status=StringVar(value='Sẵn sàng')
-        style=ttk.Style(self); style.theme_use('clam'); style.configure('TFrame',background='#f3f6fa'); style.configure('TLabel',background='#f3f6fa',foreground='#18324a',font=('Segoe UI',10)); style.configure('TCheckbutton',background='#f3f6fa',font=('Segoe UI',10)); style.configure('TButton',padding=7,font=('Segoe UI',10)); style.configure('Accent.TButton',background='#1467b4',foreground='white',font=('Segoe UI',11,'bold')); style.map('Accent.TButton',background=[('active','#0c508e'),('disabled','#a6b8ca')]); style.configure('Horizontal.TProgressbar',background='#1467b4')
-        main=ttk.Frame(self,padding=16); main.pack(fill='both',expand=True); main.columnconfigure(0,weight=1); main.rowconfigure(6,weight=1)
-        header=Frame(main,bg='#14283e',padx=16,pady=11); header.grid(row=0,column=0,sticky='ew',pady=(0,10))
-        Label(header,text=f'DoRa Studio  /  {APP_VERSION}',bg='#14283e',fg='white',font=('Segoe UI',21,'bold')).pack(anchor='w'); Label(header,text='TRUNG → VIỆT   •   GIỌNG NỮ OFFLINE   •   FULL HD   •   KHÔNG CẦN CAPCUT',bg='#14283e',fg='#adcbe6',font=('Segoe UI',10)).pack(anchor='w')
-        source=ttk.Frame(main); source.grid(row=1,column=0,sticky='ew'); source.columnconfigure(0,weight=1)
-        ttk.Label(source,text='Nguồn video — mỗi dòng một URL (hỗ trợ dán cả đoạn chia sẻ) hoặc đường dẫn file').grid(row=0,column=0,sticky='w'); ttk.Button(source,text='Thêm video từ máy',command=self.pick).grid(row=0,column=1,padx=(8,0))
-        self.sources=Text(source,height=4,wrap='none',font=('Segoe UI',10),relief='solid',bd=1); self.sources.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(3,8))
-        out=ttk.Frame(main); out.grid(row=2,column=0,sticky='ew'); out.columnconfigure(1,weight=1)
-        ttk.Label(out,text='Thư mục kết quả').grid(row=0,column=0,sticky='w',padx=(0,10)); ttk.Entry(out,textvariable=self.output).grid(row=0,column=1,sticky='ew'); ttk.Button(out,text='Chọn',command=self.pick_out).grid(row=0,column=2,padx=(8,0))
-        ttk.Label(out,text='Cookies yt-dlp (tùy chọn)').grid(row=1,column=0,sticky='w',padx=(0,10),pady=(6,0)); ttk.Entry(out,textvariable=self.cookies).grid(row=1,column=1,sticky='ew',pady=(6,0)); ttk.Button(out,text='Chọn',command=self.pick_cookies).grid(row=1,column=2,padx=(8,0),pady=(6,0))
-        opts=ttk.Frame(main); opts.grid(row=3,column=0,sticky='ew',pady=8); opts.columnconfigure(1,weight=1); opts.columnconfigure(3,weight=1); opts.columnconfigure(4,weight=1)
-        ttk.Label(opts,text='Whisper CPU').grid(row=0,column=0,sticky='w'); ttk.Combobox(opts,textvariable=self.whisper,values=['tiny','base','small','medium'],state='readonly',width=10).grid(row=0,column=1,sticky='w',padx=8); ttk.Checkbutton(opts,text='Giữ nhạc nền (Demucs)',variable=self.keep).grid(row=0,column=2,columnspan=2,sticky='w'); ttk.Checkbutton(opts,text='Gắn phụ đề cứng',variable=self.burn).grid(row=0,column=4,sticky='w')
-        ttk.Label(opts,text='Nhạc nền (%)').grid(row=1,column=0,sticky='w',pady=5); ttk.Spinbox(opts,from_=0,to=100,textvariable=self.music,width=8).grid(row=1,column=1,sticky='w',padx=8); ttk.Label(opts,text='Che vùng dưới (%)').grid(row=1,column=2,sticky='w'); ttk.Spinbox(opts,from_=0,to=40,textvariable=self.mask,width=8).grid(row=1,column=3,sticky='w',padx=8); ttk.Checkbutton(opts,text='Xuất thêm bản sạch',variable=self.export_clean).grid(row=1,column=4,sticky='w')
-        ttk.Label(opts,text='0 = không che; vùng che cố định, không tự nhận diện chữ. Tắt "Xuất thêm bản sạch" giúp xuất nhanh hơn.').grid(row=2,column=0,columnspan=5,sticky='w')
-        actions=ttk.Frame(main); actions.grid(row=4,column=0,sticky='ew',pady=(0,8)); self.startbtn=ttk.Button(actions,text='▶  Bắt đầu xử lý',style='Accent.TButton',command=self.start); self.startbtn.pack(side='left'); self.stopbtn=ttk.Button(actions,text='Dừng',state='disabled',command=self.cancel); self.stopbtn.pack(side='left',padx=6)
-        self.updatebtn=ttk.Button(actions,text='Cập nhật',command=lambda:self.check_updates(manual=True)); self.updatebtn.pack(side='right')
-        ttk.Button(actions,text='Lịch sử',command=self.history).pack(side='right',padx=(0,5)); ttk.Button(actions,text='Xem video',command=self.preview).pack(side='right',padx=5); ttk.Button(actions,text='Mở kết quả',command=self.open_output).pack(side='right')
-        progress=ttk.Frame(main); progress.grid(row=5,column=0,sticky='ew'); ttk.Progressbar(progress,variable=self.progress,maximum=100).pack(fill='x'); ttk.Label(progress,textvariable=self.status).pack(anchor='w',pady=4)
-        logs=ttk.Frame(main); logs.grid(row=6,column=0,sticky='nsew'); self.log=Text(logs,height=8,wrap='word',font=('Consolas',10),bg='white',fg='#23354a',state='disabled',relief='flat',padx=8,pady=6); bar=ttk.Scrollbar(logs,command=self.log.yview); self.log.configure(yscrollcommand=bar.set); bar.pack(side='right',fill='y'); self.log.pack(side='left',fill='both',expand=True)
-        ttk.Label(main,text='Lần đầu cần Internet tải mô hình. Chỉ xử lý video có quyền sử dụng; không vượt DRM/đăng nhập.').grid(row=7,column=0,sticky='w',pady=(8,0))
-        self.protocol('WM_DELETE_WINDOW',self.close); self.after(100,self.poll); self.after(2000,lambda:self.check_updates(manual=False))
-        self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng. Không yêu cầu API key. Mô hình sẽ được lưu trong LocalAppData/DoRaStudio/models.')
+        self.title(f'DoRa Studio {APP_VERSION} — AI Video Dubbing & Subtitles')
+        self.geometry('1080x750')
+        self.minsize(920, 660)
+        self.configure(bg=THEME['bg'])
+        _enable_windows_polish(self)
+
+        self.events = UiEvents()
+        self.stop = threading.Event()
+        self.worker = None
+        self.update_check_worker = None
+        self.last = None
+        self._placeholder_active = False
+
+        self.output = StringVar(value=str(Path.home() / 'DoRaStudio'))
+        self.whisper = StringVar(value='small')
+        self.keep = BooleanVar(value=True)
+        self.burn = BooleanVar(value=True)
+        self.export_clean = BooleanVar(value=False)
+        self.cookies = StringVar(value='')
+        self.music = DoubleVar(value=35)
+        self.mask = IntVar(value=0)
+        self.progress = DoubleVar(value=0)
+        self.status = StringVar(value='Sẵn sàng — Dán link hoặc chọn video để bắt đầu')
+        self._source_count_var = StringVar(value='0 nguồn')
+        self._music_pct_var = StringVar(value='35%')
+        self._mask_pct_var = StringVar(value='0% (tắt)')
+        self._pct_label_var = StringVar(value='0%')
+        self._whisper_pills: dict[str, ModernButton] = {}
+
+        self._configure_ttk_styles()
+        self._build_layout()
+
+        self.music.trace_add('write', lambda *_: self._sync_slider_labels())
+        self.mask.trace_add('write', lambda *_: self._sync_slider_labels())
+        self.progress.trace_add('write', lambda *_: self._sync_progress_label())
+        self.whisper.trace_add('write', lambda *_: self._sync_whisper_pills())
+        self._sync_whisper_pills()
+        self._sync_slider_labels()
+
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.after(100, self.poll)
+        self.after(2000, lambda: self.check_updates(manual=False))
+        self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng • Offline AI (Whisper, MarianMT, Demucs, Piper).')
+
+    def _configure_ttk_styles(self):
+        style = ttk.Style(self)
+        style.theme_use('clam')
+        style.configure(
+            'Dark.Vertical.TScrollbar',
+            background='#1E293B', troughcolor=THEME['input_bg'],
+            bordercolor=THEME['input_bg'], arrowcolor=THEME['muted'], relief='flat',
+        )
+        style.map('Dark.Vertical.TScrollbar', background=[('active', '#334155')])
+        style.configure(
+            'Dark.Treeview',
+            background=THEME['input_bg'], fieldbackground=THEME['input_bg'],
+            foreground=THEME['text'], bordercolor=THEME['border'],
+            rowheight=28, font=(UI_FONT, 9),
+        )
+        style.configure(
+            'Dark.Treeview.Heading',
+            background=THEME['card_alt'], foreground=THEME['text'],
+            bordercolor=THEME['border'], relief='flat', font=(UI_FONT, 9, 'bold'),
+        )
+        style.map('Dark.Treeview', background=[('selected', THEME['accent_soft'])], foreground=[('selected', THEME['cyan'])])
+
+    def _card(self, parent, title: str, subtitle: str = '', right_builder=None):
+        outer = Frame(parent, bg=THEME['border'], padx=1, pady=1)
+        inner = Frame(outer, bg=THEME['card'], padx=16, pady=14)
+        inner.pack(fill='both', expand=True)
+        head = Frame(inner, bg=THEME['card'])
+        head.pack(fill='x', pady=(0, 10))
+        if right_builder:
+            right = Frame(head, bg=THEME['card'])
+            right.pack(side='right', anchor='ne', padx=(8, 0))
+            right_builder(right)
+        left = Frame(head, bg=THEME['card'])
+        left.pack(side='left', fill='x', expand=True)
+        Label(left, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 11, 'bold')).pack(anchor='w')
+        if subtitle:
+            Label(left, text=subtitle, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(1, 0))
+        body = Frame(inner, bg=THEME['card'])
+        body.pack(fill='both', expand=True)
+        return outer, body
+
+    def _styled_entry(self, parent, textvariable: StringVar):
+        wrap = Frame(parent, bg=THEME['input_border'], padx=1, pady=1)
+        box = Frame(wrap, bg=THEME['input_bg'], padx=10, pady=6)
+        box.pack(fill='both', expand=True)
+        entry = Entry(
+            box, textvariable=textvariable, bg=THEME['input_bg'], fg=THEME['text'],
+            insertbackground=THEME['cyan'], relief='flat', bd=0, font=(UI_FONT, 10),
+            highlightthickness=0,
+        )
+        entry.pack(fill='x', expand=True)
+        entry.bind('<FocusIn>', lambda e: wrap.configure(bg=THEME['border_focus']))
+        entry.bind('<FocusOut>', lambda e: wrap.configure(bg=THEME['input_border']))
+        return wrap, entry
+
+    def _toggle_row(self, parent, title: str, subtitle: str, variable: BooleanVar, active_color=THEME['success']):
+        row = Frame(parent, bg=THEME['card'])
+        row.pack(fill='x', pady=5)
+        switch = ToggleSwitch(row, variable, active_color=active_color, parent_bg=THEME['card'])
+        switch.pack(side='right', padx=(10, 0))
+        txt = Frame(row, bg=THEME['card'], cursor='hand2')
+        txt.pack(side='left', fill='x', expand=True)
+        lbl1 = Label(txt, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 10), cursor='hand2')
+        lbl1.pack(anchor='w')
+        lbl2 = Label(txt, text=subtitle, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8), cursor='hand2')
+        lbl2.pack(anchor='w')
+        for widget in (txt, lbl1, lbl2):
+            widget.bind('<Button-1>', lambda e, sw=switch: sw.toggle())
+        return row
+
+    def _build_layout(self):
+        # Top Header Bar
+        header = Frame(self, bg=THEME['header'], padx=20, pady=12)
+        header.pack(fill='x')
+        Frame(self, bg=THEME['border'], height=1).pack(fill='x')
+
+        brand = Frame(header, bg=THEME['header'])
+        brand.pack(side='left')
+        logo = Canvas(brand, width=40, height=40, bg=THEME['header'], highlightthickness=0, bd=0)
+        logo.pack(side='left', padx=(0, 12))
+        _round_rect(logo, 2, 2, 38, 38, radius=11, fill=THEME['accent'], outline=THEME['cyan'], width=1.5)
+        logo.create_polygon(16, 12, 16, 28, 29, 20, fill='#FFFFFF', outline='')
+
+        title_col = Frame(brand, bg=THEME['header'])
+        title_col.pack(side='left')
+        top_row = Frame(title_col, bg=THEME['header'])
+        top_row.pack(anchor='w')
+        Label(top_row, text='DoRa Studio', bg=THEME['header'], fg=THEME['text'], font=(UI_FONT, 16, 'bold')).pack(side='left')
+        badge = Frame(top_row, bg=THEME['accent_soft'], padx=8, pady=2)
+        badge.pack(side='left', padx=(10, 0), pady=(3, 0))
+        Label(badge, text=f'v{APP_VERSION}', bg=THEME['accent_soft'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack()
+        Label(
+            title_col,
+            text='Tải Link  •  Dịch Trung → Việt  •  Lồng Tiếng AI Offline  •  Phụ Đề Full HD',
+            bg=THEME['header'], fg=THEME['muted'], font=(UI_FONT, 9),
+        ).pack(anchor='w', pady=(1, 0))
+
+        toolbar = Frame(header, bg=THEME['header'])
+        toolbar.pack(side='right')
+        self.updatebtn = ModernButton(
+            toolbar, text='↻ Cập nhật', command=lambda: self.check_updates(manual=True),
+            width=126, height=34, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['header'],
+            border_color=THEME['input_border'],
+        )
+        self.updatebtn.pack(side='right', padx=(6, 0))
+        ModernButton(
+            toolbar, text='Lịch sử', command=self.history,
+            width=82, height=34, font=(UI_FONT, 9), parent_bg=THEME['header'],
+            border_color=THEME['input_border'],
+        ).pack(side='right', padx=(6, 0))
+        ModernButton(
+            toolbar, text='Mở thư mục', command=self.open_output,
+            width=102, height=34, font=(UI_FONT, 9), parent_bg=THEME['header'],
+            border_color=THEME['input_border'],
+        ).pack(side='right', padx=(6, 0))
+        ModernButton(
+            toolbar, text='▶ Xem video', command=self.preview,
+            width=106, height=34, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['header'],
+            bg_color='#132238', hover_color='#1E3A5F', fg_color=THEME['cyan'], border_color='#1E3A5F',
+        ).pack(side='right')
+
+        # Main 2-Column Workspace
+        content = Frame(self, bg=THEME['bg'], padx=18, pady=14)
+        content.pack(fill='both', expand=True)
+        content.columnconfigure(0, weight=3, uniform='col')
+        content.columnconfigure(1, weight=2, uniform='col')
+        content.rowconfigure(0, weight=1)
+
+        left_col = Frame(content, bg=THEME['bg'])
+        left_col.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        left_col.columnconfigure(0, weight=1)
+        left_col.rowconfigure(1, weight=1)
+
+        right_col = Frame(content, bg=THEME['bg'])
+        right_col.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
+        right_col.columnconfigure(0, weight=1)
+
+        # Left Card 1: Sources
+        def _source_actions(bar):
+            ModernButton(
+                bar, text='Dán link', command=self.paste_clipboard,
+                width=76, height=28, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
+            ).pack(side='left', padx=(0, 5))
+            ModernButton(
+                bar, text='+ Thêm file', command=self.pick,
+                width=92, height=28, radius=7, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+                bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'],
+            ).pack(side='left', padx=(0, 5))
+            ModernButton(
+                bar, text='Xóa', command=self.clear_sources,
+                width=50, height=28, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
+            ).pack(side='left')
+
+        src_card, src_body = self._card(
+            left_col,
+            'Nguồn Video',
+            'Dán link YouTube, Douyin, TikTok... hoặc chọn file máy',
+            right_builder=_source_actions,
+        )
+        src_card.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+
+        src_wrap = Frame(src_body, bg=THEME['input_border'], padx=1, pady=1)
+        src_wrap.pack(fill='x')
+        src_inner = Frame(src_wrap, bg=THEME['input_bg'], padx=8, pady=6)
+        src_inner.pack(fill='both', expand=True)
+        self.sources = Text(
+            src_inner, height=5, wrap='none', font=(UI_FONT, 10),
+            bg=THEME['input_bg'], fg=THEME['text'], insertbackground=THEME['cyan'],
+            relief='flat', bd=0, highlightthickness=0,
+        )
+        src_scroll = ttk.Scrollbar(src_inner, command=self.sources.yview, style='Dark.Vertical.TScrollbar')
+        self.sources.configure(yscrollcommand=src_scroll.set)
+        src_scroll.pack(side='right', fill='y')
+        self.sources.pack(side='left', fill='both', expand=True)
+        self.sources.bind('<FocusIn>', lambda e: (src_wrap.configure(bg=THEME['border_focus']), self._clear_placeholder()))
+        self.sources.bind('<FocusOut>', lambda e: (src_wrap.configure(bg=THEME['input_border']), self._restore_placeholder()))
+        self.sources.bind('<KeyRelease>', lambda e: self._update_source_count())
+        self._restore_placeholder()
+
+        src_meta = Frame(src_body, bg=THEME['card'])
+        src_meta.pack(fill='x', pady=(6, 0))
+        Label(src_meta, textvariable=self._source_count_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='left')
+        Label(src_meta, text='Tự động tách URL sạch khi dán đoạn text chia sẻ', bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8)).pack(side='right')
+
+        # Left Card 2: Progress & Console
+        prog_card, prog_body = self._card(left_col, 'Tiến trình & Nhật ký')
+        prog_card.grid(row=1, column=0, sticky='nsew')
+
+        self.stepper = PipelineStepper(prog_body, parent_bg=THEME['card'])
+        self.stepper.pack(fill='x', pady=(0, 10))
+
+        bar_top = Frame(prog_body, bg=THEME['card'])
+        bar_top.pack(fill='x', pady=(0, 6))
+        Label(bar_top, textvariable=self.status, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'bold')).pack(side='left')
+        Label(bar_top, textvariable=self._pct_label_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 10, 'bold')).pack(side='right')
+
+        self.progressbar = RoundedProgressBar(prog_body, self.progress, height=10, parent_bg=THEME['card'])
+        self.progressbar.pack(fill='x', pady=(0, 12))
+
+        log_wrap = Frame(prog_body, bg=THEME['border'], padx=1, pady=1)
+        log_wrap.pack(fill='both', expand=True)
+        log_inner = Frame(log_wrap, bg=THEME['input_bg'])
+        log_inner.pack(fill='both', expand=True)
+        self.log = Text(
+            log_inner, height=10, wrap='word', font=(MONO_FONT, 9),
+            bg=THEME['input_bg'], fg='#CBD5E1', state='disabled',
+            relief='flat', bd=0, padx=10, pady=8, highlightthickness=0,
+        )
+        self.log.tag_configure('info', foreground='#CBD5E1')
+        self.log.tag_configure('video', foreground=THEME['cyan'], font=(MONO_FONT, 9, 'bold'))
+        self.log.tag_configure('ok', foreground='#6EE7B7')
+        self.log.tag_configure('warn', foreground='#FCD34D')
+        self.log.tag_configure('err', foreground='#FCA5A5')
+        log_bar = ttk.Scrollbar(log_inner, command=self.log.yview, style='Dark.Vertical.TScrollbar')
+        self.log.configure(yscrollcommand=log_bar.set)
+        log_bar.pack(side='right', fill='y')
+        self.log.pack(side='left', fill='both', expand=True)
+
+        # Right Card 1: Paths & Cookies
+        path_card, path_body = self._card(right_col, 'Lưu trữ & Tải Link')
+        path_card.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+
+        Label(path_body, text='Thư mục lưu kết quả', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 4))
+        out_row = Frame(path_body, bg=THEME['card'])
+        out_row.pack(fill='x', pady=(0, 10))
+        out_wrap, _ = self._styled_entry(out_row, self.output)
+        out_wrap.pack(side='left', fill='x', expand=True)
+        ModernButton(
+            out_row, text='Chọn', command=self.pick_out,
+            width=66, height=34, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
+        ).pack(side='right', padx=(8, 0))
+
+        Label(path_body, text='Cookies yt-dlp (tùy chọn, nếu cần đăng nhập)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 4))
+        ck_row = Frame(path_body, bg=THEME['card'])
+        ck_row.pack(fill='x')
+        ck_wrap, _ = self._styled_entry(ck_row, self.cookies)
+        ck_wrap.pack(side='left', fill='x', expand=True)
+        ModernButton(
+            ck_row, text='Chọn', command=self.pick_cookies,
+            width=66, height=34, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
+        ).pack(side='right', padx=(8, 0))
+
+        # Right Card 2: AI & Export Settings
+        cfg_card, cfg_body = self._card(right_col, 'Cài đặt AI & Xuất Video')
+        cfg_card.grid(row=1, column=0, sticky='ew', pady=(0, 12))
+
+        Label(cfg_body, text='Mô hình nhận diện giọng nói (Whisper CPU)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 6))
+        pill_row = Frame(cfg_body, bg=THEME['card'])
+        pill_row.pack(fill='x', pady=(0, 10))
+        for idx, (val, caption) in enumerate((('tiny', 'Nhanh'), ('base', 'Cân bằng'), ('small', 'Chuẩn'), ('medium', 'Cao'))):
+            pill_row.columnconfigure(idx, weight=1)
+            btn = ModernButton(
+                pill_row, text=f'{caption}\n{val}', command=lambda v=val: self.whisper.set(v),
+                width=78, height=40, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            self._whisper_pills[val] = btn
+
+        self._toggle_row(cfg_body, 'Giữ nhạc nền gốc (Demucs)', 'Tách lời Trung, chỉ giữ nhạc và hiệu ứng', self.keep)
+
+        music_head = Frame(cfg_body, bg=THEME['card'])
+        music_head.pack(fill='x', pady=(4, 0))
+        Label(music_head, text='Âm lượng nhạc nền', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(side='left')
+        Label(music_head, textvariable=self._music_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
+        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, parent_bg=THEME['card']).pack(fill='x', pady=(2, 8))
+
+        self._toggle_row(cfg_body, 'Gắn phụ đề tiếng Việt cứng', 'Tự căn cỡ chữ chuẩn cho khung dọc & ngang', self.burn, active_color=THEME['accent'])
+        self._toggle_row(cfg_body, 'Xuất thêm bản sạch (không phụ đề)', 'Tắt đi để render nhanh gấp đôi và tiết kiệm đĩa', self.export_clean, active_color=THEME['accent'])
+
+        mask_head = Frame(cfg_body, bg=THEME['card'])
+        mask_head.pack(fill='x', pady=(6, 0))
+        Label(mask_head, text='Che dải đen phụ đề gốc phía dưới', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(side='left')
+        Label(mask_head, textvariable=self._mask_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
+        ModernSlider(cfg_body, self.mask, from_=0, to=40, integer=True, accent=THEME['warning'], parent_bg=THEME['card']).pack(fill='x', pady=(2, 0))
+
+        # Right Action Buttons
+        cta = Frame(right_col, bg=THEME['bg'])
+        cta.grid(row=2, column=0, sticky='ew')
+        cta.columnconfigure(0, weight=3)
+        cta.columnconfigure(1, weight=1)
+        self.startbtn = ModernButton(
+            cta, text='▶   Bắt đầu xử lý', command=self.start,
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
+            font=(UI_FONT, 11, 'bold'), height=46, radius=10, parent_bg=THEME['bg'],
+        )
+        self.startbtn.grid(row=0, column=0, sticky='ew', padx=(0, 8))
+        self.stopbtn = ModernButton(
+            cta, text='■  Dừng', command=self.cancel, state='disabled',
+            bg_color=THEME['danger'], hover_color=THEME['danger_hover'], fg_color='#FFFFFF',
+            font=(UI_FONT, 10, 'bold'), width=96, height=46, radius=10, parent_bg=THEME['bg'],
+        )
+        self.stopbtn.grid(row=0, column=1, sticky='ew')
+
+        # Footer note
+        footer = Frame(self, bg=THEME['bg'], padx=20, pady=6)
+        footer.pack(fill='x')
+        Label(
+            footer,
+            text='Lần đầu chạy cần Internet tải mô hình AI một lần. Chỉ xử lý video có quyền sử dụng; không vượt DRM.',
+            bg=THEME['bg'], fg=THEME['dim'], font=(UI_FONT, 8),
+        ).pack(side='left')
+
+    def _sync_whisper_pills(self):
+        current = self.whisper.get()
+        for val, btn in self._whisper_pills.items():
+            if val == current:
+                btn.configure(
+                    bg_color=THEME['accent_soft'], hover_color='#1E3A8A',
+                    fg_color=THEME['cyan'], border_color=THEME['cyan'],
+                )
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_border'],
+                )
+
+    def _sync_slider_labels(self):
+        try:
+            self._music_pct_var.set(f'{int(round(float(self.music.get())))}%')
+        except (TclError, ValueError, TypeError):
+            pass
+        try:
+            m = int(self.mask.get())
+            self._mask_pct_var.set('0% (tắt)' if m == 0 else f'{m}%')
+        except (TclError, ValueError, TypeError):
+            pass
+
+    def _sync_progress_label(self):
+        try:
+            pct = max(0.0, min(100.0, float(self.progress.get())))
+            self._pct_label_var.set(f'{pct:.0f}%')
+        except (TclError, ValueError, TypeError):
+            pass
+
+    def _clear_placeholder(self):
+        if getattr(self, '_placeholder_active', False) is True:
+            self.sources.delete('1.0', END)
+            self.sources.configure(fg=THEME['text'])
+            self._placeholder_active = False
+
+    def _restore_placeholder(self):
+        if not self.sources.get('1.0', END).strip():
+            self.sources.delete('1.0', END)
+            self.sources.insert('1.0', PLACEHOLDER_TEXT)
+            self.sources.configure(fg=THEME['dim'])
+            self._placeholder_active = True
+        self._update_source_count()
+
+    def _update_source_count(self):
+        if getattr(self, '_placeholder_active', False) is True:
+            self._source_count_var.set('0 nguồn')
+            return
+        lines = [extract_source(line) for line in self.sources.get('1.0', END).splitlines()]
+        count = len(dict.fromkeys(s for s in lines if s))
+        self._source_count_var.set(f'{count} nguồn')
+
+    def paste_clipboard(self):
+        try:
+            clip = self.clipboard_get().strip()
+        except TclError:
+            return
+        if not clip:
+            return
+        self._clear_placeholder()
+        existing = self.sources.get('1.0', END).strip()
+        self.sources.insert(END, ('\n' if existing else '') + clip + '\n')
+        self._update_source_count()
+
+    def clear_sources(self):
+        self._placeholder_active = False
+        self.sources.delete('1.0', END)
+        self._restore_placeholder()
+
     def pick(self):
-        files=filedialog.askopenfilenames(filetypes=[('Video','*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts'),('Tất cả','*.*')]);
-        if files: self.sources.insert(END, ('\n' if self.sources.get('1.0',END).strip() else '')+'\n'.join(files)+'\n')
+        files = filedialog.askopenfilenames(filetypes=[('Video', '*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts'), ('Tất cả', '*.*')])
+        if files:
+            self._clear_placeholder()
+            self.sources.insert(END, ('\n' if self.sources.get('1.0', END).strip() else '') + '\n'.join(files) + '\n')
+            self._update_source_count()
+
     def pick_out(self):
-        path=filedialog.askdirectory();
-        if path: self.output.set(path)
+        path = filedialog.askdirectory()
+        if path:
+            self.output.set(path)
+
     def pick_cookies(self):
-        path=filedialog.askopenfilename(filetypes=[('Cookies Netscape','*.txt'),('Tất cả','*.*')])
-        if path: self.cookies.set(path)
+        path = filedialog.askopenfilename(filetypes=[('Cookies Netscape', '*.txt'), ('Tất cả', '*.*')])
+        if path:
+            self.cookies.set(path)
+
     def append(self, text):
         self.log.configure(state='normal')
         try:
-            self.log.insert(END, str(text) + '\n')
+            for line in str(text).splitlines():
+                lower = line.lower()
+                if line.startswith('--- Video'):
+                    tag = 'video'
+                elif 'lỗi' in lower or 'thất bại' in lower:
+                    tag = 'err'
+                elif 'cảnh báo' in lower:
+                    tag = 'warn'
+                elif any(k in lower for k in ('hoàn tất', 'thành công', 'sẵn sàng', 'đã áp dụng')):
+                    tag = 'ok'
+                else:
+                    tag = 'info'
+                self.log.insert(END, line + '\n', tag)
             # Keep a bounded preview. Detailed diagnostics stay in the video folder.
             self.log.delete('1.0', 'end - 1501 lines')
             self.log.delete('1.0', 'end - 250000 chars')
@@ -158,8 +900,10 @@ class App(Tk):
             self.log.configure(state='disabled')
 
     def start(self):
-        if self.worker and self.worker.is_alive(): return
-        lines = self.sources.get('1.0', END).splitlines()
+        if self.worker and self.worker.is_alive():
+            return
+        raw_sources = '' if getattr(self, '_placeholder_active', False) is True else self.sources.get('1.0', END)
+        lines = raw_sources.splitlines()
         cleaned_sources = (extract_source(line) for line in lines)
         sources = list(dict.fromkeys(source for source in cleaned_sources if source))
         output = self.output.get().strip().strip('"').strip()
@@ -167,13 +911,15 @@ class App(Tk):
             if not sources or not output:
                 raise ValueError('Nhập ít nhất một nguồn và thư mục kết quả.')
             music, mask = float(self.music.get()), int(self.mask.get())
-            if not 0<=music<=100 or not 0<=mask<=40: raise ValueError('Nhạc nền 0–100%, vùng che 0–40%.')
+            if not 0 <= music <= 100 or not 0 <= mask <= 40:
+                raise ValueError('Nhạc nền 0–100%, vùng che 0–40%.')
             raw_cookies = self.cookies.get()
             cookies_text = raw_cookies.strip().strip('"').strip() if isinstance(raw_cookies, str) else ''
             cookies_path = Path(cookies_text).expanduser() if cookies_text else None
             if cookies_path and not cookies_path.is_file():
                 raise ValueError(f'File cookies không tồn tại: {cookies_path}')
-            tool('ffmpeg'); tool('ffprobe')
+            tool('ffmpeg')
+            tool('ffprobe')
             burn = bool(self.burn.get())
             export_clean = bool(self.export_clean.get())
             opts = dict(
@@ -186,8 +932,16 @@ class App(Tk):
                 mask_percent=mask,
                 cookies_file=cookies_path,
             )
-        except Exception as exc: messagebox.showerror('Cấu hình',str(exc)); return
-        self.stop.clear(); self.startbtn.configure(state='disabled'); self.stopbtn.configure(state='normal'); self.progress.set(0); self.last=None
+        except Exception as exc:
+            messagebox.showerror('Cấu hình', str(exc))
+            return
+        self.stop.clear()
+        self.startbtn.configure(state='disabled')
+        self.stopbtn.configure(state='normal')
+        self.progress.set(0)
+        self.last = None
+        if hasattr(self, 'stepper'):
+            self.stepper.set_state(0)
         if hasattr(self, 'updatebtn'):
             self.updatebtn.configure(state='disabled')
         try:
@@ -202,8 +956,13 @@ class App(Tk):
             self.status.set('Không thể bắt đầu xử lý.')
             messagebox.showerror('DoRa Studio', f'Không khởi tạo được luồng xử lý. Chi tiết: {exc}')
             return
-        self.status.set('Đang xử lý…')
-    def cancel(self): self.stop.set(); self.stopbtn.configure(state='disabled'); self.status.set('Đang dừng video và các tiến trình con…')
+        self.status.set('Đang khởi động xử lý…')
+
+    def cancel(self):
+        self.stop.set()
+        self.stopbtn.configure(state='disabled')
+        self.status.set('Đang dừng video và các tiến trình con…')
+
     def poll(self):
         try:
             values, lines = self.events.drain()
@@ -214,12 +973,23 @@ class App(Tk):
                 self.stopbtn.configure(state='disabled')
                 if hasattr(self, 'updatebtn'):
                     self.updatebtn.configure(state='normal')
-                self.status.set(values['done'])
-                lines.append(values['done'])
+                done_text = values['done']
+                self.status.set(done_text)
+                lines.append(done_text)
+                if hasattr(self, 'stepper'):
+                    if '0 lỗi' in done_text and not done_text.startswith('Đã dừng'):
+                        self.stepper.set_state(len(PIPELINE_STEPS))
+                    elif 'lỗi' in done_text and '0 lỗi' not in done_text:
+                        self.stepper.set_state(max(0, getattr(self.stepper, '_active', 0)), failed=True)
             if 'progress' in values:
                 self.progress.set(values['progress'])
             if 'done' not in values and 'status' in values and not self.stop.is_set():
-                self.status.set(f"{self.progress.get():.0f}% · {values['status']}")
+                st = values['status']
+                self.status.set(st)
+                if hasattr(self, 'stepper'):
+                    idx = _step_index_from_status(st)
+                    if idx >= 0:
+                        self.stepper.set_state(idx)
             if lines:
                 self.append('\n'.join(lines)[-65536:])
             if 'update_checked' in values:
@@ -270,9 +1040,13 @@ class App(Tk):
                 messagebox.showinfo('Cập nhật', f'DoRa Studio v{APP_VERSION} đang là phiên bản mới nhất.')
             return
         if hasattr(self, 'updatebtn'):
-            self.updatebtn.configure(text=f'Cập nhật (v{info.new_version})')
+            self.updatebtn.configure(
+                text=f'★ v{info.new_version}',
+                bg_color=THEME['warning'], hover_color=THEME['warning_hover'],
+                fg_color='#0F172A', border_color=THEME['warning'],
+            )
         if not manual:
-            self.append(f'Có bản cập nhật mới v{info.new_version}. Bấm nút "Cập nhật" để nâng cấp.')
+            self.append(f'Có bản cập nhật mới v{info.new_version}. Bấm nút "★ v{info.new_version}" góc trên phải để nâng cấp.')
             return
         self.status.set(f'Có bản cập nhật mới v{info.new_version}')
         if info.mode == 'patch':
@@ -369,9 +1143,13 @@ class App(Tk):
             p = self.last or Path(output).expanduser()
             p.mkdir(parents=True, exist_ok=True)
             open_path(p)
-        except Exception as exc: messagebox.showerror('Lỗi',str(exc))
+        except Exception as exc:
+            messagebox.showerror('Lỗi', str(exc))
+
     def preview(self):
-        if not self.last: messagebox.showinfo('Xem video','Chưa có kết quả thành công trong phiên này.'); return
+        if not self.last:
+            messagebox.showinfo('Xem video', 'Chưa có kết quả thành công trong phiên này.')
+            return
         try:
             target = self.last / 'video_vi_sub.mp4'
             if not target.is_file():
@@ -379,10 +1157,10 @@ class App(Tk):
             if not target.is_file():
                 raise FileNotFoundError('Không tìm thấy tệp video kết quả trong thư mục.')
             open_path(target)
-        except Exception as exc: messagebox.showerror('Lỗi',str(exc))
-    def history(self):
-        from tkinter import Toplevel
+        except Exception as exc:
+            messagebox.showerror('Lỗi', str(exc))
 
+    def history(self):
         try:
             # A busy writer must not freeze Tk or block the Stop button.
             with connect_history(timeout=0.1) as db:
@@ -395,17 +1173,70 @@ class App(Tk):
                 detail = f'Lịch sử đang bận, hãy mở lại sau vài giây. Chi tiết: {exc}'
             messagebox.showerror('Lịch sử', detail, parent=self)
             return
-        win=Toplevel(self); win.title('Lịch sử xử lý'); win.geometry('900x420'); cols=('date','status','source','out'); tree=ttk.Treeview(win,columns=cols,show='headings')
-        for col,caption,width in zip(cols,['Thời gian UTC','Trạng thái','Nguồn','Kết quả'],[150,110,260,350]): tree.heading(col,text=caption); tree.column(col,width=width)
+
+        win = Toplevel(self)
+        win.title('Lịch sử xử lý — DoRa Studio')
+        win.geometry('960x460')
+        win.configure(bg=THEME['bg'])
+        _enable_windows_polish(win)
+
+        body = Frame(win, bg=THEME['bg'], padx=14, pady=14)
+        body.pack(fill='both', expand=True)
+        cols = ('date', 'status', 'source', 'out')
+        tree_wrap = Frame(body, bg=THEME['border'], padx=1, pady=1)
+        tree_wrap.pack(fill='both', expand=True)
+        tree = ttk.Treeview(tree_wrap, columns=cols, show='headings', style='Dark.Treeview')
+        for col, caption, width in zip(cols, ['Thời gian UTC', 'Trạng thái', 'Nguồn', 'Thư mục kết quả'], [155, 105, 310, 340]):
+            tree.heading(col, text=caption)
+            tree.column(col, width=width)
         for row in rows:
             tree.insert('', END, values=row)
-        def open_selected(event=None):
-            if tree.selection():
-                p=tree.item(tree.selection()[0],'values')[3]
-                if p and Path(p).exists(): open_path(Path(p))
-        tree.bind('<Double-1>',open_selected); tree.pack(fill='both',expand=True); ttk.Button(win,text='Mở thư mục đã chọn',command=open_selected).pack(pady=5)
+        bar = ttk.Scrollbar(tree_wrap, command=tree.yview, style='Dark.Vertical.TScrollbar')
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side='right', fill='y')
+        tree.pack(side='left', fill='both', expand=True)
+
+        def selected_folder() -> Path | None:
+            if not tree.selection():
+                return None
+            p = tree.item(tree.selection()[0], 'values')[3]
+            return Path(p) if p and Path(p).exists() else None
+
+        def open_selected(_=None):
+            folder = selected_folder()
+            if folder:
+                open_path(folder)
+
+        def play_selected():
+            folder = selected_folder()
+            if not folder:
+                return
+            for name in ('video_vi_sub.mp4', 'video_vi_clean.mp4'):
+                if (folder / name).is_file():
+                    open_path(folder / name)
+                    return
+            messagebox.showinfo('Xem video', 'Thư mục này chưa có tệp video hoàn chỉnh.', parent=win)
+
+        tree.bind('<Double-1>', open_selected)
+        btns = Frame(body, bg=THEME['bg'])
+        btns.pack(fill='x', pady=(10, 0))
+        ModernButton(
+            btns, text='▶ Xem video', command=play_selected,
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
+            width=120, height=34, radius=8, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['bg'],
+        ).pack(side='right')
+        ModernButton(
+            btns, text='Mở thư mục', command=open_selected,
+            width=116, height=34, radius=8, font=(UI_FONT, 9), parent_bg=THEME['bg'],
+        ).pack(side='right', padx=(0, 8))
+
     def close(self):
-        if self.worker and self.worker.is_alive(): messagebox.showinfo('Đang xử lý','Bấm Dừng để kết thúc tiến trình xử lý trước khi đóng.'); return
+        if self.worker and self.worker.is_alive():
+            messagebox.showinfo('Đang xử lý', 'Bấm Dừng để kết thúc tiến trình xử lý trước khi đóng.')
+            return
         self.destroy()
 
-if __name__=='__main__': App().mainloop()
+
+if __name__ == '__main__':
+    _enable_windows_polish()
+    App().mainloop()
