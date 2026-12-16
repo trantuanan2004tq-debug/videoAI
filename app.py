@@ -4,7 +4,7 @@ from contextlib import closing, contextmanager
 from collections import deque
 from pathlib import Path
 from tkinter import Tk, TclError, StringVar, BooleanVar, DoubleVar, IntVar, Text, Frame, Label, END, messagebox, filedialog, ttk
-from pipeline import Config, Cancelled, DATA, tool
+from pipeline import Config, Cancelled, DATA, extract_source, tool
 from supervisor import VideoJob
 
 
@@ -111,19 +111,22 @@ class App(Tk):
         self.title('DoRa Studio 2.0 | AI Video Translator'); self.geometry('960x760'); self.minsize(820,650)
         self.configure(bg='#f3f6fa'); self.events=UiEvents(); self.stop=threading.Event(); self.worker=None; self.last=None
         self.output=StringVar(value=str(Path.home()/'Videos'/'DoRaStudio')); self.whisper=StringVar(value='small'); self.keep=BooleanVar(value=True)
+        self.burn=BooleanVar(value=True); self.export_clean=BooleanVar(value=False); self.cookies=StringVar(value='')
         self.music=DoubleVar(value=35); self.mask=IntVar(value=0); self.progress=DoubleVar(value=0); self.status=StringVar(value='Sẵn sàng')
         style=ttk.Style(self); style.theme_use('clam'); style.configure('TFrame',background='#f3f6fa'); style.configure('TLabel',background='#f3f6fa',foreground='#18324a',font=('Segoe UI',10)); style.configure('TCheckbutton',background='#f3f6fa',font=('Segoe UI',10)); style.configure('TButton',padding=7,font=('Segoe UI',10)); style.configure('Accent.TButton',background='#1467b4',foreground='white',font=('Segoe UI',11,'bold')); style.map('Accent.TButton',background=[('active','#0c508e'),('disabled','#a6b8ca')]); style.configure('Horizontal.TProgressbar',background='#1467b4')
         main=ttk.Frame(self,padding=16); main.pack(fill='both',expand=True); main.columnconfigure(0,weight=1); main.rowconfigure(6,weight=1)
         header=Frame(main,bg='#14283e',padx=16,pady=11); header.grid(row=0,column=0,sticky='ew',pady=(0,10))
         Label(header,text='DoRa Studio  /  2.0',bg='#14283e',fg='white',font=('Segoe UI',21,'bold')).pack(anchor='w'); Label(header,text='TRUNG → VIỆT   •   GIỌNG NỮ OFFLINE   •   FULL HD   •   KHÔNG CẦN CAPCUT',bg='#14283e',fg='#adcbe6',font=('Segoe UI',10)).pack(anchor='w')
         source=ttk.Frame(main); source.grid(row=1,column=0,sticky='ew'); source.columnconfigure(0,weight=1)
-        ttk.Label(source,text='Nguồn video — mỗi dòng một URL hoặc đường dẫn file').grid(row=0,column=0,sticky='w'); ttk.Button(source,text='Thêm video từ máy',command=self.pick).grid(row=0,column=1,padx=(8,0))
+        ttk.Label(source,text='Nguồn video — mỗi dòng một URL (hỗ trợ dán cả đoạn chia sẻ) hoặc đường dẫn file').grid(row=0,column=0,sticky='w'); ttk.Button(source,text='Thêm video từ máy',command=self.pick).grid(row=0,column=1,padx=(8,0))
         self.sources=Text(source,height=4,wrap='none',font=('Segoe UI',10),relief='solid',bd=1); self.sources.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(3,8))
-        out=ttk.Frame(main); out.grid(row=2,column=0,sticky='ew'); out.columnconfigure(1,weight=1); ttk.Label(out,text='Thư mục kết quả').grid(row=0,column=0,padx=(0,10)); ttk.Entry(out,textvariable=self.output).grid(row=0,column=1,sticky='ew'); ttk.Button(out,text='Chọn',command=self.pick_out).grid(row=0,column=2,padx=(8,0))
-        opts=ttk.Frame(main); opts.grid(row=3,column=0,sticky='ew',pady=8); opts.columnconfigure(1,weight=1); opts.columnconfigure(3,weight=1)
-        ttk.Label(opts,text='Whisper CPU').grid(row=0,column=0,sticky='w'); ttk.Combobox(opts,textvariable=self.whisper,values=['tiny','base','small','medium'],state='readonly',width=10).grid(row=0,column=1,sticky='w',padx=8); ttk.Checkbutton(opts,text='Giữ nhạc nền (Demucs)',variable=self.keep).grid(row=0,column=2,columnspan=2,sticky='w')
-        ttk.Label(opts,text='Nhạc nền (%)').grid(row=1,column=0,sticky='w',pady=5); ttk.Spinbox(opts,from_=0,to=100,textvariable=self.music,width=8).grid(row=1,column=1,sticky='w',padx=8); ttk.Label(opts,text='Che vùng dưới (%)').grid(row=1,column=2,sticky='w'); ttk.Spinbox(opts,from_=0,to=40,textvariable=self.mask,width=8).grid(row=1,column=3,sticky='w',padx=8)
-        ttk.Label(opts,text='0 = không che; vùng che cố định, không tự nhận diện chữ. Video xuất có cả bản phụ đề và bản sạch.').grid(row=2,column=0,columnspan=4,sticky='w')
+        out=ttk.Frame(main); out.grid(row=2,column=0,sticky='ew'); out.columnconfigure(1,weight=1)
+        ttk.Label(out,text='Thư mục kết quả').grid(row=0,column=0,sticky='w',padx=(0,10)); ttk.Entry(out,textvariable=self.output).grid(row=0,column=1,sticky='ew'); ttk.Button(out,text='Chọn',command=self.pick_out).grid(row=0,column=2,padx=(8,0))
+        ttk.Label(out,text='Cookies yt-dlp (tùy chọn)').grid(row=1,column=0,sticky='w',padx=(0,10),pady=(6,0)); ttk.Entry(out,textvariable=self.cookies).grid(row=1,column=1,sticky='ew',pady=(6,0)); ttk.Button(out,text='Chọn',command=self.pick_cookies).grid(row=1,column=2,padx=(8,0),pady=(6,0))
+        opts=ttk.Frame(main); opts.grid(row=3,column=0,sticky='ew',pady=8); opts.columnconfigure(1,weight=1); opts.columnconfigure(3,weight=1); opts.columnconfigure(4,weight=1)
+        ttk.Label(opts,text='Whisper CPU').grid(row=0,column=0,sticky='w'); ttk.Combobox(opts,textvariable=self.whisper,values=['tiny','base','small','medium'],state='readonly',width=10).grid(row=0,column=1,sticky='w',padx=8); ttk.Checkbutton(opts,text='Giữ nhạc nền (Demucs)',variable=self.keep).grid(row=0,column=2,columnspan=2,sticky='w'); ttk.Checkbutton(opts,text='Gắn phụ đề cứng',variable=self.burn).grid(row=0,column=4,sticky='w')
+        ttk.Label(opts,text='Nhạc nền (%)').grid(row=1,column=0,sticky='w',pady=5); ttk.Spinbox(opts,from_=0,to=100,textvariable=self.music,width=8).grid(row=1,column=1,sticky='w',padx=8); ttk.Label(opts,text='Che vùng dưới (%)').grid(row=1,column=2,sticky='w'); ttk.Spinbox(opts,from_=0,to=40,textvariable=self.mask,width=8).grid(row=1,column=3,sticky='w',padx=8); ttk.Checkbutton(opts,text='Xuất thêm bản sạch',variable=self.export_clean).grid(row=1,column=4,sticky='w')
+        ttk.Label(opts,text='0 = không che; vùng che cố định, không tự nhận diện chữ. Tắt "Xuất thêm bản sạch" giúp xuất nhanh hơn.').grid(row=2,column=0,columnspan=5,sticky='w')
         actions=ttk.Frame(main); actions.grid(row=4,column=0,sticky='ew',pady=(0,8)); self.startbtn=ttk.Button(actions,text='▶  Bắt đầu xử lý',style='Accent.TButton',command=self.start); self.startbtn.pack(side='left'); self.stopbtn=ttk.Button(actions,text='Dừng',state='disabled',command=self.cancel); self.stopbtn.pack(side='left',padx=6)
         ttk.Button(actions,text='Lịch sử',command=self.history).pack(side='right'); ttk.Button(actions,text='Xem video',command=self.preview).pack(side='right',padx=5); ttk.Button(actions,text='Mở kết quả',command=self.open_output).pack(side='right')
         progress=ttk.Frame(main); progress.grid(row=5,column=0,sticky='ew'); ttk.Progressbar(progress,variable=self.progress,maximum=100).pack(fill='x'); ttk.Label(progress,textvariable=self.status).pack(anchor='w',pady=4)
@@ -137,6 +140,9 @@ class App(Tk):
     def pick_out(self):
         path=filedialog.askdirectory();
         if path: self.output.set(path)
+    def pick_cookies(self):
+        path=filedialog.askopenfilename(filetypes=[('Cookies Netscape','*.txt'),('Tất cả','*.*')])
+        if path: self.cookies.set(path)
     def append(self, text):
         self.log.configure(state='normal')
         try:
@@ -151,7 +157,7 @@ class App(Tk):
     def start(self):
         if self.worker and self.worker.is_alive(): return
         lines = self.sources.get('1.0', END).splitlines()
-        cleaned_sources = (line.strip().strip('"').strip() for line in lines)
+        cleaned_sources = (extract_source(line) for line in lines)
         sources = list(dict.fromkeys(source for source in cleaned_sources if source))
         output = self.output.get().strip().strip('"').strip()
         try:
@@ -159,8 +165,24 @@ class App(Tk):
                 raise ValueError('Nhập ít nhất một nguồn và thư mục kết quả.')
             music, mask = float(self.music.get()), int(self.mask.get())
             if not 0<=music<=100 or not 0<=mask<=40: raise ValueError('Nhạc nền 0–100%, vùng che 0–40%.')
+            raw_cookies = self.cookies.get()
+            cookies_text = raw_cookies.strip().strip('"').strip() if isinstance(raw_cookies, str) else ''
+            cookies_path = Path(cookies_text).expanduser() if cookies_text else None
+            if cookies_path and not cookies_path.is_file():
+                raise ValueError(f'File cookies không tồn tại: {cookies_path}')
             tool('ffmpeg'); tool('ffprobe')
-            opts=dict(output=Path(output).expanduser(),whisper=self.whisper.get(),keep_music=self.keep.get(),music_volume=music/100,mask_percent=mask)
+            burn = bool(self.burn.get())
+            export_clean = bool(self.export_clean.get())
+            opts = dict(
+                output=Path(output).expanduser(),
+                whisper=self.whisper.get(),
+                keep_music=self.keep.get(),
+                burn=burn,
+                export_clean=export_clean,
+                music_volume=music / 100,
+                mask_percent=mask,
+                cookies_file=cookies_path,
+            )
         except Exception as exc: messagebox.showerror('Cấu hình',str(exc)); return
         self.stop.clear(); self.startbtn.configure(state='disabled'); self.stopbtn.configure(state='normal'); self.progress.set(0); self.last=None
         try:
@@ -199,11 +221,22 @@ class App(Tk):
 
     def open_output(self):
         try:
-            p=self.last or Path(self.output.get()); p.mkdir(parents=True,exist_ok=True); open_path(p)
+            output = self.output.get().strip().strip('"').strip()
+            if not self.last and not output:
+                raise ValueError('Chưa chọn thư mục kết quả.')
+            p = self.last or Path(output).expanduser()
+            p.mkdir(parents=True, exist_ok=True)
+            open_path(p)
         except Exception as exc: messagebox.showerror('Lỗi',str(exc))
     def preview(self):
         if not self.last: messagebox.showinfo('Xem video','Chưa có kết quả thành công trong phiên này.'); return
-        try: open_path(self.last/'video_vi_sub.mp4')
+        try:
+            target = self.last / 'video_vi_sub.mp4'
+            if not target.is_file():
+                target = self.last / 'video_vi_clean.mp4'
+            if not target.is_file():
+                raise FileNotFoundError('Không tìm thấy tệp video kết quả trong thư mục.')
+            open_path(target)
         except Exception as exc: messagebox.showerror('Lỗi',str(exc))
     def history(self):
         from tkinter import Toplevel

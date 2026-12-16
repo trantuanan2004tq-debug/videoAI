@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from pipeline import (
     RATE, Cancelled, Config, Pipeline, Segment, _marian_model_dir, _media_duration, _render_size,
-    atempo_filters, normalize_segments, timestamp, write_srt,
+    _subtitle_style, atempo_filters, extract_source, normalize_segments, timestamp, write_srt,
 )
 
 class Helpers(unittest.TestCase):
@@ -28,6 +28,30 @@ class Helpers(unittest.TestCase):
         for value in (0, -1, float('inf'), float('-inf'), float('nan')):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 atempo_filters(value)
+
+    def test_extract_source_handles_share_text_and_local_files(self):
+        self.assertEqual(
+            extract_source('7.12 复制打开抖音 https://v.douyin.com/abc123/！'),
+            'https://v.douyin.com/abc123/',
+        )
+        self.assertEqual(
+            extract_source('  "https://www.youtube.com/watch?v=dQw4w9WgXcQ"  '),
+            'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        )
+        with tempfile.TemporaryDirectory() as d:
+            local = Path(d) / 'video.mp4'
+            local.write_bytes(b'ok')
+            self.assertEqual(extract_source(f'  "{local}"  '), str(local))
+
+    def test_subtitle_style_varies_by_orientation_and_mask(self):
+        portrait = _subtitle_style(1080, 1920, 0)
+        landscape = _subtitle_style(1920, 1080, 0)
+        masked = _subtitle_style(1080, 1920, 20)
+        self.assertIn('FontSize=12', portrait)
+        self.assertIn('MarginV=36', portrait)
+        self.assertIn('FontSize=16', landscape)
+        self.assertIn('MarginV=18', landscape)
+        self.assertIn('MarginV=14', masked)
 
     def test_duration_uses_valid_stream_then_container(self):
         self.assertEqual(_media_duration({'duration': '1.5'}, {'format': {'duration': '2.5'}}), 1.5)
@@ -235,6 +259,153 @@ class MarianCache(unittest.TestCase):
         self.hub.snapshot_download.side_effect = snapshot
         self.assertEqual(_marian_model_dir(self.model, Mock()), self.folder)
         self.assertTrue(self.hub.snapshot_download.call_args.kwargs['force_download'])
+
+
+class PipelineFixes(unittest.TestCase):
+    def _make_pipe(self, dest: Path, **kwargs):
+        with patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+            pipe = Pipeline(Config(kwargs.pop('source', 'unused'), dest, **kwargs), Mock(), Mock(), Event())
+        pipe.dest = dest
+        pipe.work = dest / '_work'
+        pipe.work.mkdir(exist_ok=True)
+        return pipe
+
+    def test_acquire_extracts_share_url_and_passes_cookies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            cookies = dest / 'cookies.txt'
+            cookies.write_text('# Netscape HTTP Cookie File\n', encoding='utf-8')
+            pipe = self._make_pipe(
+                dest,
+                source='7.12 复制打开抖音 https://v.douyin.com/abc123/！',
+                cookies_file=cookies,
+            )
+
+            def fake_run(args, cwd=None):
+                (pipe.work / 'source.mp4').write_bytes(b'video')
+
+            pipe.run_command = Mock(side_effect=fake_run)
+            result = pipe.acquire()
+            self.assertEqual(result, pipe.work / 'source.mp4')
+            cmd = pipe.run_command.call_args.args[0]
+            self.assertIn('--cookies', cmd)
+            self.assertIn(str(cookies.resolve()), cmd)
+            self.assertEqual(cmd[-1], 'https://v.douyin.com/abc123/')
+
+    def test_acquire_rejects_missing_cookies_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            pipe = self._make_pipe(
+                dest,
+                source='https://example.com/video',
+                cookies_file=dest / 'missing.txt',
+            )
+            pipe.run_command = Mock()
+            with self.assertRaisesRegex(RuntimeError, 'cookies'):
+                pipe.acquire()
+            pipe.run_command.assert_not_called()
+
+    def test_dub_skips_empty_tts_wav_and_uses_gap_without_atempo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            logs = []
+            pipe = self._make_pipe(dest)
+            pipe.log = logs.append
+            pipe.voice_model = Mock(return_value=None)
+            pipe.probe = Mock(side_effect=AssertionError('WAV duration should not call ffprobe'))
+
+            def fake_synth(voice, text, path):
+                with wave.open(str(path), 'wb') as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(RATE)
+                    if text == '...':
+                        w.writeframes(b'')
+                    else:
+                        # 0.90s voice for a 0.50s original segment followed by a 0.60s gap.
+                        w.writeframes(b'\x01\x00' * round(0.90 * RATE))
+
+            ff_calls = []
+
+            def fake_ff(*args, cwd=None):
+                ff_calls.append(args)
+                out_wav = Path(args[-1])
+                with wave.open(str(out_wav), 'wb') as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(RATE)
+                    w.writeframes(b'\x02\x00' * round(0.90 * RATE))
+
+            pipe.synthesize = fake_synth
+            pipe.ff = fake_ff
+            rows = [
+                Segment(0.0, 0.4, '…', '...'),
+                Segment(0.5, 1.0, '你好', 'Xin chào tất cả mọi người'),
+                Segment(1.6, 2.0, '再见', 'Tạm biệt'),
+            ]
+            out_wav = dest / 'voice_vi.wav'
+            pipe.dub(rows, 2.5, out_wav)
+            self.assertTrue(any('giữ im lặng' in msg for msg in logs))
+            # Segment 2 borrows the gap up to 1.56s, so 0.90s fits without atempo.
+            af_seg2 = ff_calls[0][ff_calls[0].index('-af') + 1]
+            self.assertEqual(af_seg2, 'apad')
+            with wave.open(str(out_wav), 'rb') as w:
+                self.assertEqual(w.getnframes(), round(2.5 * RATE))
+
+    def test_render_sub_only_skips_clean_and_encodes_from_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            source = dest / 'in.mp4'
+            source.write_bytes(b'src')
+            pipe = self._make_pipe(dest, source=str(source), keep_music=False, burn=True, export_clean=False)
+            pipe.dub = Mock()
+
+            def fake_ff(*args, cwd=None):
+                Path(args[-1]).write_bytes(b'out')
+
+            pipe.ff = Mock(side_effect=fake_ff)
+            pipe._render([Segment(0.2, 0.8, '你好', 'Xin chào')], str(source), 1.0, 1080, 1920, 0)
+            self.assertFalse((dest / 'video_vi_clean.mp4').exists())
+            self.assertTrue((dest / 'video_vi_sub.mp4').exists())
+            # Only 2 ff calls total: audio_mix.wav + video_vi_sub.mp4 (no clean MP4 pass).
+            self.assertEqual(pipe.ff.call_count, 2)
+            sub_args = pipe.ff.call_args_list[1].args
+            self.assertIn(str(source.resolve()), sub_args)
+            self.assertNotIn('video_vi_clean.mp4', sub_args)
+            self.assertIn('FontSize=12', sub_args[sub_args.index('-vf') + 1])
+
+    def test_piper_offline_and_zero_byte_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            model_file = dest / 'voice.onnx'
+            cfg_file = dest / 'voice.onnx.json'
+            model_file.write_bytes(b'')
+            cfg_file.write_bytes(b'{}')
+            hub = ModuleType('huggingface_hub')
+            hub.constants = SimpleNamespace(HF_HUB_OFFLINE=True)
+            errors = ModuleType('huggingface_hub.errors')
+            errors.LocalEntryNotFoundError = type('LocalEntryNotFoundError', (Exception,), {})
+            piper_mod = ModuleType('piper')
+            piper_mod.PiperVoice = SimpleNamespace(load=Mock(return_value='VOICE'))
+
+            def fake_download(repo, filename, **kwargs):
+                target = cfg_file if filename.endswith('.json') else model_file
+                if kwargs.get('force_download'):
+                    target.write_bytes(b'onnx-weights')
+                return str(target)
+
+            hub.hf_hub_download = Mock(side_effect=fake_download)
+            pipe = self._make_pipe(dest)
+            with patch.dict(sys.modules, {
+                'huggingface_hub': hub,
+                'huggingface_hub.errors': errors,
+                'piper': piper_mod,
+            }):
+                with self.assertRaisesRegex(RuntimeError, 'offline'):
+                    pipe.voice_model()
+                hub.constants.HF_HUB_OFFLINE = False
+                self.assertEqual(pipe.voice_model(), 'VOICE')
+                self.assertTrue(any(c.kwargs.get('force_download') for c in hub.hf_hub_download.call_args_list))
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'Need FFmpeg on PATH')

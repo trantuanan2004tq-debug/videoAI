@@ -47,9 +47,9 @@ py -3.11 -m venv .venv
 
 ## 4. Sử dụng
 
-- Dán một hoặc nhiều URL (mỗi dòng một URL) hoặc bấm **Thêm video từ máy**. URL chỉ hoạt động nếu yt-dlp hỗ trợ và nền tảng cho phép; Douyin/Bilibili có thể chặn hoặc yêu cầu đăng nhập. Nếu lỗi, chọn file video đã tải hợp lệ. Không có công cụ vượt DRM hay giới hạn truy cập.
+- Dán một hoặc nhiều URL (mỗi dòng một URL, có thể dán trực tiếp đoạn chia sẻ có chứa link) hoặc bấm **Thêm video từ máy**. URL chỉ hoạt động nếu yt-dlp hỗ trợ và nền tảng cho phép; với Douyin/Bilibili/TikTok cần đăng nhập có thể chọn file **Cookies yt-dlp (tùy chọn)** định dạng Netscape `.txt`. Nếu vẫn lỗi, chọn file video đã tải hợp lệ. Không có công cụ vượt DRM hay giới hạn truy cập.
 - Chọn thư mục xuất, mặc định `Videos/DoRaStudio`. Whisper `small` là mặc định; `base` nhanh hơn; `medium` có thể chính xác hơn nhưng nặng.
-- Giữ nhạc nền mặc định, âm lượng 35%; vùng che dưới mặc định 0%. Có thể đặt 10–20% để che vùng phụ đề dính cứng, nhưng sẽ che cả hình. Đây là dải đen cố định, không dùng OCR, không xóa watermark.
+- Giữ nhạc nền mặc định, âm lượng 35%; vùng che dưới mặc định 0%. Có thể đặt 10–20% để che vùng phụ đề dính cứng, nhưng sẽ che cả hình. Đây là dải đen cố định, không dùng OCR, không xóa watermark. Mặc định xuất bản có phụ đề cứng; tích **Xuất thêm bản sạch** nếu cần cả `video_vi_clean.mp4`.
 - Bấm **Bắt đầu xử lý**. Tác vụ chạy lần lượt, lỗi một video không ngăn video tiếp theo. Bấm **Dừng** để kết thúc bước hiện tại và hủy các video còn lại. Thanh trạng thái hiển thị tên bước và thời gian đã chạy ở bước đó. Tỷ lệ phần trăm là ước lượng theo công đoạn.
 - **Xem video** mở video thành phẩm bằng trình phát mặc định của Windows. **Lịch sử** xem các tác vụ đã chạy. Mỗi video có thư mục riêng, không ghi đè bản gốc.
 
@@ -59,8 +59,8 @@ Nguồn → yt-dlp (URL) hoặc file local → FFmpeg WAV → Faster Whisper →
 
 | File | Nội dung |
 | --- | --- |
-| video_vi_sub.mp4 | Video H.264/AAC, giọng Việt + nhạc nền + phụ đề cứng |
-| video_vi_clean.mp4 | Video lồng tiếng, không có phụ đề Việt cứng |
+| video_vi_sub.mp4 | Video H.264/AAC, giọng Việt + nhạc nền + phụ đề cứng (nếu bật) |
+| video_vi_clean.mp4 | Video lồng tiếng, không có phụ đề Việt cứng (nếu bật hoặc tắt phụ đề cứng) |
 | subtitle_vi.srt / subtitle_zh.srt | Phụ đề Việt / Trung |
 | voice_vi.wav | Track giọng nữ đồng bộ timeline |
 | background.wav | Nhạc nền đã tách (nếu bật) |

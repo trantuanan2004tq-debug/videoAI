@@ -184,6 +184,72 @@ for i in range(80):
             self.job._watch(proc, io.BytesIO(), 2, 'render')
         self.assertLess(clock[0], 5)
 
+    def test_bytes_written_counts_nested_demucs_stems(self):
+        from supervisor import _bytes_written
+
+        nested = self.root / '_work' / 'stems' / 'htdemucs' / 'original'
+        nested.mkdir(parents=True)
+        (nested / 'no_vocals.wav').write_bytes(b'x' * 4096)
+        (self.root / '_work' / 'process.log').write_bytes(b'y' * 9999)
+        self.assertEqual(_bytes_written(self.root), 4096)
+
+    def test_multi_file_download_with_smaller_second_file_resets_counter(self):
+        self.job.dest = self.root
+        log = self.root / 'worker.log'
+        log.write_bytes(b'')
+        proc = Mock()
+        clock = [0.0]
+
+        def tick(seconds):
+            clock[0] += seconds
+            if 0.9 <= clock[0] < 1.2:
+                log.write_bytes(b'100%|#| 484M/484M [00:01]\n')
+            elif 2.4 <= clock[0] < 2.7:
+                with log.open('ab') as f:
+                    f.write(b'12%|#| 1.2M/10M [00:02]\n')
+            elif 3.9 <= clock[0] < 4.2:
+                with log.open('ab') as f:
+                    f.write(b'50%|#| 5.0M/10M [00:03]\n')
+
+        self.job.stop = Mock()
+        self.job.stop.is_set.return_value = False
+        self.job.stop.wait.side_effect = tick
+        proc.poll.side_effect = lambda: None if clock[0] < 5.0 else 0
+        events = io.BytesIO(b'["stage","Whisper small"]\n')
+
+        def read_events(stream):
+            if clock[0] == 0.0:
+                return [('stage', 'Whisper small')]
+            if clock[0] >= 5.0:
+                return [('done', 'recognize')]
+            return []
+
+        with patch('supervisor.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('supervisor._events', side_effect=read_events):
+            self.job._watch(proc, events, 2.2, 'recognize')
+
+    def test_stale_log_from_previous_stage_does_not_mask_stall(self):
+        self.job.dest = self.root
+        log = self.root / 'worker.log'
+        log.write_bytes(b'100%|#| 500M/500M [00:05]\n')
+        proc = Mock()
+        clock = [0.0]
+
+        def tick(seconds):
+            clock[0] += seconds
+            with log.open('ab') as f:
+                f.write(b'still waiting\n')
+
+        self.job.stop = Mock()
+        self.job.stop.is_set.return_value = False
+        self.job.stop.wait.side_effect = tick
+        proc.poll.side_effect = lambda: None if clock[0] < 8 else 73
+        with patch('supervisor.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('supervisor._events', return_value=[]), \
+                self.assertRaises(TimeoutError):
+            self.job._watch(proc, io.BytesIO(), 2, 'translate')
+        self.assertLess(clock[0], 4)
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows job objects')
     def test_losing_last_job_handle_stops_worker_when_gui_dies(self):
         code = "import time,sys; sys.stdin.read(1); time.sleep(0.8); print('still running')"
