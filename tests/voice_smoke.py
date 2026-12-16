@@ -40,7 +40,9 @@ def source_video(folder, *, chinese=False):
         sound = ['-i', str(audio)]
     else:
         sound = ['-f', 'lavfi', '-i', 'sine=frequency=300:duration=3']
-    subprocess.run([tool('ffmpeg'), '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=s=160x90:r=10:d=20',
+    # Keep the fixed test exactly 30 frames, independent of AAC encoder padding.
+    duration = 20 if chinese else 3
+    subprocess.run([tool('ffmpeg'), '-v', 'error', '-y', '-f', 'lavfi', '-i', f'color=s=160x90:r=10:d={duration}',
                     *sound, '-shortest', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(source)],
                    check=True, timeout=60)
     return source
@@ -49,7 +51,12 @@ def source_video(folder, *, chinese=False):
 def check_output(dest, config):
     meta = json.loads((dest / 'voice.json').read_text(encoding='utf-8'))
     assert (meta['voice'], meta['speaker_id']) == (config.voice, config.speaker_id), meta
-    check_wav(dest / 'voice_vi.wav', RATE)
+    frames = check_wav(dest / 'voice_vi.wav', RATE)
+    src = subprocess.check_output([tool('ffprobe'), '-v', 'error', '-select_streams', 'v:0',
+                                   '-show_entries', 'stream=duration', '-of', 'json', config.source], timeout=60)
+    duration = float(json.loads(src)['streams'][0]['duration'])
+    print(f'Source video: {duration}s. Voice WAV: {frames} frames at {RATE} Hz.')
+    assert frames == round(duration * RATE), (frames, duration, RATE)
     for language in ('zh', 'vi'):
         content = (dest / f'subtitle_{language}.srt').read_text(encoding='utf-8-sig')
         assert '-->' in content and content.splitlines()[2].strip(), content
@@ -59,6 +66,8 @@ def check_output(dest, config):
                                           '-of', 'json', str(media)], timeout=60)
         streams = json.loads(result)['streams']
         assert {'video', 'audio'} <= {s['codec_type'] for s in streams}, media
+        for stream in streams:
+            assert abs(float(stream['duration']) - duration) <= 0.11, (name, stream['duration'], duration)
         subprocess.run([tool('ffmpeg'), '-v', 'error', '-xerror', '-i', str(media), '-f', 'null', '-'],
                        timeout=60, check=True)
     assert not (dest / '_work').exists()
