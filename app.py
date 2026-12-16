@@ -6,6 +6,8 @@ from pathlib import Path
 from tkinter import Tk, TclError, StringVar, BooleanVar, DoubleVar, IntVar, Text, Frame, Label, END, messagebox, filedialog, ttk
 from pipeline import Config, Cancelled, DATA, extract_source, tool
 from supervisor import VideoJob
+from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
+from version import APP_VERSION
 
 
 @contextmanager
@@ -108,15 +110,15 @@ class UiEvents:
 class App(Tk):
     def __init__(self):
         super().__init__()
-        self.title('DoRa Studio 2.0 | AI Video Translator'); self.geometry('960x760'); self.minsize(820,650)
-        self.configure(bg='#f3f6fa'); self.events=UiEvents(); self.stop=threading.Event(); self.worker=None; self.last=None
+        self.title(f'DoRa Studio {APP_VERSION} | AI Video Translator'); self.geometry('960x760'); self.minsize(820,650)
+        self.configure(bg='#f3f6fa'); self.events=UiEvents(); self.stop=threading.Event(); self.worker=None; self.update_check_worker=None; self.last=None
         self.output=StringVar(value=str(Path.home()/'DoRaStudio')); self.whisper=StringVar(value='small'); self.keep=BooleanVar(value=True)
         self.burn=BooleanVar(value=True); self.export_clean=BooleanVar(value=False); self.cookies=StringVar(value='')
         self.music=DoubleVar(value=35); self.mask=IntVar(value=0); self.progress=DoubleVar(value=0); self.status=StringVar(value='Sẵn sàng')
         style=ttk.Style(self); style.theme_use('clam'); style.configure('TFrame',background='#f3f6fa'); style.configure('TLabel',background='#f3f6fa',foreground='#18324a',font=('Segoe UI',10)); style.configure('TCheckbutton',background='#f3f6fa',font=('Segoe UI',10)); style.configure('TButton',padding=7,font=('Segoe UI',10)); style.configure('Accent.TButton',background='#1467b4',foreground='white',font=('Segoe UI',11,'bold')); style.map('Accent.TButton',background=[('active','#0c508e'),('disabled','#a6b8ca')]); style.configure('Horizontal.TProgressbar',background='#1467b4')
         main=ttk.Frame(self,padding=16); main.pack(fill='both',expand=True); main.columnconfigure(0,weight=1); main.rowconfigure(6,weight=1)
         header=Frame(main,bg='#14283e',padx=16,pady=11); header.grid(row=0,column=0,sticky='ew',pady=(0,10))
-        Label(header,text='DoRa Studio  /  2.0',bg='#14283e',fg='white',font=('Segoe UI',21,'bold')).pack(anchor='w'); Label(header,text='TRUNG → VIỆT   •   GIỌNG NỮ OFFLINE   •   FULL HD   •   KHÔNG CẦN CAPCUT',bg='#14283e',fg='#adcbe6',font=('Segoe UI',10)).pack(anchor='w')
+        Label(header,text=f'DoRa Studio  /  {APP_VERSION}',bg='#14283e',fg='white',font=('Segoe UI',21,'bold')).pack(anchor='w'); Label(header,text='TRUNG → VIỆT   •   GIỌNG NỮ OFFLINE   •   FULL HD   •   KHÔNG CẦN CAPCUT',bg='#14283e',fg='#adcbe6',font=('Segoe UI',10)).pack(anchor='w')
         source=ttk.Frame(main); source.grid(row=1,column=0,sticky='ew'); source.columnconfigure(0,weight=1)
         ttk.Label(source,text='Nguồn video — mỗi dòng một URL (hỗ trợ dán cả đoạn chia sẻ) hoặc đường dẫn file').grid(row=0,column=0,sticky='w'); ttk.Button(source,text='Thêm video từ máy',command=self.pick).grid(row=0,column=1,padx=(8,0))
         self.sources=Text(source,height=4,wrap='none',font=('Segoe UI',10),relief='solid',bd=1); self.sources.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(3,8))
@@ -128,12 +130,13 @@ class App(Tk):
         ttk.Label(opts,text='Nhạc nền (%)').grid(row=1,column=0,sticky='w',pady=5); ttk.Spinbox(opts,from_=0,to=100,textvariable=self.music,width=8).grid(row=1,column=1,sticky='w',padx=8); ttk.Label(opts,text='Che vùng dưới (%)').grid(row=1,column=2,sticky='w'); ttk.Spinbox(opts,from_=0,to=40,textvariable=self.mask,width=8).grid(row=1,column=3,sticky='w',padx=8); ttk.Checkbutton(opts,text='Xuất thêm bản sạch',variable=self.export_clean).grid(row=1,column=4,sticky='w')
         ttk.Label(opts,text='0 = không che; vùng che cố định, không tự nhận diện chữ. Tắt "Xuất thêm bản sạch" giúp xuất nhanh hơn.').grid(row=2,column=0,columnspan=5,sticky='w')
         actions=ttk.Frame(main); actions.grid(row=4,column=0,sticky='ew',pady=(0,8)); self.startbtn=ttk.Button(actions,text='▶  Bắt đầu xử lý',style='Accent.TButton',command=self.start); self.startbtn.pack(side='left'); self.stopbtn=ttk.Button(actions,text='Dừng',state='disabled',command=self.cancel); self.stopbtn.pack(side='left',padx=6)
-        ttk.Button(actions,text='Lịch sử',command=self.history).pack(side='right'); ttk.Button(actions,text='Xem video',command=self.preview).pack(side='right',padx=5); ttk.Button(actions,text='Mở kết quả',command=self.open_output).pack(side='right')
+        self.updatebtn=ttk.Button(actions,text='Cập nhật',command=lambda:self.check_updates(manual=True)); self.updatebtn.pack(side='right')
+        ttk.Button(actions,text='Lịch sử',command=self.history).pack(side='right',padx=(0,5)); ttk.Button(actions,text='Xem video',command=self.preview).pack(side='right',padx=5); ttk.Button(actions,text='Mở kết quả',command=self.open_output).pack(side='right')
         progress=ttk.Frame(main); progress.grid(row=5,column=0,sticky='ew'); ttk.Progressbar(progress,variable=self.progress,maximum=100).pack(fill='x'); ttk.Label(progress,textvariable=self.status).pack(anchor='w',pady=4)
         logs=ttk.Frame(main); logs.grid(row=6,column=0,sticky='nsew'); self.log=Text(logs,height=8,wrap='word',font=('Consolas',10),bg='white',fg='#23354a',state='disabled',relief='flat',padx=8,pady=6); bar=ttk.Scrollbar(logs,command=self.log.yview); self.log.configure(yscrollcommand=bar.set); bar.pack(side='right',fill='y'); self.log.pack(side='left',fill='both',expand=True)
         ttk.Label(main,text='Lần đầu cần Internet tải mô hình. Chỉ xử lý video có quyền sử dụng; không vượt DRM/đăng nhập.').grid(row=7,column=0,sticky='w',pady=(8,0))
-        self.protocol('WM_DELETE_WINDOW',self.close); self.after(100,self.poll)
-        self.append('Sẵn sàng. Không yêu cầu API key. Mô hình sẽ được lưu trong LocalAppData/DoRaStudio/models.')
+        self.protocol('WM_DELETE_WINDOW',self.close); self.after(100,self.poll); self.after(2000,lambda:self.check_updates(manual=False))
+        self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng. Không yêu cầu API key. Mô hình sẽ được lưu trong LocalAppData/DoRaStudio/models.')
     def pick(self):
         files=filedialog.askopenfilenames(filetypes=[('Video','*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts'),('Tất cả','*.*')]);
         if files: self.sources.insert(END, ('\n' if self.sources.get('1.0',END).strip() else '')+'\n'.join(files)+'\n')
@@ -185,6 +188,8 @@ class App(Tk):
             )
         except Exception as exc: messagebox.showerror('Cấu hình',str(exc)); return
         self.stop.clear(); self.startbtn.configure(state='disabled'); self.stopbtn.configure(state='normal'); self.progress.set(0); self.last=None
+        if hasattr(self, 'updatebtn'):
+            self.updatebtn.configure(state='disabled')
         try:
             self.worker = threading.Thread(target=run_batch, args=(sources, opts, self.stop, self.events.put), daemon=True)
             self.worker.start()
@@ -192,6 +197,8 @@ class App(Tk):
             self.worker = None
             self.startbtn.configure(state='normal')
             self.stopbtn.configure(state='disabled')
+            if hasattr(self, 'updatebtn'):
+                self.updatebtn.configure(state='normal')
             self.status.set('Không thể bắt đầu xử lý.')
             messagebox.showerror('DoRa Studio', f'Không khởi tạo được luồng xử lý. Chi tiết: {exc}')
             return
@@ -205,6 +212,8 @@ class App(Tk):
             if 'done' in values:
                 self.startbtn.configure(state='normal')
                 self.stopbtn.configure(state='disabled')
+                if hasattr(self, 'updatebtn'):
+                    self.updatebtn.configure(state='normal')
                 self.status.set(values['done'])
                 lines.append(values['done'])
             if 'progress' in values:
@@ -213,11 +222,144 @@ class App(Tk):
                 self.status.set(f"{self.progress.get():.0f}% · {values['status']}")
             if lines:
                 self.append('\n'.join(lines)[-65536:])
+            if 'update_checked' in values:
+                self._on_update_checked(*values['update_checked'])
+            if 'update_applied' in values:
+                self._on_update_applied(*values['update_applied'])
         except (TclError, UnicodeError):
             self.report_callback_exception(*sys.exc_info())
         finally:
             if self.winfo_exists():
                 self.after(100, self.poll)
+
+    def check_updates(self, manual=True):
+        if self.worker and self.worker.is_alive():
+            if manual:
+                messagebox.showinfo('Cập nhật', 'Hãy đợi tiến trình hiện tại hoàn tất hoặc bấm Dừng trước khi cập nhật.')
+            return
+        checker = getattr(self, 'update_check_worker', None)
+        if checker and checker.is_alive():
+            return
+        if manual:
+            if hasattr(self, 'updatebtn'):
+                self.updatebtn.configure(state='disabled')
+            self.status.set('Đang kiểm tra cập nhật…')
+
+        def job():
+            try:
+                info = check_for_update()
+            except Exception as exc:
+                self.events.put(('update_checked', (manual, None, str(exc))))
+            else:
+                self.events.put(('update_checked', (manual, info, None)))
+
+        self.update_check_worker = threading.Thread(target=job, daemon=True)
+        self.update_check_worker.start()
+
+    def _on_update_checked(self, manual, info, error):
+        if hasattr(self, 'updatebtn') and not (self.worker and self.worker.is_alive()):
+            self.updatebtn.configure(state='normal')
+        if error:
+            if manual:
+                self.status.set('Kiểm tra cập nhật thất bại.')
+                messagebox.showerror('Cập nhật', error)
+            return
+        if info is None:
+            if manual:
+                self.status.set('Sẵn sàng')
+                messagebox.showinfo('Cập nhật', f'DoRa Studio v{APP_VERSION} đang là phiên bản mới nhất.')
+            return
+        if hasattr(self, 'updatebtn'):
+            self.updatebtn.configure(text=f'Cập nhật (v{info.new_version})')
+        if not manual:
+            self.append(f'Có bản cập nhật mới v{info.new_version}. Bấm nút "Cập nhật" để nâng cấp.')
+            return
+        self.status.set(f'Có bản cập nhật mới v{info.new_version}')
+        if info.mode == 'patch':
+            size_text = f'~{max(1, round(info.size / 1024))} KB' if info.size else 'rất nhẹ'
+            kind_text = f'Bản vá nhanh ({size_text}), không cần tải lại bộ cài đầy đủ.'
+        else:
+            size_text = f'~{info.size / 1048576:.1f} MB' if info.size else 'bộ cài đầy đủ'
+            kind_text = f'Bản cập nhật kèm thư viện/runtime mới ({size_text}), sẽ tải và chạy bộ cài đặt.'
+        prompt = f'Đã có DoRa Studio v{info.new_version} (hiện tại: v{info.current_version}).\n\n{kind_text}'
+        if info.notes:
+            prompt += f'\n\nThay đổi:\n{info.notes}'
+        prompt += '\n\nBạn có muốn cập nhật ngay không?'
+        if messagebox.askyesno('Cập nhật DoRa Studio', prompt):
+            self._start_update(info)
+
+    def _start_update(self, info):
+        if self.worker and self.worker.is_alive():
+            return
+        self.stop.clear()
+        self.startbtn.configure(state='disabled')
+        self.stopbtn.configure(state='normal')
+        if hasattr(self, 'updatebtn'):
+            self.updatebtn.configure(state='disabled')
+        self.progress.set(0)
+        label = 'Đang tải bản vá nhanh…' if info.mode == 'patch' else 'Đang tải bộ cài cập nhật…'
+        self.status.set(label)
+        self.append(f'Bắt đầu cập nhật lên v{info.new_version} ({info.mode})…')
+
+        def job():
+            try:
+                if info.mode == 'patch':
+                    result = apply_code_patch(
+                        info,
+                        progress=lambda p: self.events.put(('progress', p)),
+                        stop=self.stop,
+                    )
+                else:
+                    result = download_installer(
+                        info,
+                        progress=lambda p: self.events.put(('progress', p)),
+                        stop=self.stop,
+                    )
+            except Cancelled as exc:
+                self.events.put(('update_applied', ('cancelled', str(exc), None)))
+            except Exception as exc:
+                self.events.put(('update_applied', (info.mode, None, str(exc))))
+            else:
+                self.events.put(('update_applied', (info.mode, (info, result), None)))
+
+        self.worker = threading.Thread(target=job, daemon=True)
+        self.worker.start()
+
+    def _on_update_applied(self, mode, payload, error):
+        self.startbtn.configure(state='normal')
+        self.stopbtn.configure(state='disabled')
+        if hasattr(self, 'updatebtn'):
+            self.updatebtn.configure(state='normal')
+        if mode == 'cancelled':
+            self.status.set(payload)
+            self.append(payload)
+            return
+        if error:
+            self.status.set('Cập nhật thất bại.')
+            self.append(f'Lỗi cập nhật: {error}')
+            messagebox.showerror('Cập nhật', error)
+            return
+        info, result = payload
+        if mode == 'patch':
+            self.status.set(f'Đã cập nhật lên v{info.new_version}.')
+            self.append(f'Đã áp dụng bản vá v{info.new_version} ({len(result)} tệp). Đang khởi động lại…')
+            messagebox.showinfo('Cập nhật thành công', f'Đã cập nhật lên DoRa Studio v{info.new_version}. Ứng dụng sẽ khởi động lại ngay.')
+            try:
+                relaunch_app()
+            except Exception as exc:
+                messagebox.showerror('Khởi động lại', f'Đã cập nhật xong nhưng không tự mở lại được: {exc}\nHãy mở lại DoRa Studio thủ công.')
+                return
+            self.destroy()
+        elif mode == 'installer':
+            self.status.set(f'Đã tải bộ cài v{info.new_version}.')
+            self.append(f'Đang mở bộ cài đặt {result}…')
+            messagebox.showinfo('Sẵn sàng cài đặt', f'Đã tải xong bộ cài v{info.new_version}. DoRa Studio sẽ đóng lại để trình cài đặt cập nhật.')
+            try:
+                launch_installer(result)
+            except Exception as exc:
+                messagebox.showerror('Cài đặt', f'Không chạy được bộ cài tại {result}: {exc}')
+                return
+            self.destroy()
 
     def open_output(self):
         try:

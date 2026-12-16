@@ -3,13 +3,17 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Publish installer to GitHub Releases'
+        description: 'Publish installer and updater manifest to GitHub Releases'
         type: boolean
         default: true
       release_tag:
-        description: 'GitHub Release tag (e.g. v2.0)'
+        description: 'Optional GitHub Release tag (leave empty to use v<APP_VERSION>)'
         type: string
-        default: 'v2.0'
+        default: ''
+      release_notes:
+        description: 'Optional short release summary shown inside the app updater'
+        type: string
+        default: ''
   push:
     tags:
       - 'v*'
@@ -35,12 +39,26 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: ./build_windows.ps1 -Python (Get-Command python).Source
+      - name: Generate update manifest and code patch
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          $appVersion = (& python -c "import version; print(version.APP_VERSION)").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $appVersion) { throw 'Failed to read APP_VERSION' }
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { "v$appVersion" }
+          "RELEASE_TAG_RESOLVED=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding UTF8 -Append
+          python build/make_update_artifacts.py --out-dir release --tag $tag --repo $env:GITHUB_REPOSITORY --installer release/DoRaStudio_Setup_2.0_x64.exe --notes "$env:RELEASE_NOTES"
+          if ($LASTEXITCODE -ne 0) { throw 'make_update_artifacts.py failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: DoRaStudio-Windows-x64
           path: |
             release/DoRaStudio_Setup_2.0_x64.exe
             release/SHA256.txt
+            release/app_patch.zip
+            release/update-manifest.json
           if-no-files-found: error
           compression-level: 0
       - name: Publish GitHub Release
@@ -48,22 +66,33 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { 'v2.0' }
+          $tag = $env:RELEASE_TAG_RESOLVED
           $title = "DoRa Studio $tag (Windows x64)"
-          $notes = @(
-            "Bộ cài đặt độc lập DoRa Studio cho Windows 10/11 64-bit (đã đóng gói sẵn Python 3.11, thư viện AI CPU và FFmpeg/libass).",
-            "",
+          $notesLines = @(
+            "Bộ cài đặt độc lập DoRa Studio cho Windows 10/11 64-bit (đã đóng gói sẵn Python 3.11, thư viện AI CPU, Deno và FFmpeg/libass).",
+            ""
+          )
+          if ($env:RELEASE_NOTES) {
+            $notesLines += @("### Thay đổi", $env:RELEASE_NOTES, "")
+          }
+          $notesLines += @(
             "### Hướng dẫn cài đặt",
             "1. Tải **DoRaStudio_Setup_2.0_x64.exe** bên dưới.",
             "2. Nếu Windows SmartScreen hiện cảnh báo, chọn **More info → Run anyway**.",
             "3. Cài đặt (không cần quyền Admin) và mở **DoRa Studio** từ Start Menu.",
-            "4. Lần xử lý video đầu tiên cần Internet để tự tải mô hình AI (Whisper, MarianMT, Piper, Demucs)."
-          ) -join "`n"
-
+            "4. Từ bản này trở đi, chỉ cần bấm nút **Cập nhật** ngay trong phần mềm để tự cập nhật các bản mới."
+          )
           $notesPath = 'release/RELEASE_NOTES.md'
-          $notes | Set-Content -Encoding UTF8 $notesPath
+          ($notesLines -join "`n") | Set-Content -Encoding UTF8 $notesPath
+
+          $assets = @(
+            'release/DoRaStudio_Setup_2.0_x64.exe',
+            'release/SHA256.txt',
+            'release/app_patch.zip',
+            'release/update-manifest.json'
+          )
 
           $prevPref = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
@@ -72,11 +101,11 @@ jobs:
           $ErrorActionPreference = $prevPref
 
           if ($exists) {
-            gh release upload $tag release/DoRaStudio_Setup_2.0_x64.exe release/SHA256.txt --clobber --repo $env:GITHUB_REPOSITORY
+            gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
-            gh release edit $tag --target $env:GITHUB_SHA --title $title --notes-file $notesPath --repo $env:GITHUB_REPOSITORY
+            gh release edit $tag --target $env:GITHUB_SHA --title $title --notes-file $notesPath --latest --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
           } else {
-            gh release create $tag release/DoRaStudio_Setup_2.0_x64.exe release/SHA256.txt --target $env:GITHUB_SHA --title $title --notes-file $notesPath --repo $env:GITHUB_REPOSITORY
+            gh release create $tag @assets --target $env:GITHUB_SHA --title $title --notes-file $notesPath --latest --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
           }

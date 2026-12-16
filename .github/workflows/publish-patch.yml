@@ -1,0 +1,57 @@
+name: Publish quick code patch
+on:
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: 'Short summary of changes shown in the in-app updater'
+        type: string
+        default: 'Sửa lỗi và cải thiện hiệu năng.'
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Build code patch and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          APP_VER=$(python -c "import version; print(version.APP_VERSION)")
+          TAG="v${APP_VER}"
+          mkdir -p release
+
+          PREV_ARGS=()
+          if gh release download --pattern update-manifest.json --dir release --clobber --repo "$GITHUB_REPOSITORY" 2>/dev/null; then
+            mv release/update-manifest.json release/prev-manifest.json
+            PREV_ARGS=(--previous-manifest release/prev-manifest.json)
+          fi
+
+          python build/make_update_artifacts.py \
+            --out-dir release \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            "${PREV_ARGS[@]}" \
+            --notes "$RELEASE_NOTES"
+
+          cat > release/RELEASE_NOTES.md <<EOF
+          Bản vá nhanh DoRa Studio ${TAG} (~25 KB). Người dùng đã cài đặt chỉ cần bấm **Cập nhật** ngay trong ứng dụng.
+
+          ### Thay đổi
+          ${RELEASE_NOTES}
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/app_patch.zip release/update-manifest.json --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --target "$GITHUB_SHA" --title "DoRa Studio ${TAG} (Quick Patch)" --notes-file release/RELEASE_NOTES.md --latest --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" release/app_patch.zip release/update-manifest.json --target "$GITHUB_SHA" --title "DoRa Studio ${TAG} (Quick Patch)" --notes-file release/RELEASE_NOTES.md --latest --repo "$GITHUB_REPOSITORY"
+          fi
