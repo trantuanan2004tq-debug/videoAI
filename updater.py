@@ -282,15 +282,22 @@ def download_installer(
     return download_file(info.url, dest, info.sha256, progress=progress, stop=stop)
 
 
+def _detached_flags() -> int:
+    if sys.platform != 'win32':
+        return 0
+    return getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+
+
 def launch_installer(installer_path: Path) -> None:
     args = [str(installer_path), '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS']
-    subprocess.Popen(args, cwd=str(installer_path.parent))
+    subprocess.Popen(args, cwd=str(installer_path.parent), close_fds=True, creationflags=_detached_flags())
 
 
 def relaunch_app(app_dir: Path | None = None) -> None:
     target_app = (app_dir or APP_DIR).resolve()
     launcher_exe = target_app.parent / 'DoRaStudio.exe'
+    flags = _detached_flags()
     if sys.platform == 'win32' and launcher_exe.is_file():
-        subprocess.Popen([str(launcher_exe)], cwd=str(launcher_exe.parent))
+        subprocess.Popen([str(launcher_exe)], cwd=str(launcher_exe.parent), close_fds=True, creationflags=flags)
         return
-    subprocess.Popen([sys.executable, str(target_app / 'app.py')], cwd=str(target_app))
+    subprocess.Popen([sys.executable, str(target_app / 'app.py')], cwd=str(target_app), close_fds=True, creationflags=flags)

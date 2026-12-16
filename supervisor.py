@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from threading import Event
 
-from pipeline import PHASES, Cancelled, Config, Pipeline, new_destination, python_cli
+from pipeline import DATA, PHASES, Cancelled, Config, Pipeline, new_destination, python_cli
 
 IDLE_SECONDS = 15 * 60
 EVENT_BATCH = 128
@@ -190,6 +190,31 @@ def _tool_progress(path):
     return parsed[0] if parsed is not None else None
 
 
+def _is_model_download_stage(stage: str) -> bool:
+    return any(token in stage for token in ('Tải mô hình', 'Tải ', 'Kiểm tra và tải', 'Demucs'))
+
+
+def _model_cache_bytes() -> int:
+    roots = [
+        Path(os.environ.get('HF_HOME', str(DATA / 'models' / 'huggingface'))) / 'hub',
+        Path(os.environ.get('TORCH_HOME', str(DATA / 'models' / 'torch'))) / 'hub' / 'checkpoints',
+    ]
+    total = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for path in root.rglob('*'):
+                try:
+                    if path.suffix != '.lock' and path.is_file():
+                        total += path.stat().st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return total
+
+
 class VideoJob:
     def __init__(self, config, log, progress, stop, status):
         self.cfg, self.log, self.progress = config, log, progress
@@ -204,7 +229,7 @@ class VideoJob:
             raise ValueError('DORA_IDLE_TIMEOUT phải là số giây dương hữu hạn.')
         self.dest = new_destination(self.cfg.output)
         self.log(f'Thư mục kết quả: {self.dest}')
-        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
+        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
         env.pop('OPENAI_API_KEY', None)
         with (self.dest / 'worker.log').open('ab') as log, (self.dest / 'progress.jsonl').open('w+b') as events:
             for phase in PHASES:
@@ -237,6 +262,7 @@ class VideoJob:
         last = started = time.monotonic()
         next_tick = 0
         percent = written = 0
+        cache_written = _model_cache_bytes() if _is_model_download_stage(stage) else 0
         counter = None
         counter_total = None
         log_start = _file_size(self._stage_log(stage))
@@ -256,6 +282,7 @@ class VideoJob:
                     self.log(stage)
                     last = started = time.monotonic()
                     next_tick = written = 0
+                    cache_written = _model_cache_bytes() if _is_model_download_stage(stage) else 0
                     counter = None
                     counter_total = None
                     log_start = _file_size(self._stage_log(stage))
@@ -294,6 +321,10 @@ class VideoJob:
                 total = parsed[1] if parsed is not None else None
                 if size > written:
                     written, last = size, now
+                if _is_model_download_stage(stage):
+                    cache_size = _model_cache_bytes()
+                    if cache_size > cache_written:
+                        cache_written, last = cache_size, now
                 if current is not None:
                     # Reset counter when a new tqdm bar with a different total begins in fresh log output.
                     if total is not None and counter_total is not None and total != counter_total and log_size > last_log_size:

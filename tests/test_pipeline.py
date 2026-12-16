@@ -417,6 +417,79 @@ class PipelineFixes(unittest.TestCase):
                 self.assertEqual(pipe.voice_model(), 'VOICE')
                 self.assertTrue(any(c.kwargs.get('force_download') for c in hub.hf_hub_download.call_args_list))
 
+    def test_whisper_cache_repairs_missing_or_truncated_model_bin(self):
+        from pipeline import _whisper_model_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'config.json').write_text('{}', encoding='utf-8')
+            (folder / 'tokenizer.json').write_text('{}', encoding='utf-8')
+            (folder / 'vocabulary.txt').write_text('a\n', encoding='utf-8')
+            (folder / 'model.bin').write_bytes(b'short')  # truncated / LFS stub
+
+            hub = ModuleType('huggingface_hub')
+            hub.constants = SimpleNamespace(HF_HUB_OFFLINE=True)
+            errors = ModuleType('huggingface_hub.errors')
+            errors.LocalEntryNotFoundError = type('LocalEntryNotFoundError', (Exception,), {})
+
+            def fake_snapshot(repo_id, **kwargs):
+                if kwargs.get('force_download'):
+                    (folder / 'model.bin').write_bytes(b'x' * 2048)
+                return str(folder)
+
+            hub.snapshot_download = Mock(side_effect=fake_snapshot)
+            with patch('pipeline.WHISPER_MIN_MODEL_BYTES', 1024), patch.dict(sys.modules, {
+                'huggingface_hub': hub,
+                'huggingface_hub.errors': errors,
+            }):
+                with self.assertRaisesRegex(RuntimeError, 'offline.*model\\.bin'):
+                    _whisper_model_dir('small', Mock())
+                hub.constants.HF_HUB_OFFLINE = False
+                self.assertEqual(_whisper_model_dir('small', Mock(), Mock()), folder)
+                self.assertTrue(any(c.kwargs.get('force_download') for c in hub.snapshot_download.call_args_list))
+
+    def test_transcribe_retries_clean_download_when_ct2_cannot_open_model_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            model_dir = dest / 'model'
+            model_dir.mkdir()
+            pipe = self._make_pipe(dest)
+
+            fake_seg = SimpleNamespace(start=0.1, end=0.9, text='你好')
+            fake_model = Mock()
+            fake_model.transcribe.return_value = ([fake_seg], None)
+            fw = ModuleType('faster_whisper')
+            fw.WhisperModel = Mock(side_effect=[RuntimeError("Unable to open file 'model.bin'"), fake_model])
+
+            with patch.dict(sys.modules, {'faster_whisper': fw}), \
+                    patch('pipeline._whisper_model_dir', return_value=model_dir) as resolver:
+                rows = pipe.transcribe(dest / 'a.wav', 2.0)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(resolver.call_count, 2)
+            self.assertTrue(resolver.call_args_list[1].kwargs.get('force'))
+
+    def test_write_srt_skips_empty_lines_and_dub_skips_blank_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            srt = dest / 'sub.srt'
+            rows = [
+                Segment(0.0, 0.5, '一', 'Một'),
+                Segment(0.6, 1.0, '…', ''),
+                Segment(1.1, 1.6, '二', 'Hai'),
+            ]
+            write_srt(srt, rows, 'vi')
+            content = srt.read_text(encoding='utf-8-sig')
+            self.assertIn('1\n00:00:00,000 --> 00:00:00,500\nMột', content)
+            self.assertIn('2\n00:00:01,100 --> 00:00:01,600\nHai', content)
+            self.assertNotIn('3\n', content)
+
+            pipe = self._make_pipe(dest)
+            pipe.voice_model = Mock(return_value=None)
+            synth = Mock()
+            pipe.synthesize = synth
+            pipe.dub([Segment(0.2, 0.8, '…', '   ')], 1.0, dest / 'voice.wav')
+            synth.assert_not_called()
+
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'Need FFmpeg on PATH')
 class RenderSmoke(unittest.TestCase):

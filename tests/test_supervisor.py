@@ -250,6 +250,37 @@ for i in range(80):
             self.job._watch(proc, io.BytesIO(), 2, 'translate')
         self.assertLess(clock[0], 4)
 
+    def test_model_cache_growth_prevents_timeout_during_whisper_download(self):
+        self.job.dest = self.root
+        hf_hub = self.root / 'hf' / 'hub' / 'models--Systran--faster-whisper-small' / 'blobs'
+        hf_hub.mkdir(parents=True)
+        blob = hf_hub / 'model.incomplete'
+        blob.write_bytes(b'0' * 1024)
+        proc = Mock()
+        clock = [0.0]
+
+        def tick(seconds):
+            clock[0] += seconds
+            with blob.open('ab') as f:
+                f.write(b'x' * 4096)
+
+        self.job.stop = Mock()
+        self.job.stop.is_set.return_value = False
+        self.job.stop.wait.side_effect = tick
+        proc.poll.side_effect = lambda: None if clock[0] < 4.0 else 0
+
+        def read_events(stream):
+            if clock[0] == 0.0:
+                return [('stage', 'Whisper small · Tải mô hình')]
+            if clock[0] >= 4.0:
+                return [('done', 'recognize')]
+            return []
+
+        with patch.dict(os.environ, HF_HOME=str(self.root / 'hf')), \
+                patch('supervisor.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('supervisor._events', side_effect=read_events):
+            self.job._watch(proc, io.BytesIO(), 1.5, 'recognize')
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows job objects')
     def test_losing_last_job_handle_stops_worker_when_gui_dies(self):
         code = "import time,sys; sys.stdin.read(1); time.sleep(0.8); print('still running')"

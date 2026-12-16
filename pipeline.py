@@ -30,6 +30,8 @@ def model_environment():
     os.environ.setdefault('TORCH_HOME', str(DATA / 'models' / 'torch'))
     os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
     os.environ.setdefault('HF_HUB_DISABLE_SYMLINKS_WARNING', '1')
+    os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+    os.environ.setdefault('HF_HUB_DOWNLOAD_TIMEOUT', '60')
     os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
 RATE = 24000
 PHASES = ('recognize', 'translate', 'render')
@@ -74,6 +76,24 @@ def tool(name: str) -> str:
 
 MARIAN_REQUIRED_FILES = ('config.json', 'source.spm', 'target.spm', 'vocab.json')
 MARIAN_WEIGHTS = ('model.safetensors', 'pytorch_model.bin')
+
+WHISPER_MODELS = {
+    'tiny': 'Systran/faster-whisper-tiny',
+    'tiny.en': 'Systran/faster-whisper-tiny.en',
+    'base': 'Systran/faster-whisper-base',
+    'base.en': 'Systran/faster-whisper-base.en',
+    'small': 'Systran/faster-whisper-small',
+    'small.en': 'Systran/faster-whisper-small.en',
+    'medium': 'Systran/faster-whisper-medium',
+    'medium.en': 'Systran/faster-whisper-medium.en',
+    'large-v1': 'Systran/faster-whisper-large-v1',
+    'large-v2': 'Systran/faster-whisper-large-v2',
+    'large-v3': 'Systran/faster-whisper-large-v3',
+    'turbo': 'mobiuslabsgmbh/faster-whisper-large-v3-turbo',
+}
+WHISPER_REQUIRED_FILES = ('config.json', 'tokenizer.json')
+WHISPER_VOCAB_FILES = ('vocabulary.txt', 'vocabulary.json')
+WHISPER_MIN_MODEL_BYTES = 1_000_000
 
 
 def _missing_marian_files(folder: Path) -> list[str]:
@@ -154,6 +174,125 @@ def _marian_model_dir(model: str, log: Callable[[str], None]) -> Path:
     return folder
 
 
+def _whisper_repo_id(model_name: str) -> str:
+    if model_name in WHISPER_MODELS:
+        return WHISPER_MODELS[model_name]
+    try:
+        from faster_whisper.utils import _MODELS
+        if model_name in _MODELS:
+            return _MODELS[model_name]
+    except Exception:
+        pass
+    return model_name
+
+
+def _missing_whisper_files(folder: Path) -> list[str]:
+    def usable(name: str, min_size: int = 1) -> bool:
+        path = folder / name
+        try:
+            return path.is_file() and path.stat().st_size >= min_size
+        except OSError:
+            return False
+
+    missing = [name for name in WHISPER_REQUIRED_FILES if not usable(name)]
+    if not usable('model.bin', WHISPER_MIN_MODEL_BYTES):
+        missing.append('model.bin')
+    if not any(usable(name) for name in WHISPER_VOCAB_FILES):
+        missing.append('vocabulary.txt')
+    return missing
+
+
+def _ct2_model_path(folder: Path) -> str:
+    """Return an ASCII-safe path on Windows when the cache path contains non-ASCII characters."""
+    text = str(folder)
+    if sys.platform == 'win32' and not text.isascii():
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(max(260, len(text) + 16))
+            length = ctypes.windll.kernel32.GetShortPathNameW(text, buf, len(buf))
+            if 0 < length < len(buf):
+                return buf.value
+        except Exception:
+            pass
+    return text
+
+
+def _whisper_model_dir(
+    model_name: str,
+    log: Callable[[str], None],
+    stage: Callable[[str], None] | None = None,
+    *,
+    force: bool = False,
+) -> Path:
+    folder = Path(model_name)
+    if folder.is_dir():
+        missing = _missing_whisper_files(folder)
+        if missing:
+            raise RuntimeError(f'Thư mục Whisper {folder} thiếu tệp hoặc tệp bị lỗi: {", ".join(missing)}.')
+        return folder
+
+    from huggingface_hub import constants, snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    repo_id = _whisper_repo_id(model_name)
+    cached = None
+    missing = []
+    if not force:
+        try:
+            cached = Path(snapshot_download(repo_id, local_files_only=True))
+            missing = _missing_whisper_files(cached)
+        except LocalEntryNotFoundError:
+            pass
+        except OSError as exc:
+            raise RuntimeError(f'Whisper không đọc được bộ nhớ đệm của {repo_id}: {exc}') from exc
+        if cached is not None and not missing:
+            log(f'Whisper {model_name}: dùng mô hình đã lưu.')
+            return cached
+
+    detail = (
+        f'Thiếu tệp hoặc tệp bị hỏng: {", ".join(missing)}.'
+        if missing
+        else ('Tải lại mô hình do tệp bị hỏng.' if force else 'Chưa có mô hình trong bộ nhớ đệm.')
+    )
+    if constants.HF_HUB_OFFLINE:
+        raise RuntimeError(
+            f'Whisper {model_name} chưa sẵn sàng để chạy offline. {detail} '
+            'Kết nối Internet để tải mô hình một lần.'
+        )
+
+    if stage:
+        stage(f'Whisper {model_name} · Tải mô hình')
+    log(f'Whisper {model_name}: đang tải mô hình {repo_id}. {detail}')
+    patterns = ('config.json', 'preprocessor_config.json', 'model.bin', 'tokenizer.json', 'vocabulary.*')
+    # Force re-download if an existing cached snapshot already has a corrupt or truncated file.
+    need_force = force or (cached is not None and bool(missing))
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            folder = Path(snapshot_download(
+                repo_id,
+                allow_patterns=patterns,
+                force_download=need_force or attempt > 0,
+                max_workers=2,
+            ))
+            missing = _missing_whisper_files(folder)
+            if not missing:
+                return folder
+            need_force = True
+        except (OSError, RuntimeError, ValueError) as exc:
+            last_error = exc
+            need_force = True
+    if last_error is not None:
+        raise RuntimeError(
+            f'Không tải được Whisper {model_name} ({repo_id}). {detail} '
+            f'Kiểm tra kết nối Hugging Face, dung lượng đĩa và Windows Defender. Chi tiết: {last_error}'
+        ) from last_error
+    raise RuntimeError(
+        f'Whisper {model_name} chưa tải đủ tệp hợp lệ: {", ".join(missing)}. '
+        f'Kiểm tra kết nối Hugging Face, dung lượng ổ đĩa hoặc thư mục {folder}.'
+    )
+
+
 def timestamp(seconds: float) -> str:
     ms = max(0, round(seconds * 1000))
     h, ms = divmod(ms, 3600000)
@@ -163,9 +302,13 @@ def timestamp(seconds: float) -> str:
 
 def write_srt(path: Path, rows: list[Segment], field: str) -> None:
     with path.open('w', encoding='utf-8-sig', newline='\n') as f:
-        for i, s in enumerate(rows, 1):
+        index = 0
+        for s in rows:
             line = re.sub(r'\s+', ' ', getattr(s, field)).strip()
-            f.write(f'{i}\n{timestamp(s.start)} --> {timestamp(s.end)}\n{line}\n\n')
+            if not line:
+                continue
+            index += 1
+            f.write(f'{index}\n{timestamp(s.start)} --> {timestamp(s.end)}\n{line}\n\n')
 
 def normalize_segments(rows: list[Segment], duration: float) -> list[Segment]:
     result = []
@@ -322,6 +465,7 @@ class Pipeline:
         self.env.pop('OPENAI_API_KEY', None)  # do not pass API credentials to subprocesses
         self.env['PATH'] = str(Path(self.ffmpeg).parent) + os.pathsep + self.env.get('PATH', '')
         self.env['PYTHONIOENCODING'] = 'utf-8'
+        self.env['PYTHONUTF8'] = '1'
 
     def check(self):
         if self.stop.is_set():
@@ -399,18 +543,30 @@ class Pipeline:
         return path
 
     def transcribe(self, audio: Path, duration: float) -> list[Segment]:
-        self.stage(f'Whisper {self.cfg.whisper} · Nạp mô hình')
+        self.stage(f'Whisper {self.cfg.whisper} · Kiểm tra mô hình')
         from faster_whisper import WhisperModel
+        model_dir = _whisper_model_dir(self.cfg.whisper, self.log, self.stage)
+        self.check()
+        self.stage(f'Whisper {self.cfg.whisper} · Nạp mô hình')
         try:
-            model = WhisperModel(self.cfg.whisper, device='cpu', compute_type='int8', local_files_only=True)
-        except (OSError, ValueError):
-            if os.environ.get('HF_HUB_OFFLINE', '').lower() in ('1', 'true', 'yes'):
+            model = WhisperModel(_ct2_model_path(model_dir), device='cpu', compute_type='int8', local_files_only=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if Path(self.cfg.whisper).is_dir() or os.environ.get('HF_HUB_OFFLINE', '').lower() in ('1', 'true', 'yes'):
                 raise RuntimeError(
-                    f'Whisper {self.cfg.whisper} chưa sẵn sàng để chạy offline. '
-                    'Kết nối Internet để tải mô hình một lần.'
-                )
-            self.stage(f'Whisper {self.cfg.whisper} · Tải mô hình')
-            model = WhisperModel(self.cfg.whisper, device='cpu', compute_type='int8')
+                    f'Whisper không nạp được mô hình từ {model_dir}. '
+                    f'Kiểm tra tính toàn vẹn của model.bin và Windows Defender. Chi tiết: {exc}'
+                ) from exc
+            self.log(f'Whisper {self.cfg.whisper}: tệp mô hình trong cache lỗi ({exc}); đang tải lại sạch…')
+            model_dir = _whisper_model_dir(self.cfg.whisper, self.log, self.stage, force=True)
+            self.check()
+            self.stage(f'Whisper {self.cfg.whisper} · Nạp mô hình')
+            try:
+                model = WhisperModel(_ct2_model_path(model_dir), device='cpu', compute_type='int8', local_files_only=True)
+            except (OSError, RuntimeError, ValueError) as retry_exc:
+                raise RuntimeError(
+                    f'Whisper vẫn không mở được mô hình tại {model_dir} sau khi tải lại. '
+                    f'Kiểm tra Windows Defender / antivirus hoặc dung lượng ổ đĩa. Chi tiết: {retry_exc}'
+                ) from retry_exc
         self.check()
         self.stage('Whisper · Nhận diện tiếng Trung trên CPU')
         segments, _ = model.transcribe(str(audio), language='zh', task='transcribe', vad_filter=True, beam_size=5)
@@ -446,6 +602,7 @@ class Pipeline:
                 f'MarianMT tìm thấy tệp nhưng không nạp được mô hình từ {model_dir}. '
                 f'Kiểm tra tính toàn vẹn của bộ mô hình và phiên bản thư viện dịch. Chi tiết: {exc}'
             ) from exc
+        empty_count = 0
         with torch.inference_mode():
             for offset in range(0, len(rows), 8):
                 self.check()
@@ -455,12 +612,18 @@ class Pipeline:
                                    truncation=True, max_length=512)
                 generated = model.generate(**tokens, max_new_tokens=256, num_beams=4)
                 texts = tokenizer.batch_decode(generated, skip_special_tokens=True)
-                if len(texts) != len(batch) or not all(t.strip() for t in texts):
-                    raise RuntimeError('Bản dịch thiếu hoặc rỗng; kiểm tra mô hình.')
-                for r, text in zip(batch, texts):
-                    r.vi = text.strip()
+                if len(texts) != len(batch):
+                    raise RuntimeError('Bản dịch thiếu kết quả; kiểm tra mô hình.')
+                for idx, (r, text) in enumerate(zip(batch, texts), start=offset + 1):
+                    cleaned = text.strip()
+                    if not cleaned:
+                        empty_count += 1
+                        self.log(f'Cảnh báo đoạn {idx}: bản dịch rỗng ("{r.zh[:40]}"), sẽ bỏ qua giọng đọc đoạn này.')
+                    r.vi = cleaned
                 self.progress(40 + 15 * (offset+len(batch))/len(rows))
                 self.log(f'Dịch {offset+len(batch)}/{len(rows)} đoạn.')
+        if rows and empty_count == len(rows):
+            raise RuntimeError('Tất cả bản dịch đều rỗng; kiểm tra mô hình dịch.')
 
     def voice_model(self):
         self.stage('Piper · Chuẩn bị giọng nữ tiếng Việt')
@@ -469,21 +632,22 @@ class Pipeline:
         prefix = 'vi/vi_VN/vais1000/medium/' + VOICE + '.onnx'
         from huggingface_hub.errors import LocalEntryNotFoundError
 
-        def get(name):
+        def get(name, *, force_download: bool = False):
             cached = None
-            try:
-                cached = Path(hf_hub_download('rhasspy/piper-voices', name, revision='e929968', local_files_only=True))
-                if cached.is_file() and cached.stat().st_size > 0:
-                    return str(cached)
-            except LocalEntryNotFoundError:
-                pass
+            if not force_download:
+                try:
+                    cached = Path(hf_hub_download('rhasspy/piper-voices', name, revision='e929968', local_files_only=True))
+                    if cached.is_file() and cached.stat().st_size > 0:
+                        return str(cached)
+                except LocalEntryNotFoundError:
+                    pass
             if constants.HF_HUB_OFFLINE:
                 raise RuntimeError(
                     f'Piper chưa sẵn sàng để chạy offline (thiếu hoặc rỗng {Path(name).name}). '
                     'Kết nối Internet để tải mô hình giọng nói một lần.'
                 )
             self.stage(f'Piper · Tải {Path(name).name}')
-            force = cached is not None and cached.is_file() and cached.stat().st_size == 0
+            force = force_download or (cached is not None and cached.is_file() and cached.stat().st_size == 0)
             downloaded = Path(hf_hub_download('rhasspy/piper-voices', name, revision='e929968', force_download=force))
             if not downloaded.is_file() or downloaded.stat().st_size == 0:
                 raise RuntimeError(f'Piper tải tệp không hợp lệ hoặc rỗng: {Path(name).name}.')
@@ -491,7 +655,15 @@ class Pipeline:
 
         model, config = get(prefix), get(prefix + '.json')
         self.stage('Piper · Nạp mô hình giọng nói')
-        return PiperVoice.load(model, config_path=config)
+        try:
+            return PiperVoice.load(model, config_path=config)
+        except (OSError, RuntimeError, ValueError) as exc:
+            if constants.HF_HUB_OFFLINE:
+                raise RuntimeError(f'Piper không nạp được giọng nói offline: {exc}') from exc
+            self.log(f'Piper: tệp giọng nói trong cache bị lỗi ({exc}); đang tải lại sạch…')
+            model, config = get(prefix, force_download=True), get(prefix + '.json', force_download=True)
+            self.stage('Piper · Nạp mô hình giọng nói')
+            return PiperVoice.load(model, config_path=config)
 
     def synthesize(self, voice, text, path):
         with wave.open(str(path), 'wb') as output:
@@ -499,6 +671,15 @@ class Pipeline:
 
     def separate(self, audio: Path) -> Path:
         self.stage('Demucs · Tách nhạc nền trên CPU')
+        # Remove zero-byte partial checkpoints from interrupted prior runs.
+        checkpoints = Path(self.env.get('TORCH_HOME', str(DATA / 'models' / 'torch'))) / 'hub' / 'checkpoints'
+        if checkpoints.is_dir():
+            for path in checkpoints.glob('*'):
+                try:
+                    if path.is_file() and path.stat().st_size == 0:
+                        path.unlink()
+                except OSError:
+                    pass
         self.env['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'] = '1'
         self.run_command([python_cli(), '-m', 'demucs', '-n', 'htdemucs', '--two-stems=vocals', '-d', 'cpu', '-j', '1', '-o', str(self.work / 'stems'), str(audio)])
         bg = self.work / 'stems' / 'htdemucs' / audio.stem / 'no_vocals.wav'
@@ -521,6 +702,12 @@ class Pipeline:
                 next_start = round(rows[i].start * RATE) if i < len(rows) else total
                 max_end = max(natural_end, min(total, next_start - gap_pad if i < len(rows) else total))
                 if max_end <= start:
+                    continue
+                if not s.vi.strip():
+                    if natural_end > cursor:
+                        silence(out, natural_end - cursor)
+                        cursor = natural_end
+                    self.progress(65 + 23 * i / len(rows))
                     continue
                 mp3, pcm = self.work / 'tts_source.wav', self.work / 'tts.wav'
                 self.synthesize(voice, s.vi, mp3)
