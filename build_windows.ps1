@@ -55,6 +55,19 @@ Get-ChildItem $FF.Directory.Parent.FullName -File | Where-Object { $_.Name -matc
 Run "$Stage\tools\bin\ffmpeg.exe" @('-version')
 $filters = & "$Stage\tools\bin\ffmpeg.exe" -hide_banner -filters 2>&1 | Out-String
 if ($filters -notmatch '\bsubtitles\b') { throw 'FFmpeg build lacks subtitles filter (libass)' }
+Write-Host '[3/5] Bundling Deno JS runtime for yt-dlp'
+$DenoZip = Join-Path $Cache 'deno-x86_64-pc-windows-msvc.zip'
+if (-not (Test-Path $DenoZip)) {
+    Invoke-WebRequest -Uri 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip' -OutFile "$DenoZip.part"
+    Move-Item "$DenoZip.part" $DenoZip -Force
+}
+$DenoExtract = Join-Path $Cache 'deno'
+if (Test-Path $DenoExtract) { Remove-Item -Recurse -Force $DenoExtract }
+Expand-Archive -Path $DenoZip -DestinationPath $DenoExtract
+$Deno = Get-ChildItem $DenoExtract -Recurse -Filter deno.exe | Select-Object -First 1
+if (-not $Deno) { throw 'deno.exe missing in downloaded archive' }
+Copy-Item $Deno.FullName -Destination "$Stage\tools\bin\deno.exe"
+Run "$Stage\tools\bin\deno.exe" @('--version')
 Write-Host '[4/5] Building EXE launcher'
 if (-not (Test-Path "$Builder\Scripts\python.exe")) { Run $Python @('-m','venv',$Builder) }
 $BuildPython="$Builder\Scripts\python.exe"

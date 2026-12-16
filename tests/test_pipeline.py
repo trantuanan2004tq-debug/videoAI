@@ -285,12 +285,22 @@ class PipelineFixes(unittest.TestCase):
                 (pipe.work / 'source.mp4').write_bytes(b'video')
 
             pipe.run_command = Mock(side_effect=fake_run)
-            result = pipe.acquire()
+            with patch('pipeline.optional_tool', side_effect=lambda name: '/bin/deno' if name == 'deno' else None):
+                result = pipe.acquire()
             self.assertEqual(result, pipe.work / 'source.mp4')
             cmd = pipe.run_command.call_args.args[0]
+            self.assertIn('--js-runtimes', cmd)
+            self.assertIn('deno:/bin/deno', cmd)
             self.assertIn('--cookies', cmd)
             self.assertIn(str(cookies.resolve()), cmd)
             self.assertEqual(cmd[-1], 'https://v.douyin.com/abc123/')
+
+    def test_new_destination_reports_defender_hint(self):
+        from pipeline import new_destination
+
+        with patch('pathlib.Path.mkdir', side_effect=FileNotFoundError('[WinError 2] blocked')):
+            with self.assertRaisesRegex(RuntimeError, 'Windows Defender'):
+                new_destination(Path('C:/Users/demo/Videos/DoRaStudio'))
 
     def test_acquire_rejects_missing_cookies_file(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -110,7 +110,7 @@ class App(Tk):
         super().__init__()
         self.title('DoRa Studio 2.0 | AI Video Translator'); self.geometry('960x760'); self.minsize(820,650)
         self.configure(bg='#f3f6fa'); self.events=UiEvents(); self.stop=threading.Event(); self.worker=None; self.last=None
-        self.output=StringVar(value=str(Path.home()/'Videos'/'DoRaStudio')); self.whisper=StringVar(value='small'); self.keep=BooleanVar(value=True)
+        self.output=StringVar(value=str(Path.home()/'DoRaStudio')); self.whisper=StringVar(value='small'); self.keep=BooleanVar(value=True)
         self.burn=BooleanVar(value=True); self.export_clean=BooleanVar(value=False); self.cookies=StringVar(value='')
         self.music=DoubleVar(value=35); self.mask=IntVar(value=0); self.progress=DoubleVar(value=0); self.status=StringVar(value='Sẵn sàng')
         style=ttk.Style(self); style.theme_use('clam'); style.configure('TFrame',background='#f3f6fa'); style.configure('TLabel',background='#f3f6fa',foreground='#18324a',font=('Segoe UI',10)); style.configure('TCheckbutton',background='#f3f6fa',font=('Segoe UI',10)); style.configure('TButton',padding=7,font=('Segoe UI',10)); style.configure('Accent.TButton',background='#1467b4',foreground='white',font=('Segoe UI',11,'bold')); style.map('Accent.TButton',background=[('active','#0c508e'),('disabled','#a6b8ca')]); style.configure('Horizontal.TProgressbar',background='#1467b4')

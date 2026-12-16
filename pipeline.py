@@ -57,13 +57,17 @@ class Segment:
 class Cancelled(Exception):
     pass
 
-def tool(name: str) -> str:
+def optional_tool(name: str) -> str | None:
     for folder in (ROOT / 'tools' / 'bin', ROOT.parent / 'tools' / 'bin', ROOT / 'tools'):
         for suffix in ('.exe', ''):
             path = folder / (name + suffix)
             if path.is_file():
                 return str(path)
-    result = shutil.which(name)
+    return shutil.which(name)
+
+
+def tool(name: str) -> str:
+    result = optional_tool(name)
     if not result:
         raise RuntimeError(f'Không tìm thấy {name}. Cài FFmpeg hoặc đặt file vào tools/bin.')
     return result
@@ -293,9 +297,16 @@ def _subtitle_style(tw: int, th: int, mask_percent: int) -> str:
 
 
 def new_destination(output: Path) -> Path:
-    output.mkdir(parents=True, exist_ok=True)
-    prefix = 'DoRa_' + time.strftime('%Y%m%d_%H%M%S') + '_'
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=output.resolve()))
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+        prefix = 'DoRa_' + time.strftime('%Y%m%d_%H%M%S') + '_'
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=output.resolve()))
+    except OSError as exc:
+        raise RuntimeError(
+            f'Không tạo được thư mục kết quả "{output}" ({exc}). '
+            'Nếu đang chọn Videos/Documents/Desktop bị Windows Defender chặn, '
+            'hãy chọn thư mục khác như C:\\DoRaStudio hoặc D:\\DoRaStudio.'
+        ) from exc
 
 
 class Pipeline:
@@ -361,11 +372,16 @@ class Pipeline:
             self.stage('yt-dlp · Tải video')
             args = [
                 python_cli(), '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--no-mtime',
-                '--match-filters', '!is_live', '--socket-timeout', '30', '--retries', '3',
-                '--fragment-retries', '3', '--newline', '--progress-delta', '5',
+                '--match-filters', '!is_live', '--socket-timeout', '30', '--retries', '5',
+                '--fragment-retries', '5', '--newline', '--progress-delta', '5',
                 '--ffmpeg-location', str(Path(self.ffmpeg).parent),
                 '-f', 'bv*[height<=1920]+ba/b[height<=1920]/b', '--merge-output-format', 'mp4',
             ]
+            for runtime in ('deno', 'node'):
+                runtime_path = optional_tool(runtime)
+                if runtime_path:
+                    args.extend(['--js-runtimes', f'{runtime}:{runtime_path}'])
+                    break
             if self.cfg.cookies_file:
                 cookies = Path(self.cfg.cookies_file).expanduser().resolve()
                 if not cookies.is_file():
