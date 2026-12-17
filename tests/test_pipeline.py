@@ -358,9 +358,8 @@ class PipelineFixes(unittest.TestCase):
             out_wav = dest / 'voice_vi.wav'
             pipe.dub(rows, 2.5, out_wav)
             self.assertTrue(any('giữ im lặng' in msg for msg in logs))
-            # Segment 2 borrows the gap up to 1.56s, so 0.90s fits without atempo.
-            af_seg2 = ff_calls[0][ff_calls[0].index('-af') + 1]
-            self.assertEqual(af_seg2, 'apad')
+            # Segment 2 borrows the gap up to 1.56s, so 0.90s fits with factor == 1.0 -> zero ffmpeg spawns!
+            self.assertEqual(ff_calls, [])
             with wave.open(str(out_wav), 'rb') as w:
                 self.assertEqual(w.getnframes(), round(2.5 * RATE))
 
@@ -663,6 +662,137 @@ class AiTranslatorTests(unittest.TestCase):
             self.assertNotIn('DORA_TRANSLATOR_API_KEY', pipe.env)
             self.assertNotIn('GEMINI_API_KEY', pipe.env)
             self.assertNotIn('OPENAI_API_KEY', pipe.env)
+
+
+class SpeedOptimizationTests(unittest.TestCase):
+    def test_render_size_keep_resolution_avoids_upscaling_and_caps_4k(self):
+        self.assertEqual(_render_size({'width': 1280, 'height': 720}, keep_resolution=True), (1280, 720))
+        self.assertEqual(_render_size({'width': 720, 'height': 1280}, keep_resolution=True), (720, 1280))
+        self.assertEqual(_render_size({'width': 3840, 'height': 2160}, keep_resolution=True), (1920, 1080))
+        self.assertEqual(_render_size({'width': 853, 'height': 480}, keep_resolution=True), (852, 480))
+        self.assertEqual(_render_size({'width': 1280, 'height': 720}, keep_resolution=False), (1920, 1080))
+
+    def test_in_memory_pcm_resampler_avoids_ffmpeg_for_16khz_and_uses_atempo_when_needed(self):
+        import pipeline as pl
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            work = dest / '_work'
+            work.mkdir()
+            with patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+                pipe = Pipeline(Config('src.mp4', dest), Mock(), Mock(), Event())
+            pipe.dest, pipe.work = dest, work
+            pipe.voice_model = Mock(return_value=None)
+
+            def fake_synth(voice, text, path):
+                with wave.open(str(path), 'wb') as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    # 0.5s for seg 1 (fits 1.0s slot -> no ffmpeg), 2.0s for seg 2 (needs atempo -> ffmpeg)
+                    dur = 0.5 if text == 'Ngắn' else 2.0
+                    w.writeframes(b'\x10\x00' * round(dur * 16000))
+
+            ff_calls = []
+
+            def fake_ff(*args, cwd=None):
+                ff_calls.append(args)
+                with wave.open(str(Path(args[-1])), 'wb') as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(RATE)
+                    w.writeframes(b'\x20\x00' * round(1.0 * RATE))
+
+            pipe.synthesize = fake_synth
+            pipe.ff = fake_ff
+            out = dest / 'voice_vi.wav'
+            pipe.dub([Segment(0.0, 1.0, '短', 'Ngắn'), Segment(1.2, 2.0, '长', 'Dài quá mức')], 2.2, out)
+            # Only segment 2 (factor > 1.0) should spawn ffmpeg!
+            self.assertEqual(len(ff_calls), 1)
+            self.assertIn('atempo=', ff_calls[0][ff_calls[0].index('-af') + 1])
+            with wave.open(str(out), 'rb') as w:
+                self.assertEqual(w.getnframes(), round(2.2 * RATE))
+            self.assertEqual(len(pl._read_pcm_at_rate(work / 'tts_source.wav', RATE, 100)), 200)
+
+    def test_separate_supports_fast_ffmpeg_mode_and_multithreaded_demucs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            work = dest / '_work'
+            work.mkdir()
+            audio = work / 'original.wav'
+            audio.write_bytes(b'wav')
+
+            with patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+                fast_pipe = Pipeline(Config('src.mp4', dest, music_mode='fast'), Mock(), Mock(), Event())
+            fast_pipe.dest, fast_pipe.work = dest, work
+            def fake_ff(*args, cwd=None):
+                Path(args[-1]).write_bytes(b'fast-bg')
+            fast_pipe.ff = Mock(side_effect=fake_ff)
+            fast_pipe.run_command = Mock(side_effect=AssertionError('fast mode must not invoke Demucs'))
+            bg = fast_pipe.separate(audio)
+            self.assertEqual(bg.read_bytes(), b'fast-bg')
+            self.assertIn('stereotools', fast_pipe.ff.call_args.args[fast_pipe.ff.call_args.args.index('-af') + 1])
+
+            with patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+                demucs_pipe = Pipeline(Config('src.mp4', dest, music_mode='demucs'), Mock(), Mock(), Event())
+            demucs_pipe.dest, demucs_pipe.work = dest, work
+            def fake_demucs(args, cwd=None):
+                out_bg = work / 'stems' / 'htdemucs' / 'original' / 'no_vocals.wav'
+                out_bg.parent.mkdir(parents=True, exist_ok=True)
+                out_bg.write_bytes(b'demucs-bg')
+            demucs_pipe.run_command = Mock(side_effect=fake_demucs)
+            bg2 = demucs_pipe.separate(audio)
+            self.assertEqual(bg2.read_bytes(), b'demucs-bg')
+            cmd = demucs_pipe.run_command.call_args.args[0]
+            self.assertIn('--shifts', cmd)
+            self.assertIn('0', cmd)
+            self.assertIn('--overlap', cmd)
+            self.assertIn('0.1', cmd)
+
+    def test_gpu_encoder_fallback_to_cpu_veryfast_on_encode_failure(self):
+        import pipeline as pl
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            work = dest / '_work'
+            work.mkdir()
+            logs = []
+            with patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+                pipe = Pipeline(Config('src.mp4', dest), logs.append, Mock(), Event())
+            pipe.dest, pipe.work = dest, work
+            calls = []
+
+            def fake_render_mp4(filename, *args, cwd=None):
+                calls.append(args)
+                if 'h264_nvenc' in args:
+                    raise RuntimeError('nvenc init failed')
+                (dest / filename).write_bytes(b'mp4')
+
+            pipe._render_mp4 = fake_render_mp4
+            used_label, _ = pipe._encode_mp4(
+                'video_vi_sub.mp4', 'in.mp4', 'mix.wav', 0, 'scale=1280:720', 2.0,
+                'NVIDIA NVENC (GPU)', ['-c:v', 'h264_nvenc', '-pix_fmt', 'yuv420p'],
+            )
+            self.assertEqual(used_label, pl._CPU_VIDEO_ENCODER[0])
+            self.assertEqual(len(calls), 2)
+            self.assertIn('veryfast', calls[1])
+            self.assertTrue(any('tự chuyển sang CPU' in m for m in logs))
+
+    def test_transcribe_passes_cpu_threads_and_fast_beam_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            model_dir = dest / 'model'
+            model_dir.mkdir()
+            with patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+                pipe = Pipeline(Config('src.mp4', dest, whisper='base'), Mock(), Mock(), Event())
+            fake_seg = SimpleNamespace(start=0.1, end=0.9, text='你好')
+            fake_model = Mock()
+            fake_model.transcribe.return_value = ([fake_seg], None)
+            fw = ModuleType('faster_whisper')
+            fw.WhisperModel = Mock(return_value=fake_model)
+            with patch.dict(sys.modules, {'faster_whisper': fw}), \
+                    patch('pipeline._whisper_model_dir', return_value=model_dir):
+                pipe.transcribe(dest / 'a.wav', 2.0)
+            self.assertGreaterEqual(fw.WhisperModel.call_args.kwargs['cpu_threads'], 4)
+            self.assertEqual(fake_model.transcribe.call_args.kwargs['beam_size'], 1)
 
 
 if __name__=='__main__': unittest.main()

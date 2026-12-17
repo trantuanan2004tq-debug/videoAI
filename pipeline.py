@@ -222,6 +222,14 @@ GEMINI_FREE_FALLBACKS = (
 LLM_BATCH_SIZE = 25
 
 
+MUSIC_MODES = ('demucs', 'fast', 'off')
+MUSIC_MODE_LABELS = {
+    'demucs': 'Demucs (Đẹp)',
+    'fast': 'Siêu tốc 2s',
+    'off': 'Tắt',
+}
+
+
 def default_settings() -> dict:
     return {
         'output': str(Path.home() / 'DoRaStudio'),
@@ -230,8 +238,11 @@ def default_settings() -> dict:
         'speaker_id': 0,
         'voice_speed': DEFAULT_VOICE_SPEED,
         'keep': True,
+        'music_mode': 'demucs',
         'burn': True,
         'export_clean': False,
+        'keep_resolution': True,
+        'hw_encode': True,
         'music': 35.0,
         'mask': 0,
         'cookies': '',
@@ -267,9 +278,15 @@ def load_settings() -> dict:
             cfg['voice_speed'] = normalize_voice_speed(raw.get('voice_speed'))
     except ValueError:
         pass
-    for key in ('keep', 'burn', 'export_clean'):
+    for key in ('keep', 'burn', 'export_clean', 'keep_resolution', 'hw_encode'):
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
+    raw_mode = raw.get('music_mode')
+    if isinstance(raw_mode, str) and raw_mode in MUSIC_MODES:
+        cfg['music_mode'] = raw_mode
+        cfg['keep'] = raw_mode != 'off'
+    elif not cfg['keep']:
+        cfg['music_mode'] = 'off'
     if isinstance(raw.get('music'), (int, float)) and 0 <= float(raw['music']) <= 100:
         cfg['music'] = float(raw['music'])
     if isinstance(raw.get('mask'), int) and 0 <= raw['mask'] <= 40:
@@ -330,8 +347,11 @@ class Config:
     model: str = 'Helsinki-NLP/opus-mt-zh-vi'
     whisper: str = 'small'
     keep_music: bool = True
+    music_mode: str = 'demucs'
     burn: bool = True
     export_clean: bool = True
+    keep_resolution: bool = False
+    hw_encode: bool = True
     music_volume: float = 0.35
     mask_percent: int = 0  # optional fixed bottom band, not OCR
     cookies_file: Path | None = None
@@ -347,6 +367,12 @@ class Config:
     def __post_init__(self):
         select_voice(self.voice, self.speaker_id)
         self.voice_speed = normalize_voice_speed(self.voice_speed)
+        if self.music_mode not in MUSIC_MODES:
+            raise ValueError(f'Chế độ nhạc nền không hợp lệ: {self.music_mode}')
+        if not self.keep_music:
+            self.music_mode = 'off'
+        elif self.music_mode == 'off':
+            self.keep_music = False
 
 @dataclass
 class Segment:
@@ -665,7 +691,7 @@ def _check_audio_space(work: Path, duration: float, keep_music: bool):
         )
 
 
-def _render_size(stream: dict) -> tuple[int, int]:
+def _render_size(stream: dict, *, keep_resolution: bool = False) -> tuple[int, int]:
     width, height = stream.get('width'), stream.get('height')
     if not all(isinstance(size, int) and size > 0 for size in (width, height)):
         raise RuntimeError('FFprobe không đọc được chiều rộng hoặc chiều cao của video.')
@@ -682,11 +708,13 @@ def _render_size(stream: dict) -> tuple[int, int]:
                 width, height = height, width
             break
 
-    if height > width:
-        return 1080, 1920
-    if height == width:
-        return 1080, 1080
-    return 1920, 1080
+    max_w, max_h = (1080, 1920) if height > width else ((1080, 1080) if height == width else (1920, 1080))
+    if not keep_resolution:
+        return max_w, max_h
+    scale = min(1.0, max_w / width, max_h / height)
+    out_w = max(2, int(width * scale) // 2 * 2)
+    out_h = max(2, int(height * scale) // 2 * 2)
+    return out_w, out_h
 
 
 _URL_RE = re.compile(r'https?://[^\s<>"\'`]+')
@@ -720,6 +748,121 @@ def _wav_duration(path: Path) -> float | None:
             return wav.getnframes() / rate if rate > 0 else 0.0
     except (OSError, wave.Error, EOFError):
         return None
+
+
+def _read_pcm_at_rate(path: Path, target_rate: int, max_frames: int) -> bytes | None:
+    """Read mono 16-bit PCM and resample in memory to avoid per-segment ffmpeg spawns."""
+    try:
+        with wave.open(str(path), 'rb') as wav:
+            if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                return None
+            src_rate = wav.getframerate()
+            if src_rate <= 0:
+                return None
+            nframes = wav.getnframes()
+            if nframes <= 0 or max_frames <= 0:
+                return b''
+            if src_rate == target_rate:
+                return wav.readframes(min(nframes, max_frames))
+            raw = wav.readframes(nframes)
+    except (OSError, wave.Error, EOFError):
+        return None
+
+    out_len = min(max_frames, max(1, round(nframes * target_rate / src_rate)))
+    try:
+        import numpy as np
+        src = np.frombuffer(raw, dtype='<i2').astype(np.float32)
+        if src.size == 0:
+            return b''
+        if src.size == 1:
+            return np.full(out_len, int(src[0]), dtype='<i2').tobytes()
+        x_old = np.linspace(0.0, 1.0, src.size, endpoint=True, dtype=np.float32)
+        x_new = np.linspace(0.0, 1.0, out_len, endpoint=True, dtype=np.float32)
+        resampled = np.rint(np.interp(x_new, x_old, src)).clip(-32768, 32767).astype('<i2')
+        return resampled.tobytes()
+    except ImportError:
+        from array import array
+        src_arr = array('h')
+        src_arr.frombytes(raw)
+        if sys.byteorder != 'little':
+            src_arr.byteswap()
+        src_len = len(src_arr)
+        if src_len == 0:
+            return b''
+        if src_len == 1:
+            out_arr = array('h', [src_arr[0]] * out_len)
+        else:
+            step = (src_len - 1) / max(1, out_len - 1)
+            out_arr = array('h')
+            for idx in range(out_len):
+                pos = idx * step
+                lo = int(pos)
+                hi = min(src_len - 1, lo + 1)
+                frac = pos - lo
+                val = round(src_arr[lo] + (src_arr[hi] - src_arr[lo]) * frac)
+                out_arr.append(max(-32768, min(32767, val)))
+        if sys.byteorder != 'little':
+            out_arr.byteswap()
+        return out_arr.tobytes()
+
+
+def _whisper_cpu_threads() -> int:
+    return max(4, min(12, os.cpu_count() or 4))
+
+
+def _demucs_jobs() -> int:
+    return max(1, min(4, (os.cpu_count() or 2) // 2))
+
+
+_CPU_VIDEO_ENCODER = (
+    'CPU libx264 (veryfast)',
+    ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p'],
+)
+_HW_VIDEO_CANDIDATES = (
+    ('h264_nvenc', 'NVIDIA NVENC (GPU)', ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '22', '-b:v', '0', '-pix_fmt', 'yuv420p']),
+    ('h264_qsv', 'Intel QuickSync (GPU)', ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '22', '-pix_fmt', 'nv12']),
+    ('h264_amf', 'AMD AMF (GPU)', ['-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '22', '-qp_p', '22', '-pix_fmt', 'yuv420p']),
+)
+_ENCODER_CACHE: dict[str, tuple[str, list[str]]] = {}
+
+
+def _detect_video_encoder(ffmpeg: str, env: dict[str, str], *, allow_hw: bool = True) -> tuple[str, list[str]]:
+    """Auto-detect a working GPU H.264 hardware encoder, falling back safely to CPU veryfast."""
+    if not allow_hw or os.environ.get('DORA_HW_ENCODE', '1').strip() in ('0', 'false', 'no'):
+        return _CPU_VIDEO_ENCODER[0], list(_CPU_VIDEO_ENCODER[1])
+    cached = _ENCODER_CACHE.get(ffmpeg)
+    if cached is not None:
+        return cached[0], list(cached[1])
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    try:
+        listed = subprocess.run(
+            [ffmpeg, '-hide_banner', '-encoders'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+            timeout=10, creationflags=flags, env=env,
+        )
+        available = listed.stdout if listed.returncode == 0 else ''
+    except (OSError, subprocess.TimeoutExpired):
+        return _CPU_VIDEO_ENCODER[0], list(_CPU_VIDEO_ENCODER[1])
+
+    for codec, label, args in _HW_VIDEO_CANDIDATES:
+        if codec not in available:
+            continue
+        try:
+            probe = subprocess.run(
+                [
+                    ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
+                    '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.04:r=25',
+                    '-frames:v', '1', *args, '-f', 'null', '-',
+                ],
+                capture_output=True, timeout=6, creationflags=flags, env=env,
+            )
+            if probe.returncode == 0:
+                _ENCODER_CACHE[ffmpeg] = (label, list(args))
+                return label, list(args)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    _ENCODER_CACHE[ffmpeg] = _CPU_VIDEO_ENCODER
+    return _CPU_VIDEO_ENCODER[0], list(_CPU_VIDEO_ENCODER[1])
 
 
 def _subtitle_style(tw: int, th: int, mask_percent: int) -> str:
@@ -1243,9 +1386,14 @@ class Pipeline:
         from faster_whisper import WhisperModel
         model_dir = _whisper_model_dir(self.cfg.whisper, self.log, self.stage)
         self.check()
-        self.stage(f'Whisper {self.cfg.whisper} · Nạp mô hình')
+        threads = _whisper_cpu_threads()
+        beam = 1 if self.cfg.whisper in ('tiny', 'base') else 2
+        self.stage(f'Whisper {self.cfg.whisper} · Nạp mô hình ({threads} luồng CPU)')
         try:
-            model = WhisperModel(_ct2_model_path(model_dir), device='cpu', compute_type='int8', local_files_only=True)
+            model = WhisperModel(
+                _ct2_model_path(model_dir), device='cpu', compute_type='int8',
+                cpu_threads=threads, local_files_only=True,
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             if Path(self.cfg.whisper).is_dir() or os.environ.get('HF_HUB_OFFLINE', '').lower() in ('1', 'true', 'yes'):
                 raise RuntimeError(
@@ -1255,17 +1403,23 @@ class Pipeline:
             self.log(f'Whisper {self.cfg.whisper}: tệp mô hình trong cache lỗi ({exc}); đang tải lại sạch…')
             model_dir = _whisper_model_dir(self.cfg.whisper, self.log, self.stage, force=True)
             self.check()
-            self.stage(f'Whisper {self.cfg.whisper} · Nạp mô hình')
+            self.stage(f'Whisper {self.cfg.whisper} · Nạp mô hình ({threads} luồng CPU)')
             try:
-                model = WhisperModel(_ct2_model_path(model_dir), device='cpu', compute_type='int8', local_files_only=True)
+                model = WhisperModel(
+                    _ct2_model_path(model_dir), device='cpu', compute_type='int8',
+                    cpu_threads=threads, local_files_only=True,
+                )
             except (OSError, RuntimeError, ValueError) as retry_exc:
                 raise RuntimeError(
                     f'Whisper vẫn không mở được mô hình tại {model_dir} sau khi tải lại. '
                     f'Kiểm tra Windows Defender / antivirus hoặc dung lượng ổ đĩa. Chi tiết: {retry_exc}'
                 ) from retry_exc
         self.check()
-        self.stage('Whisper · Nhận diện tiếng Trung trên CPU')
-        segments, _ = model.transcribe(str(audio), language='zh', task='transcribe', vad_filter=True, beam_size=5)
+        self.stage(f'Whisper · Nhận diện tiếng Trung ({threads} luồng, beam={beam})')
+        segments, _ = model.transcribe(
+            str(audio), language='zh', task='transcribe',
+            vad_filter=True, beam_size=beam, condition_on_previous_text=False,
+        )
         rows = []
         for s in segments:
             self.check()
@@ -1434,7 +1588,20 @@ class Pipeline:
         synthesize_voice(voice, self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
 
     def separate(self, audio: Path) -> Path:
-        self.stage('Demucs · Tách nhạc nền trên CPU')
+        if self.cfg.music_mode == 'fast':
+            self.stage('FFmpeg · Tách nhạc nền siêu tốc')
+            bg = self.work / 'background_fast.wav'
+            self.ff(
+                '-i', audio,
+                '-af', 'stereotools=mlev=0.08:slev=1.0,highpass=f=70,lowpass=f=12000',
+                '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', bg,
+            )
+            if not bg.is_file():
+                raise RuntimeError('FFmpeg không tạo được nhạc nền nhanh.')
+            return bg
+
+        jobs = _demucs_jobs()
+        self.stage(f'Demucs · Tách nhạc nền trên CPU ({jobs} luồng)')
         # Remove zero-byte partial checkpoints from interrupted prior runs.
         checkpoints = Path(self.env.get('TORCH_HOME', str(DATA / 'models' / 'torch'))) / 'hub' / 'checkpoints'
         if checkpoints.is_dir():
@@ -1445,7 +1612,11 @@ class Pipeline:
                 except OSError:
                     pass
         self.env['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD'] = '1'
-        self.run_command([python_cli(), '-m', 'demucs', '-n', 'htdemucs', '--two-stems=vocals', '-d', 'cpu', '-j', '1', '-o', str(self.work / 'stems'), str(audio)])
+        self.run_command([
+            python_cli(), '-m', 'demucs', '-n', 'htdemucs', '--two-stems=vocals',
+            '-d', 'cpu', '-j', str(jobs), '--shifts', '0', '--overlap', '0.1',
+            '-o', str(self.work / 'stems'), str(audio),
+        ])
         bg = self.work / 'stems' / 'htdemucs' / audio.stem / 'no_vocals.wav'
         if not bg.is_file():
             raise RuntimeError('Demucs không tạo được nhạc nền. Không tự thay bằng âm thanh gốc để tránh lẫn tiếng Trung.')
@@ -1499,13 +1670,16 @@ class Pipeline:
                 factor = max(1.0, actual / slot * 1.03) if actual > slot else 1.0
                 if factor > 1.6:
                     self.log(f'Cảnh báo đoạn {i}: lời Việt dài, cần tăng tốc {factor:.2f}x; nên kiểm tra lại.')
-                af = f'{atempo_filters(factor)},apad' if factor > 1.0 else 'apad'
-                self.ff('-i', mp3, '-af', af, '-t', f'{slot:.8f}', '-ar', RATE, '-ac', '1', '-c:a', 'pcm_s16le', pcm)
+                needed_frames = end - start
+                frames = _read_pcm_at_rate(mp3, RATE, needed_frames) if factor == 1.0 else None
+                if frames is None:
+                    af = f'{atempo_filters(factor)},apad' if factor > 1.0 else 'apad'
+                    self.ff('-i', mp3, '-af', af, '-t', f'{slot:.8f}', '-ar', RATE, '-ac', '1', '-c:a', 'pcm_s16le', pcm)
+                    with wave.open(str(pcm), 'rb') as part:
+                        frames = part.readframes(needed_frames)
                 silence(out, start - cursor)
-                with wave.open(str(pcm), 'rb') as part:
-                    frames = part.readframes(end - start)
                 out.writeframesraw(frames)
-                silence(out, end - start - len(frames) // 2)
+                silence(out, needed_frames - len(frames) // 2)
                 cursor = end
                 self.progress(65 + 23 * i / len(rows))
                 if i == len(rows) or i % 5 == 0:
@@ -1577,7 +1751,7 @@ class Pipeline:
         if not vs or not any(stream.get('codec_type') == 'audio' for stream in streams):
             raise RuntimeError('Video cần có hình ảnh và ít nhất một luồng âm thanh.')
         duration = _media_duration(vs, info)
-        tw, th = _render_size(vs)
+        tw, th = _render_size(vs, keep_resolution=self.cfg.keep_resolution)
         _check_audio_space(self.work, duration, self.cfg.keep_music)
         self.stage('FFmpeg · Trích âm thanh')
         audio = self.work / 'original.wav'
@@ -1589,10 +1763,25 @@ class Pipeline:
         media = dict(source=str(source), duration=duration, tw=tw, th=th, video_index=vs['index'])
         (self.work / 'media.json').write_text(json.dumps(media, ensure_ascii=False), encoding='utf-8')
 
+    def _encode_mp4(self, filename: str, source_path: str, mix_path: str, video_index: int,
+                    vf: str, duration: float, enc_label: str, enc_args: list[str], *, cwd=None) -> tuple[str, list[str]]:
+        base_pre = ['-i', source_path, '-i', mix_path, '-map', f'0:{video_index}', '-map', '1:a:0', '-vf', vf]
+        base_post = ['-c:a', 'aac', '-b:a', '192k', '-t', str(duration), '-movflags', '+faststart']
+        try:
+            self._render_mp4(filename, *base_pre, *enc_args, *base_post, cwd=cwd)
+            return enc_label, enc_args
+        except RuntimeError as exc:
+            if enc_label == _CPU_VIDEO_ENCODER[0]:
+                raise
+            self.log(f'Cảnh báo: bộ mã hóa {enc_label} gặp lỗi ({exc}); tự chuyển sang CPU libx264 (veryfast)…')
+            cpu_label, cpu_args = _CPU_VIDEO_ENCODER[0], list(_CPU_VIDEO_ENCODER[1])
+            self._render_mp4(filename, *base_pre, *cpu_args, *base_post, cwd=cwd)
+            return cpu_label, cpu_args
+
     def _render(self, rows, source, duration, tw, th, video_index):
         audio = self.work / 'original.wav'
         background = None
-        if self.cfg.keep_music:
+        if self.cfg.keep_music and self.cfg.music_mode != 'off':
             background = self.separate(audio)
             self.stage('FFmpeg · Chuẩn bị nhạc nền')
             self.ff('-i',background,'-af','apad','-t',str(duration),'-c:a','pcm_s16le',self.dest/'background.wav')
@@ -1616,25 +1805,23 @@ class Pipeline:
             vf += f',drawbox=x=0:y={th-band}:w=iw:h={band}:color=black:t=fill'
         source_path = str(Path(source).resolve())
         mix_path = str(mix.resolve())
+        enc_label, enc_args = _detect_video_encoder(self.ffmpeg, self.env, allow_hw=self.cfg.hw_encode)
+        self.log(f'Xuất video {tw}×{th} bằng {enc_label}.')
         want_clean = self.cfg.export_clean or not self.cfg.burn
         if want_clean:
-            self.stage('FFmpeg · Xuất video_vi_clean.mp4')
-            self._render_mp4(
-                'video_vi_clean.mp4', '-i', source_path, '-i', mix_path, '-map', f'0:{video_index}', '-map', '1:a:0',
-                '-vf', vf, '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
-                '-c:a', 'aac', '-b:a', '192k', '-t', str(duration), '-movflags', '+faststart',
+            self.stage(f'FFmpeg · Xuất video_vi_clean.mp4 ({enc_label})')
+            enc_label, enc_args = self._encode_mp4(
+                'video_vi_clean.mp4', source_path, mix_path, video_index, vf, duration, enc_label, enc_args,
             )
         self.progress(92 if (want_clean and self.cfg.burn) else 95)
         if self.cfg.burn:
-            self.stage('FFmpeg · Xuất video_vi_sub.mp4')
+            self.stage(f'FFmpeg · Xuất video_vi_sub.mp4 ({enc_label})')
             # Relative ASCII subtitle filename avoids Windows drive-colon escaping;
             # render directly from source to avoid a second lossy H.264 re-encode.
             style = _subtitle_style(tw, th, self.cfg.mask_percent)
             vf_sub = f"{vf},subtitles=subtitle_vi.srt:force_style='{style}'"
-            self._render_mp4(
-                'video_vi_sub.mp4', '-i', source_path, '-i', mix_path, '-map', f'0:{video_index}', '-map', '1:a:0',
-                '-vf', vf_sub, '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
-                '-c:a', 'aac', '-b:a', '192k', '-t', str(duration), '-movflags', '+faststart',
+            self._encode_mp4(
+                'video_vi_sub.mp4', source_path, mix_path, video_index, vf_sub, duration, enc_label, enc_args,
                 cwd=self.dest,
             )
         self.check()

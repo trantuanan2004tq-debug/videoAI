@@ -8,9 +8,10 @@ from tkinter import (
     Text, Frame, Label, Entry, Canvas, END, messagebox, filedialog, ttk,
 )
 from pipeline import (
-    Config, Cancelled, DATA, PROVIDER_DEFAULTS, TRANSLATION_STYLES, TRANSLATOR_LABELS,
-    TRANSLATOR_PROVIDERS, VOICES, VOICE_SPEEDS, extract_source, load_settings,
-    normalize_voice_speed, save_settings, select_voice, test_translator_connection, tool,
+    Config, Cancelled, DATA, MUSIC_MODES, MUSIC_MODE_LABELS, PROVIDER_DEFAULTS,
+    TRANSLATION_STYLES, TRANSLATOR_LABELS, TRANSLATOR_PROVIDERS, VOICES, VOICE_SPEEDS,
+    extract_source, load_settings, normalize_voice_speed, save_settings, select_voice,
+    test_translator_connection, tool,
 )
 from supervisor import VideoJob
 from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
@@ -500,9 +501,12 @@ class App(Tk):
 
         self.output = StringVar(value=saved['output'])
         self.whisper = StringVar(value=saved['whisper'])
-        self.keep = BooleanVar(value=saved['keep'])
+        self.music_mode = StringVar(value=saved['music_mode'])
+        self.keep = BooleanVar(value=saved['music_mode'] != 'off')
         self.burn = BooleanVar(value=saved['burn'])
         self.export_clean = BooleanVar(value=saved['export_clean'])
+        self.keep_resolution = BooleanVar(value=saved.get('keep_resolution', True))
+        self.hw_encode = BooleanVar(value=saved.get('hw_encode', True))
         self.cookies = StringVar(value=saved['cookies'])
         self.music = DoubleVar(value=saved['music'])
         self.mask = IntVar(value=saved['mask'])
@@ -522,6 +526,7 @@ class App(Tk):
         self._pct_label_var = StringVar(value='0%')
         self._translator_hint_var = StringVar(value='')
         self._whisper_pills: dict[str, ModernButton] = {}
+        self._music_pills: dict[str, ModernButton] = {}
         self._provider_pills: dict[str, ModernButton] = {}
         self._style_pills: dict[str, ModernButton] = {}
 
@@ -539,6 +544,7 @@ class App(Tk):
         self.progress.trace_add('write', lambda *_: self._sync_progress_label())
         self.whisper.trace_add('write', lambda *_: self._sync_whisper_pills())
         self._sync_whisper_pills()
+        self._sync_music_pills()
         self._sync_slider_labels()
         self._sync_translator_ui()
 
@@ -986,22 +992,34 @@ class App(Tk):
             btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
             self._whisper_pills[val] = btn
 
-        self._toggle_row(cfg_body, 'Giữ nhạc nền gốc (Demucs)', 'Tách lời Trung, chỉ giữ nhạc và hiệu ứng', self.keep)
+        Label(cfg_body, text='Nhạc nền gốc', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
+        music_pill_row = Frame(cfg_body, bg=THEME['card'])
+        music_pill_row.pack(fill='x', pady=(0, 4))
+        for idx, m_key in enumerate(MUSIC_MODES):
+            music_pill_row.columnconfigure(idx, weight=1)
+            btn = ModernButton(
+                music_pill_row, text=MUSIC_MODE_LABELS[m_key],
+                command=lambda k=m_key: self._select_music_mode(k),
+                width=72, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            self._music_pills[m_key] = btn
 
         music_head = Frame(cfg_body, bg=THEME['card'])
         music_head.pack(fill='x', pady=(2, 0))
         Label(music_head, text='Âm lượng nhạc nền', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
         Label(music_head, textvariable=self._music_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
-        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, height=20, parent_bg=THEME['card']).pack(fill='x', pady=(1, 4))
+        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, height=18, parent_bg=THEME['card']).pack(fill='x', pady=(1, 3))
 
         self._toggle_row(cfg_body, 'Gắn phụ đề tiếng Việt cứng', 'Tự căn cỡ chữ chuẩn cho khung dọc & ngang', self.burn, active_color=THEME['accent'])
+        self._toggle_row(cfg_body, 'Giữ độ phân giải gốc (tối đa 1080p)', 'Không ép phóng to video 720p · Tự dùng GPU nếu có', self.keep_resolution, active_color=THEME['success'])
         self._toggle_row(cfg_body, 'Xuất thêm bản sạch (không phụ đề)', 'Tắt đi để render nhanh gấp đôi và tiết kiệm đĩa', self.export_clean, active_color=THEME['accent'])
 
         mask_head = Frame(cfg_body, bg=THEME['card'])
-        mask_head.pack(fill='x', pady=(3, 0))
+        mask_head.pack(fill='x', pady=(2, 0))
         Label(mask_head, text='Che dải đen phụ đề gốc phía dưới', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
         Label(mask_head, textvariable=self._mask_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
-        ModernSlider(cfg_body, self.mask, from_=0, to=40, integer=True, height=20, accent=THEME['warning'], parent_bg=THEME['card']).pack(fill='x', pady=(1, 0))
+        ModernSlider(cfg_body, self.mask, from_=0, to=40, integer=True, height=18, accent=THEME['warning'], parent_bg=THEME['card']).pack(fill='x', pady=(1, 0))
 
         # Right Action Buttons
         cta = Frame(right_col, bg=THEME['bg'])
@@ -1052,8 +1070,11 @@ class App(Tk):
                 'whisper': self.whisper.get(),
                 **self._voice_options(),
                 'keep': bool(self.keep.get()),
+                'music_mode': self.music_mode.get(),
                 'burn': bool(self.burn.get()),
                 'export_clean': bool(self.export_clean.get()),
+                'keep_resolution': bool(self.keep_resolution.get()),
+                'hw_encode': bool(self.hw_encode.get()),
                 'cookies': self.cookies.get().strip(),
                 'music': float(self.music.get()),
                 'mask': int(self.mask.get()),
@@ -1063,6 +1084,27 @@ class App(Tk):
             })
         except (OSError, TclError, ValueError, TypeError):
             pass
+
+    def _select_music_mode(self, mode: str):
+        if mode not in MUSIC_MODES:
+            return
+        self.music_mode.set(mode)
+        self.keep.set(mode != 'off')
+        self._sync_music_pills()
+        self._persist_settings()
+
+    def _sync_music_pills(self):
+        current = self.music_mode.get()
+        for val, btn in self._music_pills.items():
+            if val == current:
+                color = THEME['success'] if val == 'fast' else THEME['cyan']
+                bg = THEME['success_soft'] if val == 'fast' else THEME['accent_soft']
+                btn.configure(bg_color=bg, hover_color=bg, fg_color=color, border_color=color)
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_border'],
+                )
 
     def _select_provider(self, provider: str):
         if provider not in TRANSLATOR_PROVIDERS:
@@ -1350,11 +1392,20 @@ class App(Tk):
                 f'Chưa nhập API Key cho {TRANSLATOR_LABELS.get(translator, translator)}. '
                 'Hãy dán API key miễn phí (hoặc chọn Ollama Local / MarianMT).'
             )
+        raw_music_mode = self.music_mode.get() if hasattr(self, 'music_mode') else None
+        music_mode = raw_music_mode if isinstance(raw_music_mode, str) and raw_music_mode in MUSIC_MODES else ('demucs' if self.keep.get() else 'off')
+        keep_music = music_mode != 'off'
+        raw_keep_res = self.keep_resolution.get() if hasattr(self, 'keep_resolution') else False
+        keep_resolution = raw_keep_res if isinstance(raw_keep_res, bool) else False
+        raw_hw = self.hw_encode.get() if hasattr(self, 'hw_encode') else True
+        hw_encode = raw_hw if isinstance(raw_hw, bool) else True
         tool('ffmpeg')
         tool('ffprobe')
         return sources, dict(output=Path(output).expanduser(), whisper=self.whisper.get(),
-                             keep_music=self.keep.get(), music_volume=music / 100, mask_percent=mask,
+                             keep_music=keep_music, music_mode=music_mode,
+                             music_volume=music / 100, mask_percent=mask,
                              cookies_file=cookies_path, burn=bool(self.burn.get()),
+                             keep_resolution=keep_resolution, hw_encode=hw_encode,
                              translator=translator,
                              translator_model=translator_model,
                              translator_base_url=translator_base_url,
