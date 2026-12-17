@@ -1,5 +1,7 @@
 #define MyAppName "DoRa Studio"
+#ifndef MyAppVersion
 #define MyAppVersion "2.0"
+#endif
 [Setup]
 AppId={{B1A0FA67-EF11-4AF9-B971-B17A52C2CC57}
 AppName={#MyAppName}

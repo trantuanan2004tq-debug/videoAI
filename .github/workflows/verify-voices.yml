@@ -43,7 +43,10 @@ jobs:
           }
           ffmpeg -version
           ffprobe -version
-          python -m pip install -c requirements.txt piper-tts huggingface-hub numpy
+          # yt-dlp[default] is valid in a requirements file but not as a pip constraint.
+          $voiceDeps = @(Get-Content requirements.txt | Where-Object { $_ -match '^(piper-tts|huggingface-hub|numpy)[<>=!~]' })
+          if ($voiceDeps.Count -ne 3) { throw 'Missing voice requirements' }
+          python -m pip install @voiceDeps
       - name: Test GUI, cancellation, cache and both FFmpeg renders
         run: python -m unittest discover -s tests -v
       - name: Synthesize and validate all 67 Vietnamese speakers
