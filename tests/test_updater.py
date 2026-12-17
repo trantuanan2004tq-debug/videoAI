@@ -166,9 +166,9 @@ class UpdaterTests(unittest.TestCase):
                 self.assertEqual(set(zf.namelist()), set(updater.PATCH_FILES))
                 self.assertIn('voices.py', zf.namelist())
             with patch('updater.fetch_manifest', return_value=manifest):
-                self.assertEqual(updater.check_for_update(current_version='2.0.3', current_runtime='2').mode,
+                self.assertEqual(updater.check_for_update(current_version='2.0.4', current_runtime='2').mode,
                                  'installer')
-                self.assertEqual(updater.check_for_update(current_version='2.0.3',
+                self.assertEqual(updater.check_for_update(current_version='2.0.4',
                                                           current_runtime=updater.RUNTIME_VERSION).mode, 'patch')
 
     def test_voice_patch_cannot_reuse_pre_voice_installer(self):

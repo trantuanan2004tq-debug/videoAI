@@ -10,12 +10,22 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import voices
+import pipeline
 from app import App, run_batch, run_voice_preview
 from pipeline import Cancelled, Config, Pipeline
 from supervisor import VideoJob
 
 
 class SelectionTests(unittest.TestCase):
+    def test_invalid_settings_use_safe_defaults_without_dropping_other_options(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('pipeline.DATA', Path(tmp)):
+            for key, speaker in [('removed', 0), (voices.DEFAULT_VOICE, 1), (voices.VOICES[2].key, 65),
+                                 (None, None), (voices.VOICES[2].key, True)]:
+                pipeline.save_settings(dict(voice=key, speaker_id=speaker, translator='marian'))
+                saved = pipeline.load_settings()
+                self.assertEqual((saved['voice'], saved['speaker_id']), (voices.DEFAULT_VOICE, 0))
+                self.assertEqual(saved['translator'], 'marian')
+
     def test_default_is_original_model(self):
         cfg = Config('clip', Path('.'))
         self.assertEqual((cfg.voice, cfg.speaker_id), ('vi_VN-vais1000-medium', 0))
@@ -174,13 +184,18 @@ class PreviewTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('DORA_TEST_TK') == '1', 'Needs a Tk desktop')
 class VoiceWindowTests(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = patch('pipeline.DATA', Path(tmp.name))
+        settings.start()
+        self.addCleanup(settings.stop)
         checker = patch('app.check_for_update', return_value=None)
         checker.start()
         self.addCleanup(checker.stop)
         self.ui = App()
         self.ui.withdraw()
         self.ui.update_idletasks()
-        self.addCleanup(self.ui.close)
+        self.addCleanup(lambda: self.ui.close())
 
     def test_switching_models_resets_and_disables_single_speaker(self):
         ui = self.ui
@@ -193,6 +208,7 @@ class VoiceWindowTests(unittest.TestCase):
         self.assertTrue(ui.speaker_menu.instate(['readonly']))
         ui.speaker_menu.current(64)
         self.assertEqual(ui.speaker_menu.get(), '65')
+        ui._select_provider('marian')
         ui._clear_placeholder()
         ui.sources.insert('end', 'first.mp4\nsecond.mp4')
         with patch('app.tool'):
@@ -205,9 +221,23 @@ class VoiceWindowTests(unittest.TestCase):
         self.assertEqual(ui._voice_options(), dict(voice='vi_VN-25hours_single-low', speaker_id=0))
         self.assertTrue(ui.speaker_menu.instate(['disabled']))
 
+    def test_selected_voice_survives_restart_and_provider_change(self):
+        ui = self.ui
+        ui.voice_menu.current(2)
+        ui._voice_changed()
+        ui.speaker_menu.current(64)
+        ui._select_provider('marian')
+        ui._persist_settings()
+        ui.close()
+        self.ui = App()
+        self.ui.withdraw()
+        self.assertEqual(self.ui._voice_options(), {'voice': voices.VOICES[2].key, 'speaker_id': 64})
+        self.assertEqual(self.ui.translator.get(), 'marian')
+        self.assertTrue(self.ui.speaker_menu.instate(['readonly']))
+
     def test_small_window_keeps_voice_picker_and_stop_reachable(self):
         ui = self.ui
-        ui.geometry('920x660+0+0')
+        ui.geometry('960x700+0+0')
         ui.deiconify()
         ui.update()
         ui.voice_menu.current(2)

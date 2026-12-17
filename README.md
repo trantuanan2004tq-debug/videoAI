@@ -1,6 +1,6 @@
 # DoRa Studio v2.0 — Windows x64
 
-Chuyển video tiếng Trung sang tiếng Việt tự động: nhận URL hoặc file video, nhận diện lời thoại, dịch bằng AI local, lồng tiếng bằng giọng Việt đã chọn, tách/giữ nhạc nền, đồng bộ timeline, tạo SRT và xuất MP4 Full HD. Không cần CapCut, Ollama, OpenAI API hay tài khoản trả phí.
+Chuyển video tiếng Trung sang tiếng Việt tự động: nhận URL hoặc file video, nhận diện lời thoại, dịch bằng AI local, lồng tiếng bằng giọng Việt đã chọn, tách/giữ nhạc nền, đồng bộ timeline, tạo SRT và xuất MP4 Full HD. Dùng MarianMT để dịch trên máy mà không cần API key. Nghe thử giọng luôn dùng Piper trên máy.
 
 Đây là mã nguồn cùng công cụ build cho Windows x64. Muốn dùng chức năng chọn giọng, hãy chạy hoặc build từ nhánh `feature/voice-selection`.
 
@@ -55,11 +55,11 @@ py -3.11 -m venv .venv
 
 ### Chọn và nghe thử giọng
 
-Bản thử nghiệm 2.0.4 thêm `voices.py`. Khi phát hành lần đầu, cần build bộ cài Windows đầy đủ (runtime 3) vì bộ cập nhật cũ không chấp nhận module mới. Các bản cùng runtime sau đó có thể dùng bản vá nhanh.
+Bản thử nghiệm 2.0.5 thêm `voices.py`. Khi phát hành lần đầu, cần build bộ cài Windows đầy đủ (runtime 3) vì bộ cập nhật cũ không chấp nhận module mới. Các bản cùng runtime sau đó có thể dùng bản vá nhanh.
 
-1. Chọn **Giọng đọc**. Với VIVOS, chọn thêm **Người đọc** từ 01 đến 65. Đổi mô hình sẽ đặt lại người đọc về 01.
+1. Chọn **Giọng đọc**. Để dịch offline sau khi tải mô hình, chọn **MarianMT** ở phần dịch. Với VIVOS, chọn thêm **Người đọc** từ 01 đến 65. Đổi mô hình sẽ đặt lại người đọc về 01.
 2. Bấm **Nghe thử** để nghe một câu tiếng Việt trên thiết bị âm thanh mặc định của Windows. Bạn có thể thử trước khi chọn video. Bấm **Dừng** nếu muốn hủy tải hoặc dừng phát. Nghe thử giữ nguyên video đã xuất và không tạo dòng lịch sử.
-3. Bấm **Bắt đầu xử lý**. DoRa dùng cùng giọng cho mọi video trong lượt chạy. Khi hoàn thành, mở `voice.json` trong thư mục kết quả để xem mã giọng, mã người đọc và phiên bản mô hình. Mã nội bộ của VIVOS từ 0 đến 64 tương ứng với số 01 đến 65 trên giao diện.
+3. Bấm **Bắt đầu xử lý**. DoRa dùng cùng giọng cho mọi video trong lượt chạy. DoRa nhớ giọng đã chọn khi bạn đóng và mở lại ứng dụng. Khi hoàn thành, mở `voice.json` trong thư mục kết quả để xem mã giọng, mã người đọc và phiên bản mô hình. Mã nội bộ của VIVOS từ 0 đến 64 tương ứng với số 01 đến 65 trên giao diện.
 
 | Mô hình | Người đọc | Tần số âm gốc | Dung lượng tải gần đúng | Dữ liệu huấn luyện theo thẻ mô hình |
 | --- | ---: | ---: | ---: | --- |
@@ -108,7 +108,7 @@ Khi cần chẩn đoán, mở **Lịch sử** và chọn thư mục của video 
 
 ## 6. AI và cấu hình
 
-- Faster Whisper `small`, CPU int8; MarianMT `Helsinki-NLP/opus-mt-zh-vi`, CPU; Piper tiếng Việt trên CPU; Demucs `htdemucs`, CPU. Không gửi lời thoại lên dịch vụ dịch/TTS. Không cần API key. Mô hình tải lần đầu từ Hugging Face và kho trọng số Demucs; từ đó xử lý video local dựa trên cache. Tải URL và tải/cập nhật model vẫn cần Internet. Không cần GPU, nhưng có thể chậm. Khuyến nghị 16 GB RAM, SSD, 10–20 GB trống cho runtime/cache/video ngắn; video dài cần nhiều hơn. Đây là ước tính, không phải benchmark.
+- Faster Whisper `small`, CPU int8; MarianMT `Helsinki-NLP/opus-mt-zh-vi`, CPU; Piper tiếng Việt trên CPU; Demucs `htdemucs`, CPU. Ở chế độ MarianMT, bản dịch và giọng đọc đều được tạo trên máy, không cần API key. Khi chọn Gemini hoặc Groq/OpenAI, DoRa gửi văn bản cần dịch cho dịch vụ bạn chọn. Giọng Piper vẫn được tạo trên máy. Mô hình tải lần đầu từ Hugging Face và kho trọng số Demucs; từ đó xử lý video local dựa trên cache. Tải URL và tải/cập nhật model vẫn cần Internet. Không cần GPU, nhưng có thể chậm. Khuyến nghị 16 GB RAM, SSD, 10–20 GB trống cho runtime/cache/video ngắn; video dài cần nhiều hơn. Đây là ước tính, không phải benchmark.
 - MarianMT dịch từng đoạn, chưa có hiểu ngữ cảnh xuyên video như LLM, đôi khi sai tên riêng hoặc thuật ngữ. Giọng Piper không clone người nói; có thể phát âm chưa chuẩn. Hệ thống tăng tốc đoạn đọc dài để vừa mốc thời gian; nếu quá 1.6x có cảnh báo. Demucs có thể còn sót tiếng Trung hoặc mất hiệu ứng. Không có tự nhận diện phụ đề Trung dính cứng hay tự kiểm định bản dịch.
 - Demucs 4.0.1 dùng checkpoint cũ nên subprocess chỉ tải checkpoint chính thức với `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`; không nhập checkpoint tùy ý. Chỉ dùng model từ nguồn đáng tin cậy.
 - Chỉ xử lý nội dung có quyền sử dụng. Giấy phép component/model xem THIRD_PARTY.md. Nếu phân phối installer, cần rà soát nghĩa vụ GPL/attribution và mã nguồn tương ứng.

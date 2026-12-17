@@ -1,7 +1,7 @@
 """Application and bundled runtime versions for DoRa Studio."""
 from __future__ import annotations
 
-APP_VERSION = '2.0.4'
+APP_VERSION = '2.0.5'
 # Runtime 2 updaters cannot install the new voices.py module via patch.
 RUNTIME_VERSION = '3'
 GITHUB_REPO = 'trantuanan2004tq-debug/videoAI'

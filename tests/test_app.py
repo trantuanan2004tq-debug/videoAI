@@ -180,6 +180,33 @@ class UiResponsiveness(unittest.TestCase):
         sources_arg = thread.call_args.kwargs['args'][0]
         self.assertEqual(sources_arg, ['https://v.douyin.com/xyz/'])
 
+    def test_start_validates_ai_translator_api_key(self):
+        window = self.window()
+        window.sources.get.return_value = 'file.mp4'
+        window.output.get.return_value = 'output'
+        window.music.get.return_value = 35
+        window.mask.get.return_value = 0
+        window.cookies.get.return_value = ''
+        window.translator.get.return_value = 'gemini'
+        window.translator_style.get.return_value = 'movie'
+        window.translator_model.get.return_value = 'gemini-3.8-flash'
+        window.translator_base_url.get.return_value = ''
+        window.translator_api_key.get.return_value = '   '
+        with patch('app.tool'), patch('app.messagebox.showerror') as show:
+            App.start(window)
+        show.assert_called_once()
+        self.assertIn('API Key', show.call_args.args[1])
+
+        window.translator.get.return_value = 'ollama'
+        window.translator_model.get.return_value = 'qwen2.5:7b'
+        window.translator_base_url.get.return_value = 'http://localhost:11434'
+        with patch('app.tool'), patch('app.threading.Thread') as thread:
+            App.start(window)
+        opts_arg = thread.call_args.kwargs['args'][1]
+        self.assertEqual(opts_arg['translator'], 'ollama')
+        self.assertEqual(opts_arg['translator_style'], 'movie')
+        self.assertEqual(opts_arg['translator_model'], 'qwen2.5:7b')
+
 
 if __name__ == '__main__':
     unittest.main()

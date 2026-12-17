@@ -7,7 +7,10 @@ from tkinter import (
     Tk, Toplevel, TclError, StringVar, BooleanVar, DoubleVar, IntVar,
     Text, Frame, Label, Entry, Canvas, END, messagebox, filedialog, ttk,
 )
-from pipeline import Config, Cancelled, DATA, extract_source, tool
+from pipeline import (
+    Config, Cancelled, DATA, PROVIDER_DEFAULTS, TRANSLATION_STYLES, TRANSLATOR_LABELS,
+    TRANSLATOR_PROVIDERS, extract_source, load_settings, save_settings, test_translator_connection, tool,
+)
 from supervisor import VideoJob
 from voices import VOICES, select_voice
 from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
@@ -334,7 +337,7 @@ def _step_index_from_status(text: str) -> int:
         return 4
     if any(k in lower for k in ('demucs', 'piper', 'lồng tiếng', 'nhạc nền', 'ghép âm thanh')):
         return 3
-    if 'marianmt' in lower or 'dịch' in lower:
+    if any(k in lower for k in ('marianmt', 'gemini', 'groq', 'openai', 'ollama', 'dịch')):
         return 2
     if any(k in lower for k in ('whisper', 'ffprobe', 'trích âm thanh', 'recognize')):
         return 1
@@ -461,8 +464,8 @@ class App(Tk):
     def __init__(self):
         super().__init__()
         self.title(f'DoRa Studio {APP_VERSION} — AI Video Dubbing & Subtitles')
-        self.geometry('1080x750')
-        self.minsize(920, 660)
+        self.geometry('1140x790')
+        self.minsize(960, 700)
         self.configure(bg=THEME['bg'])
         _enable_windows_polish(self)
 
@@ -471,27 +474,49 @@ class App(Tk):
         self.worker = None
         self._busy = False
         self.update_check_worker = None
+        self._test_worker = None
         self.last = None
         self._placeholder_active = False
 
-        self.output = StringVar(value=str(Path.home() / 'DoRaStudio'))
-        self.whisper = StringVar(value='small')
-        self.keep = BooleanVar(value=True)
-        self.burn = BooleanVar(value=True)
-        self.export_clean = BooleanVar(value=False)
-        self.cookies = StringVar(value='')
-        self.music = DoubleVar(value=35)
-        self.mask = IntVar(value=0)
+        saved = load_settings()
+        self._provider_configs: dict[str, dict[str, str]] = {
+            k: dict(v) for k, v in saved['providers'].items()
+        }
+        self._active_provider = saved['translator']
+        cur_provider = self._provider_configs[self._active_provider]
+
+        self.output = StringVar(value=saved['output'])
+        self.whisper = StringVar(value=saved['whisper'])
+        self.keep = BooleanVar(value=saved['keep'])
+        self.burn = BooleanVar(value=saved['burn'])
+        self.export_clean = BooleanVar(value=saved['export_clean'])
+        self.cookies = StringVar(value=saved['cookies'])
+        self.music = DoubleVar(value=saved['music'])
+        self.mask = IntVar(value=saved['mask'])
+
+        self.translator = StringVar(value=self._active_provider)
+        self.translator_style = StringVar(value=saved['translator_style'])
+        self.translator_model = StringVar(value=cur_provider['model'])
+        self.translator_base_url = StringVar(value=cur_provider['base_url'])
+        self.translator_api_key = StringVar(value=cur_provider['api_key'])
+        self._show_api_key = False
+
         self.progress = DoubleVar(value=0)
         self.status = StringVar(value='Sẵn sàng — Dán link hoặc chọn video để bắt đầu')
         self._source_count_var = StringVar(value='0 nguồn')
         self._music_pct_var = StringVar(value='35%')
         self._mask_pct_var = StringVar(value='0% (tắt)')
         self._pct_label_var = StringVar(value='0%')
+        self._translator_hint_var = StringVar(value='')
         self._whisper_pills: dict[str, ModernButton] = {}
+        self._provider_pills: dict[str, ModernButton] = {}
+        self._style_pills: dict[str, ModernButton] = {}
 
         self._configure_ttk_styles()
         self._build_layout()
+        self.voice_menu.current(next(i for i, spec in enumerate(VOICES) if spec.key == saved['voice']))
+        self._voice_changed()
+        self.speaker_menu.current(saved['speaker_id'])
 
         self.music.trace_add('write', lambda *_: self._sync_slider_labels())
         self.mask.trace_add('write', lambda *_: self._sync_slider_labels())
@@ -499,11 +524,13 @@ class App(Tk):
         self.whisper.trace_add('write', lambda *_: self._sync_whisper_pills())
         self._sync_whisper_pills()
         self._sync_slider_labels()
+        self._sync_translator_ui()
 
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.poll_timer = self.after(100, self.poll)
         self.update_timer = self.after(2000, lambda: self.check_updates(manual=False))
-        self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng • Offline AI (Whisper, MarianMT, Demucs, Piper).')
+        active_label = TRANSLATOR_LABELS.get(self._active_provider, self._active_provider)
+        self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng • Bộ dịch: {active_label} • Tự động lưu cấu hình cục bộ.')
 
     def _configure_ttk_styles(self):
         style = ttk.Style(self)
@@ -539,12 +566,12 @@ class App(Tk):
         )
         style.map('Dark.Treeview', background=[('selected', THEME['accent_soft'])], foreground=[('selected', THEME['cyan'])])
 
-    def _card(self, parent, title: str, subtitle: str = '', right_builder=None):
+    def _card(self, parent, title: str, subtitle: str = '', right_builder=None, *, pady=12):
         outer = Frame(parent, bg=THEME['border'], padx=1, pady=1)
-        inner = Frame(outer, bg=THEME['card'], padx=16, pady=14)
+        inner = Frame(outer, bg=THEME['card'], padx=15, pady=pady)
         inner.pack(fill='both', expand=True)
         head = Frame(inner, bg=THEME['card'])
-        head.pack(fill='x', pady=(0, 10))
+        head.pack(fill='x', pady=(0, 8))
         if right_builder:
             right = Frame(head, bg=THEME['card'])
             right.pack(side='right', anchor='ne', padx=(8, 0))
@@ -553,23 +580,23 @@ class App(Tk):
         left.pack(side='left', fill='x', expand=True)
         Label(left, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 11, 'bold')).pack(anchor='w')
         if subtitle:
-            Label(left, text=subtitle, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(1, 0))
+            Label(left, text=subtitle, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(1, 0))
         body = Frame(inner, bg=THEME['card'])
         body.pack(fill='both', expand=True)
         return outer, body
 
-    def _styled_entry(self, parent, textvariable: StringVar):
+    def _styled_entry(self, parent, textvariable: StringVar, *, show: str = ''):
         wrap = Frame(parent, bg=THEME['input_border'], padx=1, pady=1)
-        box = Frame(wrap, bg=THEME['input_bg'], padx=10, pady=6)
+        box = Frame(wrap, bg=THEME['input_bg'], padx=9, pady=5)
         box.pack(fill='both', expand=True)
         entry = Entry(
             box, textvariable=textvariable, bg=THEME['input_bg'], fg=THEME['text'],
-            insertbackground=THEME['cyan'], relief='flat', bd=0, font=(UI_FONT, 10),
-            highlightthickness=0,
+            insertbackground=THEME['cyan'], relief='flat', bd=0, font=(UI_FONT, 9),
+            highlightthickness=0, show=show,
         )
         entry.pack(fill='x', expand=True)
         entry.bind('<FocusIn>', lambda e: wrap.configure(bg=THEME['border_focus']))
-        entry.bind('<FocusOut>', lambda e: wrap.configure(bg=THEME['input_border']))
+        entry.bind('<FocusOut>', lambda e: (wrap.configure(bg=THEME['input_border']), self._persist_settings()))
         return wrap, entry
 
     def _toggle_row(self, parent, title: str, subtitle: str, variable: BooleanVar, active_color=THEME['success']):
@@ -588,7 +615,7 @@ class App(Tk):
         return row
 
     def _settings_panel(self, parent):
-        # Keep Start / Stop outside the scroll area, including at 920 x 660.
+        # Keep Start / Stop outside the scroll area, including at 960 x 700.
         parent.rowconfigure(0, weight=1)
         area = Frame(parent, bg=THEME['bg'])
         area.grid(row=0, column=0, sticky='nsew', pady=(0, 8))
@@ -642,12 +669,10 @@ class App(Tk):
         self.voice_note.pack(fill='x', pady=(0, 10))
         self.voice_note.bind('<Configure>', lambda e: self.voice_note.configure(wraplength=max(1, e.width - 4)))
         self.voice_menu.bind('<<ComboboxSelected>>', self._voice_changed)
-        self.voice_menu.current(0)
-        self._voice_changed()
 
     def _build_layout(self):
         # Top Header Bar
-        header = Frame(self, bg=THEME['header'], padx=20, pady=12)
+        header = Frame(self, bg=THEME['header'], padx=20, pady=11)
         header.pack(fill='x')
         Frame(self, bg=THEME['border'], height=1).pack(fill='x')
 
@@ -668,7 +693,7 @@ class App(Tk):
         Label(badge, text=f'v{APP_VERSION}', bg=THEME['accent_soft'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack()
         Label(
             title_col,
-            text='Tải Link  •  Dịch Trung → Việt  •  Lồng Tiếng AI Offline  •  Phụ Đề Full HD',
+            text='Tải Link  •  Dịch AI Ngữ Cảnh (Gemini / Groq / Ollama)  •  Lồng Tiếng & Phụ Đề Full HD',
             bg=THEME['header'], fg=THEME['muted'], font=(UI_FONT, 9),
         ).pack(anchor='w', pady=(1, 0))
 
@@ -697,7 +722,7 @@ class App(Tk):
         ).pack(side='right')
 
         # Main 2-Column Workspace
-        content = Frame(self, bg=THEME['bg'], padx=18, pady=14)
+        content = Frame(self, bg=THEME['bg'], padx=16, pady=12)
         content.pack(fill='both', expand=True)
         content.columnconfigure(0, weight=3, uniform='col')
         content.columnconfigure(1, weight=2, uniform='col')
@@ -706,7 +731,7 @@ class App(Tk):
         left_col = Frame(content, bg=THEME['bg'])
         left_col.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
         left_col.columnconfigure(0, weight=1)
-        left_col.rowconfigure(1, weight=1)
+        left_col.rowconfigure(2, weight=1)
 
         right_col = Frame(content, bg=THEME['bg'])
         right_col.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
@@ -716,16 +741,16 @@ class App(Tk):
         def _source_actions(bar):
             ModernButton(
                 bar, text='Dán link', command=self.paste_clipboard,
-                width=76, height=28, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
+                width=76, height=27, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
             ).pack(side='left', padx=(0, 5))
             ModernButton(
                 bar, text='+ Thêm file', command=self.pick,
-                width=92, height=28, radius=7, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+                width=92, height=27, radius=7, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
                 bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'],
             ).pack(side='left', padx=(0, 5))
             ModernButton(
                 bar, text='Xóa', command=self.clear_sources,
-                width=50, height=28, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
+                width=48, height=27, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
             ).pack(side='left')
 
         src_card, src_body = self._card(
@@ -733,15 +758,16 @@ class App(Tk):
             'Nguồn Video',
             'Dán link YouTube, Douyin, TikTok... hoặc chọn file máy',
             right_builder=_source_actions,
+            pady=10,
         )
-        src_card.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+        src_card.grid(row=0, column=0, sticky='ew', pady=(0, 10))
 
         src_wrap = Frame(src_body, bg=THEME['input_border'], padx=1, pady=1)
         src_wrap.pack(fill='x')
-        src_inner = Frame(src_wrap, bg=THEME['input_bg'], padx=8, pady=6)
+        src_inner = Frame(src_wrap, bg=THEME['input_bg'], padx=8, pady=5)
         src_inner.pack(fill='both', expand=True)
         self.sources = Text(
-            src_inner, height=5, wrap='none', font=(UI_FONT, 10),
+            src_inner, height=3, wrap='none', font=(UI_FONT, 9),
             bg=THEME['input_bg'], fg=THEME['text'], insertbackground=THEME['cyan'],
             relief='flat', bd=0, highlightthickness=0,
         )
@@ -755,33 +781,111 @@ class App(Tk):
         self._restore_placeholder()
 
         src_meta = Frame(src_body, bg=THEME['card'])
-        src_meta.pack(fill='x', pady=(6, 0))
-        Label(src_meta, textvariable=self._source_count_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='left')
+        src_meta.pack(fill='x', pady=(5, 0))
+        Label(src_meta, textvariable=self._source_count_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack(side='left')
         Label(src_meta, text='Tự động tách URL sạch khi dán đoạn text chia sẻ', bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8)).pack(side='right')
 
-        # Left Card 2: Progress & Console
-        prog_card, prog_body = self._card(left_col, 'Tiến trình & Nhật ký')
-        prog_card.grid(row=1, column=0, sticky='nsew')
+        # Left Card 2: AI Translator & Context Settings
+        def _translator_actions(bar):
+            self.testapibtn = ModernButton(
+                bar, text='✓ Test kết nối', command=self.test_translator,
+                width=108, height=27, radius=7, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+                bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color='#047857',
+            )
+            self.testapibtn.pack(side='right')
+
+        tr_card, tr_body = self._card(
+            left_col,
+            'Bộ dịch AI & Ngữ cảnh',
+            'Dịch theo mạch truyện xuyên suốt video, giữ tên riêng/xưng hô & căn nhịp giọng đọc',
+            right_builder=_translator_actions,
+            pady=10,
+        )
+        tr_card.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+
+        prov_row = Frame(tr_body, bg=THEME['card'])
+        prov_row.pack(fill='x', pady=(0, 7))
+        for idx, prov_key in enumerate(TRANSLATOR_PROVIDERS):
+            prov_row.columnconfigure(idx, weight=1)
+            btn = ModernButton(
+                prov_row, text=TRANSLATOR_LABELS[prov_key],
+                command=lambda k=prov_key: self._select_provider(k),
+                width=120, height=30, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 5, 0))
+            self._provider_pills[prov_key] = btn
+
+        style_row = Frame(tr_body, bg=THEME['card'])
+        style_row.pack(fill='x', pady=(0, 7))
+        Label(style_row, text='Phong cách:', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(side='left', padx=(0, 8))
+        style_pills_wrap = Frame(style_row, bg=THEME['card'])
+        style_pills_wrap.pack(side='left', fill='x', expand=True)
+        for idx, (s_key, (s_label, _)) in enumerate(TRANSLATION_STYLES.items()):
+            style_pills_wrap.columnconfigure(idx, weight=1)
+            btn = ModernButton(
+                style_pills_wrap, text=s_label,
+                command=lambda k=s_key: self._select_style(k),
+                width=120, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 5, 0))
+            self._style_pills[s_key] = btn
+
+        self._trans_fields_frame = Frame(tr_body, bg=THEME['card'])
+        self._trans_fields_frame.pack(fill='x')
+
+        self._model_url_row = Frame(self._trans_fields_frame, bg=THEME['card'])
+        self._model_url_row.pack(fill='x', pady=(0, 6))
+
+        self._model_box = Frame(self._model_url_row, bg=THEME['card'])
+        self._model_box.pack(side='left', fill='x', expand=True)
+        Label(self._model_box, text='Model', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+        model_wrap, _ = self._styled_entry(self._model_box, self.translator_model)
+        model_wrap.pack(side='left', fill='x', expand=True)
+
+        self._url_box = Frame(self._model_url_row, bg=THEME['card'])
+        Label(self._url_box, text='URL', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(10, 6))
+        url_wrap, _ = self._styled_entry(self._url_box, self.translator_base_url)
+        url_wrap.pack(side='left', fill='x', expand=True)
+
+        self._apikey_row = Frame(self._trans_fields_frame, bg=THEME['card'])
+        Label(self._apikey_row, text='API Key', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+        key_wrap, self._apikey_entry = self._styled_entry(self._apikey_row, self.translator_api_key, show='•')
+        key_wrap.pack(side='left', fill='x', expand=True)
+        self._eye_btn = ModernButton(
+            self._apikey_row, text='Hiện', command=self._toggle_api_key_visibility,
+            width=54, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        )
+        self._eye_btn.pack(side='right', padx=(6, 0))
+
+        self._translator_hint_label = Label(
+            tr_body, textvariable=self._translator_hint_var,
+            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='w', justify='left',
+        )
+        self._translator_hint_label.pack(fill='x', pady=(5, 0))
+
+        # Left Card 3: Progress & Console
+        prog_card, prog_body = self._card(left_col, 'Tiến trình & Nhật ký', pady=10)
+        prog_card.grid(row=2, column=0, sticky='nsew')
 
         self.stepper = PipelineStepper(prog_body, parent_bg=THEME['card'])
-        self.stepper.pack(fill='x', pady=(0, 10))
+        self.stepper.pack(fill='x', pady=(0, 8))
 
         bar_top = Frame(prog_body, bg=THEME['card'])
-        bar_top.pack(fill='x', pady=(0, 6))
+        bar_top.pack(fill='x', pady=(0, 5))
         Label(bar_top, textvariable=self.status, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'bold')).pack(side='left')
         Label(bar_top, textvariable=self._pct_label_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 10, 'bold')).pack(side='right')
 
         self.progressbar = RoundedProgressBar(prog_body, self.progress, height=10, parent_bg=THEME['card'])
-        self.progressbar.pack(fill='x', pady=(0, 12))
+        self.progressbar.pack(fill='x', pady=(0, 8))
 
         log_wrap = Frame(prog_body, bg=THEME['border'], padx=1, pady=1)
         log_wrap.pack(fill='both', expand=True)
         log_inner = Frame(log_wrap, bg=THEME['input_bg'])
         log_inner.pack(fill='both', expand=True)
         self.log = Text(
-            log_inner, height=10, wrap='word', font=(MONO_FONT, 9),
+            log_inner, height=6, wrap='word', font=(MONO_FONT, 9),
             bg=THEME['input_bg'], fg='#CBD5E1', state='disabled',
-            relief='flat', bd=0, padx=10, pady=8, highlightthickness=0,
+            relief='flat', bd=0, padx=10, pady=6, highlightthickness=0,
         )
         self.log.tag_configure('info', foreground='#CBD5E1')
         self.log.tag_configure('video', foreground=THEME['cyan'], font=(MONO_FONT, 9, 'bold'))
@@ -795,17 +899,17 @@ class App(Tk):
 
         settings = self._settings_panel(right_col)
         # Right Card 1: Paths & Cookies
-        path_card, path_body = self._card(settings, 'Lưu trữ & Tải Link')
-        path_card.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+        path_card, path_body = self._card(settings, 'Lưu trữ & Tải Link', pady=11)
+        path_card.grid(row=0, column=0, sticky='ew', pady=(0, 10))
 
         Label(path_body, text='Thư mục lưu kết quả', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 4))
         out_row = Frame(path_body, bg=THEME['card'])
-        out_row.pack(fill='x', pady=(0, 10))
+        out_row.pack(fill='x', pady=(0, 8))
         out_wrap, _ = self._styled_entry(out_row, self.output)
         out_wrap.pack(side='left', fill='x', expand=True)
         ModernButton(
             out_row, text='Chọn', command=self.pick_out,
-            width=66, height=34, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
+            width=66, height=32, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
         ).pack(side='right', padx=(8, 0))
 
         Label(path_body, text='Cookies yt-dlp (tùy chọn, nếu cần đăng nhập)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 4))
@@ -815,22 +919,22 @@ class App(Tk):
         ck_wrap.pack(side='left', fill='x', expand=True)
         ModernButton(
             ck_row, text='Chọn', command=self.pick_cookies,
-            width=66, height=34, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
+            width=66, height=32, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
         ).pack(side='right', padx=(8, 0))
 
         # Right Card 2: AI & Export Settings
-        cfg_card, cfg_body = self._card(settings, 'Cài đặt AI & Xuất Video')
-        cfg_card.grid(row=1, column=0, sticky='ew', pady=(0, 12))
+        cfg_card, cfg_body = self._card(settings, 'Nhận diện & Xuất Video', pady=11)
+        cfg_card.grid(row=1, column=0, sticky='ew', pady=(0, 10))
 
         self._voice_controls(cfg_body)
         Label(cfg_body, text='Mô hình nhận diện giọng nói (Whisper CPU)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 6))
         pill_row = Frame(cfg_body, bg=THEME['card'])
-        pill_row.pack(fill='x', pady=(0, 10))
+        pill_row.pack(fill='x', pady=(0, 8))
         for idx, (val, caption) in enumerate((('tiny', 'Nhanh'), ('base', 'Cân bằng'), ('small', 'Chuẩn'), ('medium', 'Cao'))):
             pill_row.columnconfigure(idx, weight=1)
             btn = ModernButton(
                 pill_row, text=f'{caption}\n{val}', command=lambda v=val: self.whisper.set(v),
-                width=78, height=40, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=78, height=38, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
             btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
             self._whisper_pills[val] = btn
@@ -841,7 +945,7 @@ class App(Tk):
         music_head.pack(fill='x', pady=(4, 0))
         Label(music_head, text='Âm lượng nhạc nền', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(side='left')
         Label(music_head, textvariable=self._music_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
-        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, parent_bg=THEME['card']).pack(fill='x', pady=(2, 8))
+        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, parent_bg=THEME['card']).pack(fill='x', pady=(2, 6))
 
         self._toggle_row(cfg_body, 'Gắn phụ đề tiếng Việt cứng', 'Tự căn cỡ chữ chuẩn cho khung dọc & ngang', self.burn, active_color=THEME['accent'])
         self._toggle_row(cfg_body, 'Xuất thêm bản sạch (không phụ đề)', 'Tắt đi để render nhanh gấp đôi và tiết kiệm đĩa', self.export_clean, active_color=THEME['accent'])
@@ -871,13 +975,161 @@ class App(Tk):
         self.stopbtn.grid(row=0, column=1, sticky='ew')
 
         # Footer note
-        footer = Frame(self, bg=THEME['bg'], padx=20, pady=6)
+        footer = Frame(self, bg=THEME['bg'], padx=18, pady=5)
         footer.pack(fill='x')
         Label(
             footer,
-            text='Lần đầu chạy cần Internet tải mô hình AI một lần. Chỉ xử lý video có quyền sử dụng; không vượt DRM.',
+            text='Cấu hình & API key được lưu cục bộ trên máy tại %LOCALAPPDATA%\\DoRaStudio\\settings.json. Chỉ xử lý video có quyền sử dụng.',
             bg=THEME['bg'], fg=THEME['dim'], font=(UI_FONT, 8),
         ).pack(side='left')
+
+    def _stash_current_provider(self):
+        prov = getattr(self, '_active_provider', None)
+        configs = getattr(self, '_provider_configs', None)
+        if not isinstance(prov, str) or not isinstance(configs, dict) or prov not in configs:
+            return
+        configs[prov] = {
+            'model': self.translator_model.get().strip(),
+            'base_url': self.translator_base_url.get().strip(),
+            'api_key': self.translator_api_key.get().strip(),
+        }
+
+    def _persist_settings(self):
+        configs = getattr(self, '_provider_configs', None)
+        if not isinstance(configs, dict):
+            return
+        try:
+            self._stash_current_provider()
+            save_settings({
+                'output': self.output.get().strip(),
+                'whisper': self.whisper.get(),
+                **self._voice_options(),
+                'keep': bool(self.keep.get()),
+                'burn': bool(self.burn.get()),
+                'export_clean': bool(self.export_clean.get()),
+                'cookies': self.cookies.get().strip(),
+                'music': float(self.music.get()),
+                'mask': int(self.mask.get()),
+                'translator': self._active_provider,
+                'translator_style': self.translator_style.get(),
+                'providers': {k: dict(v) for k, v in configs.items()},
+            })
+        except (OSError, TclError, ValueError, TypeError):
+            pass
+
+    def _select_provider(self, provider: str):
+        if provider not in TRANSLATOR_PROVIDERS:
+            return
+        self._stash_current_provider()
+        self._active_provider = provider
+        self.translator.set(provider)
+        saved = self._provider_configs.get(provider, PROVIDER_DEFAULTS[provider])
+        self.translator_model.set(saved.get('model') or PROVIDER_DEFAULTS[provider]['model'])
+        self.translator_base_url.set(saved.get('base_url') or PROVIDER_DEFAULTS[provider]['base_url'])
+        self.translator_api_key.set(saved.get('api_key', ''))
+        self._sync_translator_ui()
+        self._persist_settings()
+
+    def _select_style(self, style_key: str):
+        if style_key not in TRANSLATION_STYLES:
+            return
+        self.translator_style.set(style_key)
+        self._sync_translator_ui()
+        self._persist_settings()
+
+    def _toggle_api_key_visibility(self):
+        self._show_api_key = not self._show_api_key
+        self._apikey_entry.configure(show='' if self._show_api_key else '•')
+        self._eye_btn.configure(text='Ẩn' if self._show_api_key else 'Hiện')
+
+    def _sync_translator_ui(self):
+        prov = self._active_provider
+        for key, btn in self._provider_pills.items():
+            if key == prov:
+                btn.configure(
+                    bg_color=THEME['accent_soft'], hover_color='#1E3A8A',
+                    fg_color=THEME['cyan'], border_color=THEME['cyan'],
+                )
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_border'],
+                )
+        cur_style = self.translator_style.get()
+        for key, btn in self._style_pills.items():
+            if key == cur_style:
+                btn.configure(
+                    bg_color=THEME['accent_soft'], hover_color='#1E3A8A',
+                    fg_color=THEME['cyan'], border_color=THEME['cyan'],
+                )
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_border'],
+                )
+
+        self._url_box.pack_forget()
+        self._apikey_row.pack_forget()
+        self._trans_fields_frame.pack_forget()
+
+        if prov == 'marian':
+            self._translator_hint_var.set('Offline cổ điển, không cần API key (dịch từng câu, không theo ngữ cảnh cả video).')
+        else:
+            self._trans_fields_frame.pack(fill='x', before=self._translator_hint_label)
+            if prov in ('openai', 'ollama'):
+                self._url_box.pack(side='left', fill='x', expand=True)
+            if prov in ('gemini', 'openai'):
+                self._apikey_row.pack(fill='x')
+            hints = {
+                'gemini': 'Miễn phí (không cần thẻ): lấy key tại aistudio.google.com/apikey • Tự động lưu cục bộ.',
+                'openai': 'Groq Free (console.groq.com · qwen/qwen3.8-27b) hoặc OpenRouter (:free) • Tự động lưu.',
+                'ollama': '100% Offline & Miễn phí • Mở Ollama trên máy và chạy: ollama pull qwen2.5:7b',
+            }
+            self._translator_hint_var.set(hints.get(prov, ''))
+
+    def test_translator(self):
+        if self._test_worker and self._test_worker.is_alive():
+            return
+        self._persist_settings()
+        provider = self._active_provider
+        model = self.translator_model.get().strip()
+        base_url = self.translator_base_url.get().strip()
+        api_key = self.translator_api_key.get().strip()
+        style = self.translator_style.get()
+        if provider in ('gemini', 'openai') and not api_key:
+            messagebox.showerror(
+                'Kiểm tra bộ dịch',
+                f'Chưa nhập API Key cho {TRANSLATOR_LABELS.get(provider, provider)}.\n'
+                'Hãy dán API key miễn phí vào ô API Key trước khi kiểm tra.',
+            )
+            return
+        self.testapibtn.configure(state='disabled', text='Đang thử…')
+        self.status.set(f'Đang kiểm tra kết nối {TRANSLATOR_LABELS.get(provider, provider)}…')
+
+        def job():
+            try:
+                msg = test_translator_connection(
+                    provider, model=model, base_url=base_url, api_key=api_key, style=style,
+                )
+            except Exception as exc:
+                self.events.put(('translator_tested', (False, str(exc))))
+            else:
+                self.events.put(('translator_tested', (True, msg)))
+
+        self._test_worker = threading.Thread(target=job, daemon=True)
+        self._test_worker.start()
+
+    def _on_translator_tested(self, ok: bool, message: str):
+        if hasattr(self, 'testapibtn'):
+            self.testapibtn.configure(state='normal', text='✓ Test kết nối')
+        if ok:
+            self.status.set('Bộ dịch AI kết nối thành công!')
+            self.append(message.replace('\n', ' · '))
+            messagebox.showinfo('Kiểm tra bộ dịch AI', message)
+        else:
+            self.status.set('Kiểm tra bộ dịch thất bại.')
+            self.append(f'Lỗi kiểm tra bộ dịch: {message}')
+            messagebox.showerror('Kiểm tra bộ dịch AI', message)
 
     def _sync_whisper_pills(self):
         current = self.whisper.get()
@@ -1028,11 +1280,33 @@ class App(Tk):
         cookies_path = Path(cookies_text).expanduser() if cookies_text else None
         if cookies_path and not cookies_path.is_file():
             raise ValueError(f'File cookies không tồn tại: {cookies_path}')
+        raw_translator = self.translator.get() if hasattr(self, 'translator') else 'marian'
+        translator = raw_translator.strip().lower() if isinstance(raw_translator, str) else 'marian'
+        if translator not in TRANSLATOR_PROVIDERS:
+            translator = 'marian'
+        raw_style = self.translator_style.get() if hasattr(self, 'translator_style') else 'movie'
+        translator_style = raw_style if isinstance(raw_style, str) and raw_style in TRANSLATION_STYLES else 'movie'
+        raw_model = self.translator_model.get() if hasattr(self, 'translator_model') else ''
+        translator_model = raw_model.strip() if isinstance(raw_model, str) else ''
+        raw_url = self.translator_base_url.get() if hasattr(self, 'translator_base_url') else ''
+        translator_base_url = raw_url.strip() if isinstance(raw_url, str) else ''
+        raw_key = self.translator_api_key.get() if hasattr(self, 'translator_api_key') else ''
+        translator_api_key = raw_key.strip() if isinstance(raw_key, str) else ''
+        if translator in ('gemini', 'openai') and not translator_api_key:
+            raise ValueError(
+                f'Chưa nhập API Key cho {TRANSLATOR_LABELS.get(translator, translator)}. '
+                'Hãy dán API key miễn phí (hoặc chọn Ollama Local / MarianMT).'
+            )
         tool('ffmpeg')
         tool('ffprobe')
         return sources, dict(output=Path(output).expanduser(), whisper=self.whisper.get(),
                              keep_music=self.keep.get(), music_volume=music / 100, mask_percent=mask,
                              cookies_file=cookies_path, burn=bool(self.burn.get()),
+                             translator=translator,
+                             translator_model=translator_model,
+                             translator_base_url=translator_base_url,
+                             translator_style=translator_style,
+                             translator_api_key=translator_api_key,
                              export_clean=bool(self.export_clean.get()), **self._voice_options())
 
     def start(self, *, preview=False):
@@ -1047,6 +1321,8 @@ class App(Tk):
         except Exception as exc:
             messagebox.showerror('Cấu hình', str(exc))
             return
+        if isinstance(getattr(self, '_provider_configs', None), dict):
+            self._persist_settings()
         self.stop.clear()
         self.startbtn.configure(state='disabled')
         self.stopbtn.configure(state='normal')
@@ -1107,6 +1383,8 @@ class App(Tk):
                 self.status.set(values['preview_status'])
             if lines:
                 self.append('\n'.join(lines)[-65536:])
+            if 'translator_tested' in values:
+                self._on_translator_tested(*values['translator_tested'])
             if 'update_checked' in values and 'done' not in values:
                 self._on_update_checked(*values['update_checked'])
             if 'update_applied' in values:
@@ -1357,6 +1635,8 @@ class App(Tk):
         if self.worker and self.worker.is_alive():
             messagebox.showinfo('Đang xử lý', 'Bấm Dừng để kết thúc tiến trình xử lý trước khi đóng.')
             return
+        if isinstance(getattr(self, '_provider_configs', None), dict):
+            self._persist_settings()
         self.after_cancel(self.poll_timer)
         self.after_cancel(self.update_timer)
         self.destroy()

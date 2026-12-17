@@ -24,8 +24,11 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 def _worker():
     data = json.loads(os.environ.pop('DORA_VIDEO_CONFIG'))
+    api_key = os.environ.pop('DORA_TRANSLATOR_API_KEY', '')
     dest = Path(data.pop('dest'))
     phase = data.pop('phase')
+    if api_key:
+        data['translator_api_key'] = api_key
     config = Config(**data)
     config.output = Path(config.output)
     if config.cookies_file:
@@ -253,17 +256,23 @@ class VideoJob:
 
     def _execute(self, phases, limit):
         env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
-        env.pop('OPENAI_API_KEY', None)
+        for secret_var in ('OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'DORA_TRANSLATOR_API_KEY'):
+            env.pop(secret_var, None)
+        api_key = getattr(self.cfg, 'translator_api_key', '') or ''
+        safe_cfg = {k: v for k, v in vars(self.cfg).items() if k != 'translator_api_key'}
         with (self.dest / 'worker.log').open('ab') as log, (self.dest / 'progress.jsonl').open('w+b') as events:
             for phase in phases:
                 if self.stop.is_set():
                     raise Cancelled('Đã yêu cầu dừng.')
-                env['DORA_VIDEO_CONFIG'] = json.dumps(
-                    dict(vars(self.cfg), dest=self.dest, phase=phase), default=str,
+                phase_env = dict(env)
+                phase_env['DORA_VIDEO_CONFIG'] = json.dumps(
+                    dict(safe_cfg, dest=self.dest, phase=phase), default=str,
                 )
+                if phase == 'translate' and api_key:
+                    phase_env['DORA_TRANSLATOR_API_KEY'] = api_key
                 log.write(f'\n--- {phase} ---\n'.encode('ascii'))
                 log.flush()
-                proc = subprocess.Popen(_command(), env=env, stdin=subprocess.PIPE,
+                proc = subprocess.Popen(_command(), env=phase_env, stdin=subprocess.PIPE,
                                         stdout=log, stderr=subprocess.STDOUT, creationflags=NO_WINDOW,
                                         start_new_session=sys.platform != 'win32')
                 job = None
