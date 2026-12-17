@@ -86,12 +86,7 @@ $ISCC = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $ISCC) { $cmd=Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($cmd) { $ISCC=$cmd.Source } }
 if (-not $ISCC) { throw 'Inno Setup 6 not found. Install from jrsoftware.org or winget install JRSoftware.InnoSetup; then rebuild.' }
 $AppVersion = (& $Runtime -c "import sys; sys.path.insert(0, r'$Stage\app'); import version; print(version.APP_VERSION)").Trim()
-if ($LASTEXITCODE -ne 0 -or $AppVersion -notmatch '^\d+(\.\d+)+
-$Setup=Join-Path $Out 'DoRaStudio_Setup_2.0_x64.exe'
-if (-not (Test-Path $Setup)) { throw 'Installer not found after compilation' }
-(Get-FileHash -Algorithm SHA256 $Setup).Hash + '  DoRaStudio_Setup_2.0_x64.exe' | Set-Content -Encoding ASCII "$Out\SHA256.txt"
-Write-Host "Installer: $Setup"
-) { throw 'Invalid APP_VERSION' }
+if ($LASTEXITCODE -ne 0 -or $AppVersion -notmatch '^\d+(\.\d+)+$') { throw 'Invalid APP_VERSION' }
 Run $ISCC @("/DMyAppVersion=$AppVersion", "$Root\installer.iss")
 $Setup=Join-Path $Out 'DoRaStudio_Setup_2.0_x64.exe'
 if (-not (Test-Path $Setup)) { throw 'Installer not found after compilation' }

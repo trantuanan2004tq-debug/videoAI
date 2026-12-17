@@ -36,6 +36,9 @@ jobs:
       - name: Prepare FFmpeg and the isolated model cache
         shell: pwsh
         run: |
+          $issues = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'build_windows.ps1').Path, [ref]$null, [ref]$issues)
+          if ($issues.Count) { throw ($issues -join [Environment]::NewLine) }
           "HF_HOME=$env:RUNNER_TEMP\dora-hf" >> $env:GITHUB_ENV
           if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
             choco install ffmpeg -y --no-progress
