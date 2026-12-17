@@ -43,10 +43,31 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed to write runtime_version.txt' }
 Run $Runtime @('-c',"import sys; sys.path.insert(0, r'$Stage\app'); import app, voices; print(voices._piper().PiperVoice)")
 Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md" -Destination $Stage
 Write-Host '[3/5] Bundling FFmpeg (with libass)'
-$FFZip = Join-Path $Cache 'ffmpeg-release-essentials.zip'
-if (-not (Test-Path $FFZip)) {
-    Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile "$FFZip.part"
-    Move-Item "$FFZip.part" $FFZip -Force
+# Both addresses must serve the same Gyan Essentials archive. Check the cache too.
+$FFVersion = '9.1'
+$FFName = "ffmpeg-$FFVersion-essentials_build.zip"
+$FFHash = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+$FFZip = Join-Path $Cache $FFName
+$FFSources = @(
+    "https://github.com/GyanD/codexffmpeg/releases/download/$FFVersion/$FFName",
+    'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+)
+if (!(Test-Path -LiteralPath $FFZip -PathType Leaf) -or
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $FFZip).Hash -ne $FFHash) {
+    foreach ($Url in $FFSources) {
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile "$FFZip.part" -TimeoutSec 240 -UseBasicParsing
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath "$FFZip.part").Hash -ne $FFHash) {
+                throw 'Unexpected SHA-256 for FFmpeg Essentials.'
+            }
+            Move-Item -LiteralPath "$FFZip.part" -Destination $FFZip -Force
+            Write-Host "Verified FFmpeg $FFVersion Essentials using SHA-256."
+            break
+        } catch {
+            if ($Url -eq $FFSources[-1]) { throw }
+            Write-Warning "FFmpeg download failed from $Url. Trying Gyan's mirror."
+        }
+    }
 }
 $FFExtract = Join-Path $Cache 'ffmpeg'
 if (Test-Path $FFExtract) { Remove-Item -Recurse -Force $FFExtract }
