@@ -1,0 +1,70 @@
+name: Verify Vietnamese voices on Windows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - app.py
+      - pipeline.py
+      - supervisor.py
+      - voices.py
+      - updater.py
+      - version.py
+      - build/make_update_artifacts.py
+      - build_windows.ps1
+      - requirements.txt
+      - 'tests/**'
+      - .github/workflows/verify-voices.yml
+permissions:
+  contents: read
+jobs:
+  voices:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      PYTHONPATH: ${{ github.workspace }}
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '60'
+      DORA_TEST_TK: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Prepare FFmpeg and the isolated model cache
+        shell: pwsh
+        run: |
+          $issues = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'build_windows.ps1').Path, [ref]$null, [ref]$issues)
+          if ($issues.Count) { throw ($issues -join [Environment]::NewLine) }
+          "HF_HOME=$env:RUNNER_TEMP\dora-hf" >> $env:GITHUB_ENV
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ffmpeg -version
+          ffprobe -version
+          # yt-dlp[default] is valid in a requirements file but not as a pip constraint.
+          $voiceDeps = @(Get-Content requirements.txt | Where-Object { $_ -match '^(piper-tts|huggingface-hub|numpy)[<>=!~]' })
+          if ($voiceDeps.Count -ne 3) { throw 'Missing voice requirements' }
+          python -m pip install @voiceDeps
+      - name: Test GUI, cancellation, cache and both FFmpeg renders
+        run: python -m unittest discover -s tests -v
+      - name: Synthesize and validate all 67 Vietnamese speakers
+        run: python -u tests/voice_smoke.py all
+      - name: Render with three cached voices without network
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: python -u tests/voice_smoke.py offline
+      - name: Install recognition, translation and background separation
+        shell: pwsh
+        run: |
+          python -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Process synthetic Mandarin through all three workers and repeat with cached models
+        run: python -u tests/voice_smoke.py full

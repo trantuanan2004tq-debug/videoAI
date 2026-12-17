@@ -9,7 +9,8 @@ from tkinter import (
 )
 from pipeline import (
     Config, Cancelled, DATA, PROVIDER_DEFAULTS, TRANSLATION_STYLES, TRANSLATOR_LABELS,
-    TRANSLATOR_PROVIDERS, extract_source, load_settings, save_settings, test_translator_connection, tool,
+    TRANSLATOR_PROVIDERS, VOICES, VOICE_SPEEDS, extract_source, load_settings,
+    normalize_voice_speed, save_settings, select_voice, test_translator_connection, tool,
 )
 from supervisor import VideoJob
 from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
@@ -187,6 +188,19 @@ class ModernButton(Canvas):
         if redraw:
             self._draw()
 
+    def invoke(self):
+        if self._state == 'normal' and self._command:
+            return self._command()
+        return None
+
+    def instate(self, statespec):
+        for flag in statespec:
+            if flag == 'disabled' and self._state == 'normal':
+                return False
+            if flag == '!disabled' and self._state != 'normal':
+                return False
+        return True
+
     config = configure
 
 
@@ -220,7 +234,7 @@ class ModernSlider(Canvas):
         from_=0, to=100, integer=False, accent=THEME['cyan'], parent_bg=None, height=24,
     ):
         bg = parent_bg or master.cget('bg')
-        super().__init__(master, height=height, bg=bg, highlightthickness=0, bd=0, cursor='hand2')
+        super().__init__(master, width=1, height=height, bg=bg, highlightthickness=0, bd=0, cursor='hand2')
         self.var = variable
         self.from_ = float(from_)
         self.to = float(to)
@@ -414,6 +428,23 @@ def run_batch(sources, opts, stop, emit):
         emit(('done', f'{status}: {success} thành công, {fail} lỗi / {len(sources)} video.'))
 
 
+def run_voice_preview(config, stop, emit):
+    spec = select_voice(config.voice, config.speaker_id)
+    name = spec.describe(config.speaker_id)
+    try:
+        job = VideoJob(config, lambda text: emit(('log', text)), lambda _: None,
+                       stop, lambda text: emit(('preview_status', text)))
+        job.preview_voice()
+    except Cancelled:
+        result = 'Đã dừng nghe thử.'
+    except Exception as exc:
+        emit(('log', f'Không nghe thử được {name}. {exc}'))
+        result = 'Nghe thử thất bại. Xem nhật ký bên dưới.'
+    else:
+        result = f'Đã phát mẫu {name}.'
+    emit(('done', result))
+
+
 def open_path(path):
     if sys.platform == 'win32': os.startfile(str(path))
     else: subprocess.Popen(['open' if sys.platform=='darwin' else 'xdg-open', str(path)])
@@ -454,6 +485,7 @@ class App(Tk):
         self.events = UiEvents()
         self.stop = threading.Event()
         self.worker = None
+        self._busy = False
         self.update_check_worker = None
         self._test_worker = None
         self.last = None
@@ -495,6 +527,12 @@ class App(Tk):
 
         self._configure_ttk_styles()
         self._build_layout()
+        self.voice_menu.current(next(i for i, spec in enumerate(VOICES) if spec.key == saved['voice']))
+        self._voice_changed(persist=False)
+        self.speaker_menu.current(saved['speaker_id'])
+        saved_speed = saved.get('voice_speed', 1.0)
+        speed_idx = min(range(len(VOICE_SPEEDS)), key=lambda i: abs(VOICE_SPEEDS[i] - saved_speed))
+        self.speed_menu.current(speed_idx)
 
         self.music.trace_add('write', lambda *_: self._sync_slider_labels())
         self.mask.trace_add('write', lambda *_: self._sync_slider_labels())
@@ -505,14 +543,35 @@ class App(Tk):
         self._sync_translator_ui()
 
         self.protocol('WM_DELETE_WINDOW', self.close)
-        self.after(100, self.poll)
-        self.after(2000, lambda: self.check_updates(manual=False))
+        self.poll_timer = self.after(100, self.poll)
+        self.update_timer = self.after(2000, lambda: self.check_updates(manual=False))
         active_label = TRANSLATOR_LABELS.get(self._active_provider, self._active_provider)
         self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng • Bộ dịch: {active_label} • Tự động lưu cấu hình cục bộ.')
 
     def _configure_ttk_styles(self):
+        self.option_add('*TCombobox*Listbox.background', THEME['input_bg'])
+        self.option_add('*TCombobox*Listbox.foreground', THEME['text'])
+        self.option_add('*TCombobox*Listbox.selectBackground', THEME['accent_soft'])
+        self.option_add('*TCombobox*Listbox.selectForeground', THEME['cyan'])
         style = ttk.Style(self)
         style.theme_use('clam')
+        style.configure(
+            'Voice.TCombobox', padding=(6, 4), arrowcolor=THEME['cyan'],
+            background=THEME['btn'], bordercolor=THEME['input_border'],
+            lightcolor=THEME['input_border'], darkcolor=THEME['input_border'],
+            fieldbackground=THEME['input_bg'], foreground=THEME['text'],
+        )
+        style.map(
+            'Voice.TCombobox',
+            fieldbackground=[('disabled', THEME['card_alt']), ('readonly', THEME['input_bg'])],
+            foreground=[('disabled', THEME['dim']), ('readonly', THEME['text'])],
+            background=[('active', THEME['btn_hover']), ('disabled', THEME['card_alt'])],
+            bordercolor=[('focus', THEME['border_focus']), ('!focus', THEME['input_border'])],
+            lightcolor=[('focus', THEME['border_focus']), ('!focus', THEME['input_border'])],
+            darkcolor=[('focus', THEME['border_focus']), ('!focus', THEME['input_border'])],
+            selectbackground=[('readonly', THEME['input_bg'])],
+            selectforeground=[('readonly', THEME['text'])],
+        )
         style.configure(
             'Dark.Vertical.TScrollbar',
             background='#1E293B', troughcolor=THEME['input_bg'],
@@ -537,7 +596,7 @@ class App(Tk):
         inner = Frame(outer, bg=THEME['card'], padx=15, pady=pady)
         inner.pack(fill='both', expand=True)
         head = Frame(inner, bg=THEME['card'])
-        head.pack(fill='x', pady=(0, 8))
+        head.pack(fill='x', pady=(0, 7))
         if right_builder:
             right = Frame(head, bg=THEME['card'])
             right.pack(side='right', anchor='ne', padx=(8, 0))
@@ -553,7 +612,7 @@ class App(Tk):
 
     def _styled_entry(self, parent, textvariable: StringVar, *, show: str = ''):
         wrap = Frame(parent, bg=THEME['input_border'], padx=1, pady=1)
-        box = Frame(wrap, bg=THEME['input_bg'], padx=9, pady=5)
+        box = Frame(wrap, bg=THEME['input_bg'], padx=9, pady=4)
         box.pack(fill='both', expand=True)
         entry = Entry(
             box, textvariable=textvariable, bg=THEME['input_bg'], fg=THEME['text'],
@@ -567,18 +626,96 @@ class App(Tk):
 
     def _toggle_row(self, parent, title: str, subtitle: str, variable: BooleanVar, active_color=THEME['success']):
         row = Frame(parent, bg=THEME['card'])
-        row.pack(fill='x', pady=5)
+        row.pack(fill='x', pady=3)
         switch = ToggleSwitch(row, variable, active_color=active_color, parent_bg=THEME['card'])
         switch.pack(side='right', padx=(10, 0))
         txt = Frame(row, bg=THEME['card'], cursor='hand2')
         txt.pack(side='left', fill='x', expand=True)
-        lbl1 = Label(txt, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 10), cursor='hand2')
+        lbl1 = Label(txt, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'bold'), cursor='hand2')
         lbl1.pack(anchor='w')
         lbl2 = Label(txt, text=subtitle, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8), cursor='hand2')
         lbl2.pack(anchor='w')
         for widget in (txt, lbl1, lbl2):
             widget.bind('<Button-1>', lambda e, sw=switch: sw.toggle())
         return row
+
+    def _settings_panel(self, parent):
+        # Keep Start / Stop outside the scroll area, including at 960 x 700.
+        parent.rowconfigure(0, weight=1)
+        area = Frame(parent, bg=THEME['bg'])
+        area.grid(row=0, column=0, sticky='nsew', pady=(0, 8))
+        self.settings_canvas = canvas = Canvas(area, width=1, height=1, bg=THEME['bg'],
+                                               bd=0, highlightthickness=0)
+        bar = ttk.Scrollbar(area, orient='vertical', command=canvas.yview, style='Dark.Vertical.TScrollbar')
+        canvas.configure(yscrollcommand=bar.set, yscrollincrement=16)
+        canvas.pack(side='left', fill='both', expand=True)
+        panel = Frame(canvas, bg=THEME['bg'])
+        panel.columnconfigure(0, weight=1)
+        entry = canvas.create_window(0, 0, anchor='nw', window=panel)
+
+        def sync_scroll(_=None):
+            canvas.configure(scrollregion=canvas.bbox('all'))
+            need_bar = panel.winfo_reqheight() > max(1, canvas.winfo_height()) + 2
+            if need_bar and not bar.winfo_ismapped():
+                bar.pack(side='right', fill='y', padx=(4, 0))
+            elif not need_bar and bar.winfo_ismapped():
+                bar.pack_forget()
+                canvas.yview_moveto(0.0)
+
+        def on_canvas_configure(event):
+            canvas.itemconfigure(entry, width=event.width)
+            sync_scroll()
+
+        canvas.bind('<Configure>', on_canvas_configure)
+        panel.bind('<Configure>', sync_scroll)
+
+        def scroll(event):
+            if event.widget not in (canvas, panel) and not str(event.widget).startswith(str(panel) + '.'):
+                return
+            if canvas.yview() != (0.0, 1.0):
+                canvas.yview_scroll(-2 if event.delta > 0 else 2, 'units')
+
+        self.bind('<MouseWheel>', scroll, add='+')
+        return panel
+
+    def _voice_controls(self, parent):
+        row = Frame(parent, bg=THEME['card'])
+        row.pack(fill='x', pady=(0, 3))
+        row.columnconfigure(0, weight=1)
+        for col, text in enumerate(('Giọng đọc', 'Số', 'Tốc độ')):
+            Label(row, text=text, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
+                row=0, column=col, sticky='w', padx=(0, 4), pady=(0, 3))
+        self.voice_menu = ttk.Combobox(row, values=[v.label for v in VOICES], state='readonly',
+                                       width=7, font=(UI_FONT, 9), style='Voice.TCombobox')
+        self.voice_menu.grid(row=1, column=0, sticky='ew', padx=(0, 4))
+        self.speaker_menu = ttk.Combobox(row, width=2, height=12, state='readonly',
+                                         font=(UI_FONT, 9), style='Voice.TCombobox')
+        self.speaker_menu.grid(row=1, column=1, sticky='ew', padx=(0, 4))
+        self.speed_menu = ttk.Combobox(row, values=[f'{s:g}x' for s in VOICE_SPEEDS], width=4, state='readonly',
+                                       font=(UI_FONT, 9), style='Voice.TCombobox')
+        self.speed_menu.grid(row=1, column=2, sticky='ew', padx=(0, 4))
+
+        def scroll_settings(event):
+            # Scrolling the panel must not silently change a selected speaker or speed.
+            if self.settings_canvas.yview() != (0.0, 1.0):
+                self.settings_canvas.yview_scroll(-2 if event.delta > 0 else 2, 'units')
+            return 'break'
+
+        for menu in (self.voice_menu, self.speaker_menu, self.speed_menu):
+            menu.bind('<MouseWheel>', scroll_settings)
+        self.listen_btn = ModernButton(
+            row, text='▶ Nghe thử', command=lambda: self.start(preview=True),
+            width=78, height=27, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color='#1E3A8A',
+        )
+        self.listen_btn.grid(row=1, column=3, sticky='ns')
+        self.voice_note = Label(parent, bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8),
+                                anchor='w', justify='left', wraplength=270)
+        self.voice_note.pack(fill='x', pady=(0, 7))
+        self.voice_note.bind('<Configure>', lambda e: self.voice_note.configure(wraplength=max(1, e.width - 4)))
+        self.voice_menu.bind('<<ComboboxSelected>>', self._voice_changed)
+        self.speaker_menu.bind('<<ComboboxSelected>>', lambda e: self._persist_settings())
+        self.speed_menu.bind('<<ComboboxSelected>>', lambda e: self._persist_settings())
 
     def _build_layout(self):
         # Top Header Bar
@@ -807,42 +944,44 @@ class App(Tk):
         log_bar.pack(side='right', fill='y')
         self.log.pack(side='left', fill='both', expand=True)
 
+        settings = self._settings_panel(right_col)
         # Right Card 1: Paths & Cookies
-        path_card, path_body = self._card(right_col, 'Lưu trữ & Tải Link', pady=11)
-        path_card.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        path_card, path_body = self._card(settings, 'Lưu trữ & Tải Link', pady=9)
+        path_card.grid(row=0, column=0, sticky='ew', pady=(0, 8))
 
-        Label(path_body, text='Thư mục lưu kết quả', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 4))
+        Label(path_body, text='Thư mục lưu kết quả', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
         out_row = Frame(path_body, bg=THEME['card'])
-        out_row.pack(fill='x', pady=(0, 8))
+        out_row.pack(fill='x', pady=(0, 6))
         out_wrap, _ = self._styled_entry(out_row, self.output)
         out_wrap.pack(side='left', fill='x', expand=True)
         ModernButton(
             out_row, text='Chọn', command=self.pick_out,
-            width=66, height=32, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
+            width=64, height=29, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
         ).pack(side='right', padx=(8, 0))
 
-        Label(path_body, text='Cookies yt-dlp (tùy chọn, nếu cần đăng nhập)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 4))
+        Label(path_body, text='Cookies yt-dlp (tùy chọn, nếu cần đăng nhập)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
         ck_row = Frame(path_body, bg=THEME['card'])
         ck_row.pack(fill='x')
         ck_wrap, _ = self._styled_entry(ck_row, self.cookies)
         ck_wrap.pack(side='left', fill='x', expand=True)
         ModernButton(
             ck_row, text='Chọn', command=self.pick_cookies,
-            width=66, height=32, radius=8, font=(UI_FONT, 9), parent_bg=THEME['card'],
+            width=64, height=29, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
         ).pack(side='right', padx=(8, 0))
 
         # Right Card 2: AI & Export Settings
-        cfg_card, cfg_body = self._card(right_col, 'Nhận diện & Xuất Video', pady=11)
-        cfg_card.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        cfg_card, cfg_body = self._card(settings, 'Giọng đọc, Nhận diện & Xuất Video', pady=9)
+        cfg_card.grid(row=1, column=0, sticky='ew', pady=(0, 4))
 
-        Label(cfg_body, text='Mô hình nhận diện giọng nói (Whisper CPU)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(anchor='w', pady=(0, 6))
+        self._voice_controls(cfg_body)
+        Label(cfg_body, text='Mô hình nhận diện giọng nói (Whisper CPU)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 4))
         pill_row = Frame(cfg_body, bg=THEME['card'])
-        pill_row.pack(fill='x', pady=(0, 8))
+        pill_row.pack(fill='x', pady=(0, 6))
         for idx, (val, caption) in enumerate((('tiny', 'Nhanh'), ('base', 'Cân bằng'), ('small', 'Chuẩn'), ('medium', 'Cao'))):
             pill_row.columnconfigure(idx, weight=1)
             btn = ModernButton(
                 pill_row, text=f'{caption}\n{val}', command=lambda v=val: self.whisper.set(v),
-                width=78, height=38, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=64, height=34, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
             btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
             self._whisper_pills[val] = btn
@@ -850,23 +989,23 @@ class App(Tk):
         self._toggle_row(cfg_body, 'Giữ nhạc nền gốc (Demucs)', 'Tách lời Trung, chỉ giữ nhạc và hiệu ứng', self.keep)
 
         music_head = Frame(cfg_body, bg=THEME['card'])
-        music_head.pack(fill='x', pady=(4, 0))
-        Label(music_head, text='Âm lượng nhạc nền', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(side='left')
+        music_head.pack(fill='x', pady=(2, 0))
+        Label(music_head, text='Âm lượng nhạc nền', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
         Label(music_head, textvariable=self._music_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
-        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, parent_bg=THEME['card']).pack(fill='x', pady=(2, 6))
+        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, height=20, parent_bg=THEME['card']).pack(fill='x', pady=(1, 4))
 
         self._toggle_row(cfg_body, 'Gắn phụ đề tiếng Việt cứng', 'Tự căn cỡ chữ chuẩn cho khung dọc & ngang', self.burn, active_color=THEME['accent'])
         self._toggle_row(cfg_body, 'Xuất thêm bản sạch (không phụ đề)', 'Tắt đi để render nhanh gấp đôi và tiết kiệm đĩa', self.export_clean, active_color=THEME['accent'])
 
         mask_head = Frame(cfg_body, bg=THEME['card'])
-        mask_head.pack(fill='x', pady=(6, 0))
-        Label(mask_head, text='Che dải đen phụ đề gốc phía dưới', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(side='left')
+        mask_head.pack(fill='x', pady=(3, 0))
+        Label(mask_head, text='Che dải đen phụ đề gốc phía dưới', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
         Label(mask_head, textvariable=self._mask_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
-        ModernSlider(cfg_body, self.mask, from_=0, to=40, integer=True, accent=THEME['warning'], parent_bg=THEME['card']).pack(fill='x', pady=(2, 0))
+        ModernSlider(cfg_body, self.mask, from_=0, to=40, integer=True, height=20, accent=THEME['warning'], parent_bg=THEME['card']).pack(fill='x', pady=(1, 0))
 
         # Right Action Buttons
         cta = Frame(right_col, bg=THEME['bg'])
-        cta.grid(row=2, column=0, sticky='ew')
+        cta.grid(row=1, column=0, sticky='ew')
         cta.columnconfigure(0, weight=3)
         cta.columnconfigure(1, weight=1)
         self.startbtn = ModernButton(
@@ -911,6 +1050,7 @@ class App(Tk):
             save_settings({
                 'output': self.output.get().strip(),
                 'whisper': self.whisper.get(),
+                **self._voice_options(),
                 'keep': bool(self.keep.get()),
                 'burn': bool(self.burn.get()),
                 'export_clean': bool(self.export_clean.get()),
@@ -1149,61 +1289,88 @@ class App(Tk):
         finally:
             self.log.configure(state='disabled')
 
-    def start(self):
-        if self.worker and self.worker.is_alive():
-            return
+    def _voice_changed(self, event=None, *, persist: bool = True):
+        spec = VOICES[self.voice_menu.current()]
+        self.speaker_menu.configure(values=[f'{n:02d}' for n in range(1, spec.speakers + 1)],
+                                    state='readonly' if spec.speakers > 1 else 'disabled')
+        self.speaker_menu.current(0)
+        self.voice_note.configure(text=f'{spec.speakers} người đọc · {spec.note}')
+        if persist:
+            self._persist_settings()
+
+    def _voice_options(self):
+        index = self.voice_menu.current()
+        if not 0 <= index < len(VOICES):
+            raise ValueError('Hãy chọn một giọng tiếng Việt.')
+        speaker = self.speaker_menu.current()
+        spec = select_voice(VOICES[index].key, speaker)
+        speed_idx = self.speed_menu.current() if hasattr(self, 'speed_menu') else -1
+        speed = VOICE_SPEEDS[speed_idx] if 0 <= speed_idx < len(VOICE_SPEEDS) else 1.0
+        return dict(voice=spec.key, speaker_id=speaker, voice_speed=normalize_voice_speed(speed))
+
+    def _voice_busy(self, busy):
+        self._busy = busy
+        self.listen_btn.configure(state='disabled' if busy else 'normal')
+        self.voice_menu.configure(state='disabled' if busy else 'readonly')
+        if hasattr(self, 'speed_menu'):
+            self.speed_menu.configure(state='disabled' if busy else 'readonly')
+        multiple = VOICES[self.voice_menu.current()].speakers > 1
+        self.speaker_menu.configure(state='readonly' if multiple and not busy else 'disabled')
+
+    def _video_options(self):
         raw_sources = '' if getattr(self, '_placeholder_active', False) is True else self.sources.get('1.0', END)
         lines = raw_sources.splitlines()
         cleaned_sources = (extract_source(line) for line in lines)
         sources = list(dict.fromkeys(source for source in cleaned_sources if source))
         output = self.output.get().strip().strip('"').strip()
-        try:
-            if not sources or not output:
-                raise ValueError('Nhập ít nhất một nguồn và thư mục kết quả.')
-            music, mask = float(self.music.get()), int(self.mask.get())
-            if not 0 <= music <= 100 or not 0 <= mask <= 40:
-                raise ValueError('Nhạc nền 0–100%, vùng che 0–40%.')
-            raw_cookies = self.cookies.get()
-            cookies_text = raw_cookies.strip().strip('"').strip() if isinstance(raw_cookies, str) else ''
-            cookies_path = Path(cookies_text).expanduser() if cookies_text else None
-            if cookies_path and not cookies_path.is_file():
-                raise ValueError(f'File cookies không tồn tại: {cookies_path}')
-            raw_translator = self.translator.get() if hasattr(self, 'translator') else 'marian'
-            translator = raw_translator.strip().lower() if isinstance(raw_translator, str) else 'marian'
-            if translator not in TRANSLATOR_PROVIDERS:
-                translator = 'marian'
-            raw_style = self.translator_style.get() if hasattr(self, 'translator_style') else 'movie'
-            translator_style = raw_style if isinstance(raw_style, str) and raw_style in TRANSLATION_STYLES else 'movie'
-            raw_model = self.translator_model.get() if hasattr(self, 'translator_model') else ''
-            translator_model = raw_model.strip() if isinstance(raw_model, str) else ''
-            raw_url = self.translator_base_url.get() if hasattr(self, 'translator_base_url') else ''
-            translator_base_url = raw_url.strip() if isinstance(raw_url, str) else ''
-            raw_key = self.translator_api_key.get() if hasattr(self, 'translator_api_key') else ''
-            translator_api_key = raw_key.strip() if isinstance(raw_key, str) else ''
-            if translator in ('gemini', 'openai') and not translator_api_key:
-                raise ValueError(
-                    f'Chưa nhập API Key cho {TRANSLATOR_LABELS.get(translator, translator)}. '
-                    'Hãy dán API key miễn phí (hoặc chọn Ollama Local / MarianMT).'
-                )
-            tool('ffmpeg')
-            tool('ffprobe')
-            burn = bool(self.burn.get())
-            export_clean = bool(self.export_clean.get())
-            opts = dict(
-                output=Path(output).expanduser(),
-                whisper=self.whisper.get(),
-                keep_music=self.keep.get(),
-                burn=burn,
-                export_clean=export_clean,
-                music_volume=music / 100,
-                mask_percent=mask,
-                cookies_file=cookies_path,
-                translator=translator,
-                translator_model=translator_model,
-                translator_base_url=translator_base_url,
-                translator_style=translator_style,
-                translator_api_key=translator_api_key,
+        if not sources or not output:
+            raise ValueError('Nhập ít nhất một nguồn và thư mục kết quả.')
+        music, mask = float(self.music.get()), int(self.mask.get())
+        if not 0 <= music <= 100 or not 0 <= mask <= 40:
+            raise ValueError('Nhạc nền 0–100%, vùng che 0–40%.')
+        raw_cookies = self.cookies.get()
+        cookies_text = raw_cookies.strip().strip('"').strip() if isinstance(raw_cookies, str) else ''
+        cookies_path = Path(cookies_text).expanduser() if cookies_text else None
+        if cookies_path and not cookies_path.is_file():
+            raise ValueError(f'File cookies không tồn tại: {cookies_path}')
+        raw_translator = self.translator.get() if hasattr(self, 'translator') else 'marian'
+        translator = raw_translator.strip().lower() if isinstance(raw_translator, str) else 'marian'
+        if translator not in TRANSLATOR_PROVIDERS:
+            translator = 'marian'
+        raw_style = self.translator_style.get() if hasattr(self, 'translator_style') else 'movie'
+        translator_style = raw_style if isinstance(raw_style, str) and raw_style in TRANSLATION_STYLES else 'movie'
+        raw_model = self.translator_model.get() if hasattr(self, 'translator_model') else ''
+        translator_model = raw_model.strip() if isinstance(raw_model, str) else ''
+        raw_url = self.translator_base_url.get() if hasattr(self, 'translator_base_url') else ''
+        translator_base_url = raw_url.strip() if isinstance(raw_url, str) else ''
+        raw_key = self.translator_api_key.get() if hasattr(self, 'translator_api_key') else ''
+        translator_api_key = raw_key.strip() if isinstance(raw_key, str) else ''
+        if translator in ('gemini', 'openai') and not translator_api_key:
+            raise ValueError(
+                f'Chưa nhập API Key cho {TRANSLATOR_LABELS.get(translator, translator)}. '
+                'Hãy dán API key miễn phí (hoặc chọn Ollama Local / MarianMT).'
             )
+        tool('ffmpeg')
+        tool('ffprobe')
+        return sources, dict(output=Path(output).expanduser(), whisper=self.whisper.get(),
+                             keep_music=self.keep.get(), music_volume=music / 100, mask_percent=mask,
+                             cookies_file=cookies_path, burn=bool(self.burn.get()),
+                             translator=translator,
+                             translator_model=translator_model,
+                             translator_base_url=translator_base_url,
+                             translator_style=translator_style,
+                             translator_api_key=translator_api_key,
+                             export_clean=bool(self.export_clean.get()), **self._voice_options())
+
+    def start(self, *, preview=False):
+        if getattr(self, '_busy', False) is True or (self.worker and self.worker.is_alive()):
+            return
+        try:
+            if preview:
+                config = Config(source='', output=DATA, **self._voice_options())
+                target, args = run_voice_preview, (config,)
+            else:
+                target, args = run_batch, self._video_options()
         except Exception as exc:
             messagebox.showerror('Cấu hình', str(exc))
             return
@@ -1212,30 +1379,30 @@ class App(Tk):
         self.stop.clear()
         self.startbtn.configure(state='disabled')
         self.stopbtn.configure(state='normal')
-        self.progress.set(0)
-        self.last = None
-        if hasattr(self, 'stepper'):
+        self._voice_busy(True)
+        self.updatebtn.configure(state='disabled')
+        if not preview:
+            self.progress.set(0)
+            self.last = None
             self.stepper.set_state(0)
-        if hasattr(self, 'updatebtn'):
-            self.updatebtn.configure(state='disabled')
         try:
-            self.worker = threading.Thread(target=run_batch, args=(sources, opts, self.stop, self.events.put), daemon=True)
+            self.worker = threading.Thread(target=target, args=(*args, self.stop, self.events.put), daemon=True)
             self.worker.start()
         except (RuntimeError, OSError, MemoryError) as exc:
             self.worker = None
+            self._voice_busy(False)
+            self.updatebtn.configure(state='normal')
             self.startbtn.configure(state='normal')
             self.stopbtn.configure(state='disabled')
-            if hasattr(self, 'updatebtn'):
-                self.updatebtn.configure(state='normal')
             self.status.set('Không thể bắt đầu xử lý.')
             messagebox.showerror('DoRa Studio', f'Không khởi tạo được luồng xử lý. Chi tiết: {exc}')
             return
-        self.status.set('Đang khởi động xử lý…')
+        self.status.set('Đang chuẩn bị giọng…' if preview else 'Đang xử lý…')
 
     def cancel(self):
         self.stop.set()
         self.stopbtn.configure(state='disabled')
-        self.status.set('Đang dừng video và các tiến trình con…')
+        self.status.set('Đang dừng tác vụ…')
 
     def poll(self):
         try:
@@ -1243,6 +1410,7 @@ class App(Tk):
             if 'path' in values:
                 self.last = Path(values['path'])
             if 'done' in values:
+                self._voice_busy(False)
                 self.startbtn.configure(state='normal')
                 self.stopbtn.configure(state='disabled')
                 if hasattr(self, 'updatebtn'):
@@ -1264,11 +1432,13 @@ class App(Tk):
                     idx = _step_index_from_status(st)
                     if idx >= 0:
                         self.stepper.set_state(idx)
+            if 'done' not in values and 'preview_status' in values and not self.stop.is_set():
+                self.status.set(values['preview_status'])
             if lines:
                 self.append('\n'.join(lines)[-65536:])
             if 'translator_tested' in values:
                 self._on_translator_tested(*values['translator_tested'])
-            if 'update_checked' in values:
+            if 'update_checked' in values and 'done' not in values:
                 self._on_update_checked(*values['update_checked'])
             if 'update_applied' in values:
                 self._on_update_applied(*values['update_applied'])
@@ -1276,10 +1446,10 @@ class App(Tk):
             self.report_callback_exception(*sys.exc_info())
         finally:
             if self.winfo_exists():
-                self.after(100, self.poll)
+                self.poll_timer = self.after(100, self.poll)
 
     def check_updates(self, manual=True):
-        if self.worker and self.worker.is_alive():
+        if self._busy or (self.worker and self.worker.is_alive()):
             if manual:
                 messagebox.showinfo('Cập nhật', 'Hãy đợi tiến trình hiện tại hoàn tất hoặc bấm Dừng trước khi cập nhật.')
             return
@@ -1303,7 +1473,9 @@ class App(Tk):
         self.update_check_worker.start()
 
     def _on_update_checked(self, manual, info, error):
-        if hasattr(self, 'updatebtn') and not (self.worker and self.worker.is_alive()):
+        if getattr(self, '_busy', False) is True or (self.worker and self.worker.is_alive()):
+            return
+        if hasattr(self, 'updatebtn'):
             self.updatebtn.configure(state='normal')
         if error:
             if manual:
@@ -1339,8 +1511,9 @@ class App(Tk):
             self._start_update(info)
 
     def _start_update(self, info):
-        if self.worker and self.worker.is_alive():
+        if self._busy or (self.worker and self.worker.is_alive()):
             return
+        self._voice_busy(True)
         self.stop.clear()
         self.startbtn.configure(state='disabled')
         self.stopbtn.configure(state='normal')
@@ -1372,10 +1545,15 @@ class App(Tk):
             else:
                 self.events.put(('update_applied', (info.mode, (info, result), None)))
 
-        self.worker = threading.Thread(target=job, daemon=True)
-        self.worker.start()
+        try:
+            self.worker = threading.Thread(target=job, daemon=True)
+            self.worker.start()
+        except (RuntimeError, OSError, MemoryError) as exc:
+            self.worker = None
+            self._on_update_applied(info.mode, None, str(exc))
 
     def _on_update_applied(self, mode, payload, error):
+        self._voice_busy(False)
         self.startbtn.configure(state='normal')
         self.stopbtn.configure(state='disabled')
         if hasattr(self, 'updatebtn'):
@@ -1512,6 +1690,8 @@ class App(Tk):
             return
         if isinstance(getattr(self, '_provider_configs', None), dict):
             self._persist_settings()
+        self.after_cancel(self.poll_timer)
+        self.after_cancel(self.update_timer)
         self.destroy()
 
 

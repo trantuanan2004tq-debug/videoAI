@@ -10,7 +10,12 @@ DoRa gọi các thư viện/mô hình sau. Gói mã nguồn này không chứa t
 - MarianMT Chinese–Vietnamese — https://huggingface.co/Helsinki-NLP/opus-mt-zh-vi (Apache-2.0)
 - Transformers — https://github.com/huggingface/transformers (Apache-2.0)
 - Piper — https://github.com/OHF-Voice/piper1-gpl (GPL-3.0)
-- Piper Vietnamese voice: `vi_VN-vais1000-medium`, Rhasspy/Piper voices, trained on VAIS-1000 Vietnamese Speech Synthesis Corpus (CC BY 4.0 per model card; base voice Cori Samuel / Hi-Fi TTS reader 92). Model card: https://huggingface.co/rhasspy/piper-voices/blob/e929968/vi/vi_VN/vais1000/medium/MODEL_CARD ; corpus: https://ieee-dataport.org/documents/vais-1000-vietnamese-speech-synthesis-corpus ; https://creativecommons.org/licenses/by/4.0/ . Voice may be subject to additional rights/conditions; verify for commercial redistribution and content use.
+- [Danh mục Piper](https://huggingface.co/rhasspy/piper-voices/blob/e929968c3761f1c281875787685a745863db838d/voices.json) cung cấp thông tin về các mô hình sau. Mỗi liên kết dẫn đến thẻ của đúng phiên bản đã chọn.
+  - [VAIS 1000](https://huggingface.co/rhasspy/piper-voices/blob/e929968c3761f1c281875787685a745863db838d/vi/vi_VN/vais1000/medium/MODEL_CARD) sử dụng [VAIS-1000 Vietnamese Speech Synthesis Corpus](https://ieee-dataport.org/documents/vais-1000-vietnamese-speech-synthesis-corpus) theo [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Giọng cơ sở là Cori Samuel, Hi-Fi TTS reader 92.
+  - [25 Hours](https://huggingface.co/rhasspy/piper-voices/blob/e929968c3761f1c281875787685a745863db838d/vi/vi_VN/25hours_single/low/MODEL_CARD) sử dụng InfoRe Technology 1. Thẻ mô hình ghi chưa rõ giấy phép dữ liệu. Giọng cơ sở là Ryan.
+  - [VIVOS](https://huggingface.co/rhasspy/piper-voices/blob/e929968c3761f1c281875787685a745863db838d/vi/vi_VN/vivos/x_low/MODEL_CARD) dẫn tới [bộ dữ liệu VIVOS](https://ailab.hcmus.edu.vn/vivos/) và ghi [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/).
+  - [Huayan](https://huggingface.co/rhasspy/piper-voices/blob/e929968c3761f1c281875787685a745863db838d/zh/zh_CN/huayan/medium/MODEL_CARD) dùng để tạo đoạn tiếng Trung tổng hợp trong bài kiểm thử trên GitHub.
+  - Các ghi chú trên mô tả dữ liệu huấn luyện. Cần kiểm tra quyền sử dụng mô hình và âm thanh đầu ra cho mục đích cụ thể.
 - Demucs — https://github.com/facebookresearch/demucs (MIT; check model terms)
 - PyTorch / torchaudio — https://pytorch.org/
 - yt-dlp — https://github.com/yt-dlp/yt-dlp (Unlicense for source; packaged components may differ)

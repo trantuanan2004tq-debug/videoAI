@@ -57,8 +57,12 @@ def main() -> None:
         }
     elif args.previous_manifest and args.previous_manifest.is_file():
         prev = json.loads(args.previous_manifest.read_text(encoding='utf-8'))
+        if str(prev.get('runtime_version')) != RUNTIME_VERSION:
+            raise SystemExit('Runtime changed. Build the full Windows installer before publishing patches.')
         if isinstance(prev.get('installer'), dict):
             installer_info = prev['installer']
+    if not installer_info:
+        raise SystemExit('A full installer is required for upgrades from earlier runtimes.')
 
     manifest = {
         'app_version': APP_VERSION,

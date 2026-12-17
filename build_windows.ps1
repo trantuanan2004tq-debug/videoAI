@@ -33,19 +33,41 @@ Write-Host '[2/5] Installing CPU AI libraries'
 Run $Runtime @('-m','pip','install','torch==2.6.0','torchaudio==2.6.0','--index-url','https://download.pytorch.org/whl/cpu')
 Run $Runtime @('-m','pip','install','-r',"$Root\requirements.txt")
 Run $Runtime @('-m','pip','check')
-Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,piper,demucs,yt_dlp; print(torch.__version__)')
+Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,demucs,yt_dlp; print(torch.__version__)')
 # Record resolved dependencies for debugging/attribution.
 & $Runtime -m pip freeze | Set-Content -Encoding UTF8 "$Stage\dependencies.lock.txt"
 if ($LASTEXITCODE -ne 0) { throw 'pip freeze failed' }
 Copy-Item "$Root\app.py","$Root\pipeline.py","$Root\supervisor.py","$Root\updater.py","$Root\version.py" -Destination "$Stage\app"
 & $Runtime -c "import sys; sys.path.insert(0, r'$Root'); import version; print(version.RUNTIME_VERSION)" | Set-Content -Encoding ASCII "$Stage\runtime_version.txt"
 if ($LASTEXITCODE -ne 0) { throw 'Failed to write runtime_version.txt' }
+Run $Runtime @('-c',"import sys; sys.path.insert(0, r'$Stage\app'); import app, pipeline; print(pipeline._piper().PiperVoice)")
 Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md" -Destination $Stage
 Write-Host '[3/5] Bundling FFmpeg (with libass)'
-$FFZip = Join-Path $Cache 'ffmpeg-release-essentials.zip'
-if (-not (Test-Path $FFZip)) {
-    Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile "$FFZip.part"
-    Move-Item "$FFZip.part" $FFZip -Force
+# Both addresses must serve the same Gyan Essentials archive. Check the cache too.
+$FFVersion = '9.1'
+$FFName = "ffmpeg-$FFVersion-essentials_build.zip"
+$FFHash = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+$FFZip = Join-Path $Cache $FFName
+$FFSources = @(
+    "https://github.com/GyanD/codexffmpeg/releases/download/$FFVersion/$FFName",
+    'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+)
+if (!(Test-Path -LiteralPath $FFZip -PathType Leaf) -or
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $FFZip).Hash -ne $FFHash) {
+    foreach ($Url in $FFSources) {
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile "$FFZip.part" -TimeoutSec 240 -UseBasicParsing
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath "$FFZip.part").Hash -ne $FFHash) {
+                throw 'Unexpected SHA-256 for FFmpeg Essentials.'
+            }
+            Move-Item -LiteralPath "$FFZip.part" -Destination $FFZip -Force
+            Write-Host "Verified FFmpeg $FFVersion Essentials using SHA-256."
+            break
+        } catch {
+            if ($Url -eq $FFSources[-1]) { throw }
+            Write-Warning "FFmpeg download failed from $Url. Trying Gyan's mirror."
+        }
+    }
 }
 $FFExtract = Join-Path $Cache 'ffmpeg'
 if (Test-Path $FFExtract) { Remove-Item -Recurse -Force $FFExtract }
@@ -84,7 +106,9 @@ $Candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramF
 $ISCC = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $ISCC) { $cmd=Get-Command ISCC.exe -ErrorAction SilentlyContinue; if ($cmd) { $ISCC=$cmd.Source } }
 if (-not $ISCC) { throw 'Inno Setup 6 not found. Install from jrsoftware.org or winget install JRSoftware.InnoSetup; then rebuild.' }
-Run $ISCC @("$Root\installer.iss")
+$AppVersion = (& $Runtime -c "import sys; sys.path.insert(0, r'$Stage\app'); import version; print(version.APP_VERSION)").Trim()
+if ($LASTEXITCODE -ne 0 -or $AppVersion -notmatch '^\d+(\.\d+)+$') { throw 'Invalid APP_VERSION' }
+Run $ISCC @("/DMyAppVersion=$AppVersion", "$Root\installer.iss")
 $Setup=Join-Path $Out 'DoRaStudio_Setup_2.0_x64.exe'
 if (-not (Test-Path $Setup)) { throw 'Installer not found after compilation' }
 (Get-FileHash -Algorithm SHA256 $Setup).Hash + '  DoRaStudio_Setup_2.0_x64.exe' | Set-Content -Encoding ASCII "$Out\SHA256.txt"

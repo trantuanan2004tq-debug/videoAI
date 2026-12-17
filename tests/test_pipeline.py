@@ -1,4 +1,6 @@
+import hashlib
 import json
+from dataclasses import replace
 import shutil
 import subprocess
 import sys
@@ -396,7 +398,12 @@ class PipelineFixes(unittest.TestCase):
             errors = ModuleType('huggingface_hub.errors')
             errors.LocalEntryNotFoundError = type('LocalEntryNotFoundError', (Exception,), {})
             piper_mod = ModuleType('piper')
-            piper_mod.PiperVoice = SimpleNamespace(load=Mock(return_value='VOICE'))
+            loaded = SimpleNamespace(config=SimpleNamespace(num_speakers=1, sample_rate=22050))
+            piper_mod.PiperVoice = SimpleNamespace(load=Mock(return_value=loaded))
+            import pipeline as pl
+            fixture = replace(pl.VOICES[0],
+                              model_md5=hashlib.md5(b'onnx-weights', usedforsecurity=False).hexdigest(),
+                              config_md5=hashlib.md5(b'{}', usedforsecurity=False).hexdigest())
 
             def fake_download(repo, filename, **kwargs):
                 target = cfg_file if filename.endswith('.json') else model_file
@@ -409,12 +416,12 @@ class PipelineFixes(unittest.TestCase):
             with patch.dict(sys.modules, {
                 'huggingface_hub': hub,
                 'huggingface_hub.errors': errors,
-                'piper': piper_mod,
-            }):
+                'piper_tts': piper_mod,
+            }), patch.object(pl, 'VOICES', (fixture,)):
                 with self.assertRaisesRegex(RuntimeError, 'offline'):
                     pipe.voice_model()
                 hub.constants.HF_HUB_OFFLINE = False
-                self.assertEqual(pipe.voice_model(), 'VOICE')
+                self.assertIs(pipe.voice_model(), loaded)
                 self.assertTrue(any(c.kwargs.get('force_download') for c in hub.hf_hub_download.call_args_list))
 
     def test_whisper_cache_repairs_missing_or_truncated_model_bin(self):

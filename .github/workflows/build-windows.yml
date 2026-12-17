@@ -39,6 +39,35 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: ./build_windows.ps1 -Python (Get-Command python).Source
+      - name: Install on the runner and check the packaged voice picker
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == false
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          PYTHONUTF8: '1'
+          HF_HUB_DISABLE_XET: '1'
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'DoRa Studio kiểm thử'
+          $exe = (Resolve-Path 'release/DoRaStudio_Setup_2.0_x64.exe').Path
+          $setup = Start-Process -FilePath $exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',("/DIR=" + [char]34 + $target + [char]34)) -WindowStyle Hidden -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Setup exited with $($setup.ExitCode)" }
+          $env:HF_HOME = Join-Path $env:RUNNER_TEMP 'installed-voice-cache'
+          & "$target\runtime\python.exe" -I -B -X utf8 tests/installed_voice_smoke.py $target
+          if ($LASTEXITCODE -ne 0) { throw 'Installed voice test failed' }
+          $launcher = Start-Process -FilePath "$target\DoRaStudio.exe" -WorkingDirectory $target -WindowStyle Hidden -PassThru
+          $limit = (Get-Date).AddSeconds(60)
+          do {
+            Start-Sleep -Milliseconds 500
+            $ui = Get-Process -Name pythonw -ErrorAction SilentlyContinue | Where-Object {
+              $_.Path -eq "$target\runtime\pythonw.exe" -and $_.MainWindowTitle -like 'DoRa Studio*'
+            } | Select-Object -First 1
+          } until ($ui -or $launcher.HasExited -or (Get-Date) -ge $limit)
+          if (!$ui) { throw 'The packaged launcher did not open DoRa Studio' }
+          Write-Host "Opened $($ui.MainWindowTitle)"
+          if (!$ui.CloseMainWindow() -or !$launcher.WaitForExit(30000) -or $launcher.ExitCode -ne 0) {
+            throw 'Could not close the installed application cleanly'
+          }
+          Write-Host 'Packaged launcher closed normally.'
       - name: Generate update manifest and code patch
         shell: pwsh
         env:

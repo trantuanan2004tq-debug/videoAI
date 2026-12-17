@@ -6,6 +6,7 @@ on:
       - app.py
       - pipeline.py
       - supervisor.py
+      - voices.py
       - updater.py
       - version.py
       - launcher.py

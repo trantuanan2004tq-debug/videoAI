@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -19,8 +20,150 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
-VOICE = 'vi_VN-vais1000-medium'
 DATA = Path(os.getenv('LOCALAPPDATA', str(Path.home() / '.local' / 'share'))) / 'DoRaStudio'
+
+VOICE_REPOSITORY = 'rhasspy/piper-voices'
+VOICE_REVISION = 'e929968c3761f1c281875787685a745863db838d'
+DEFAULT_VOICE = 'vi_VN-vais1000-medium'
+PREVIEW_TEXT = 'Xin chào! Đây là giọng đọc tiếng Việt của DoRa Studio.'
+VOICE_SPEEDS = (0.85, 0.95, 1.0, 1.1, 1.2)
+DEFAULT_VOICE_SPEED = 1.0
+
+
+@dataclass(frozen=True)
+class Voice:
+    key: str
+    label: str
+    speakers: int
+    rate: int
+    note: str
+    # Checksums from voices.json at VOICE_REVISION, for detecting incomplete cache entries.
+    model_md5: str
+    config_md5: str
+
+    @property
+    def filename(self) -> str:
+        _, name, quality = self.key.split('-')
+        return f'vi/vi_VN/{name}/{quality}/{self.key}.onnx'
+
+    def describe(self, speaker_id: int) -> str:
+        return self.label if self.speakers == 1 else f'{self.label} · Người đọc {speaker_id + 1:02d}'
+
+
+VOICES = (
+    Voice(DEFAULT_VOICE, 'VAIS 1000', 1, 22050, '22.050 Hz · Dữ liệu CC BY 4.0',
+          '8a5a85614964fd22ff77694a99048d12', 'e134ef2bd72ef0a316de9b7285c52c93'),
+    Voice('vi_VN-25hours_single-low', '25 Hours', 1, 16000, '16.000 Hz · Giấy phép dữ liệu chưa rõ',
+          '54ff8fb35b0084336377ddd10717e1fa', 'd626bc458e9eb1a12650709bfc89d4a2'),
+    Voice('vi_VN-vivos-x_low', 'VIVOS', 65, 16000, '16.000 Hz · CC BY-NC-SA 4.0 (phi thương mại)',
+          'd5880d32e340f57489dcb9d4f1f7aa04', '708356072a75e33cff652f1b5d455795'),
+)
+
+
+def select_voice(key: str, speaker_id: int) -> Voice:
+    spec = next((v for v in VOICES if v.key == key), None)
+    if spec is None:
+        raise ValueError('Giọng đọc không có trong danh sách Piper tiếng Việt.')
+    if type(speaker_id) is not int or not 0 <= speaker_id < spec.speakers:
+        raise ValueError(f'Người đọc không hợp lệ cho {spec.label}.')
+    return spec
+
+
+def normalize_voice_speed(speed) -> float:
+    if isinstance(speed, bool):
+        raise ValueError('Tốc độ giọng đọc không hợp lệ.')
+    try:
+        value = float(speed)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Tốc độ giọng đọc không hợp lệ.') from exc
+    if not math.isfinite(value) or not 0.5 <= value <= 2.0:
+        raise ValueError('Tốc độ giọng đọc phải từ 0.5x đến 2.0x.')
+    return round(value, 2)
+
+
+def _voice_matches(path: Path, expected: str) -> bool:
+    digest = hashlib.md5(usedforsecurity=False)
+    try:
+        with path.open('rb') as f:
+            for block in iter(lambda: f.read(1024 * 1024), b''):
+                digest.update(block)
+    except OSError:
+        return False
+    return digest.hexdigest() == expected
+
+
+def _voice_asset(name: str, checksum: str, stage) -> Path:
+    from huggingface_hub import constants, hf_hub_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        cached = Path(hf_hub_download(VOICE_REPOSITORY, name, revision=VOICE_REVISION, local_files_only=True))
+    except LocalEntryNotFoundError:
+        cached = None
+    if cached is not None and _voice_matches(cached, checksum):
+        return cached
+    filename = Path(name).name
+    if constants.HF_HUB_OFFLINE:
+        raise RuntimeError(f'Piper offline thiếu hoặc hỏng {filename}. Kết nối mạng và bấm Nghe thử để tải lại.')
+    stage(f'Piper · Tải {filename}')
+    try:
+        path = Path(hf_hub_download(VOICE_REPOSITORY, name, revision=VOICE_REVISION, force_download=cached is not None))
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise RuntimeError(f'Không tải được {filename}. Kiểm tra mạng và dung lượng ổ đĩa. {exc}') from exc
+    if not _voice_matches(path, checksum):
+        raise RuntimeError(f'Tệp {filename} không khớp danh mục Piper. Hãy tải lại giọng.')
+    return path
+
+
+def _piper():
+    try:
+        import piper_tts as piper
+    except ModuleNotFoundError as exc:
+        if exc.name != 'piper_tts':
+            raise
+        import piper
+    return piper
+
+
+def load_voice(key: str, speaker_id: int, stage):
+    spec = select_voice(key, speaker_id)
+    stage(f'Piper · Chuẩn bị {spec.describe(speaker_id)}')
+    model = _voice_asset(spec.filename, spec.model_md5, stage)
+    config = _voice_asset(spec.filename + '.json', spec.config_md5, stage)
+    stage(f'Piper · Nạp {spec.describe(speaker_id)}')
+    voice = _piper().PiperVoice.load(str(model), config_path=str(config))
+    if (voice.config.num_speakers, voice.config.sample_rate) != (spec.speakers, spec.rate):
+        raise RuntimeError(f'Cấu hình giọng {spec.label} không khớp mô hình.')
+    return voice
+
+
+def synthesize_voice(voice, speaker_id: int, text: str, path: Path, *, speed: float = DEFAULT_VOICE_SPEED):
+    rate = normalize_voice_speed(speed)
+    if abs(rate - 1.0) > 1e-6:
+        settings = _piper().SynthesisConfig(speaker_id=speaker_id, length_scale=round(1.0 / rate, 4))
+    else:
+        settings = _piper().SynthesisConfig(speaker_id=speaker_id)
+    with wave.open(str(path), 'wb') as output:
+        # A punctuation-only segment may yield no chunks. Let the timeline keep it silent.
+        output.setparams((1, 2, voice.config.sample_rate, 0, 'NONE', ''))
+        voice.synthesize_wav(text, output, syn_config=settings)
+        return output.getnframes()
+
+
+def preview_voice(key: str, speaker_id: int, folder: Path, stage, *, speed: float = DEFAULT_VOICE_SPEED):
+    rate = normalize_voice_speed(speed)
+    voice = load_voice(key, speaker_id, stage)
+    stage('Piper · Tạo câu nghe thử')
+    sample = folder / 'preview.wav'
+    if not synthesize_voice(voice, speaker_id, PREVIEW_TEXT, sample, speed=rate):
+        raise RuntimeError('Piper không tạo được âm thanh nghe thử.')
+    stage('Piper · Đang phát mẫu')
+    try:
+        import winsound
+        winsound.PlaySound(str(sample), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
+    except (ImportError, RuntimeError, OSError) as exc:
+        raise RuntimeError('Không phát được mẫu. Kiểm tra thiết bị âm thanh Windows.') from exc
+
 
 TRANSLATOR_PROVIDERS = ('gemini', 'openai', 'ollama', 'marian')
 TRANSLATOR_LABELS = {
@@ -83,6 +226,9 @@ def default_settings() -> dict:
     return {
         'output': str(Path.home() / 'DoRaStudio'),
         'whisper': 'small',
+        'voice': DEFAULT_VOICE,
+        'speaker_id': 0,
+        'voice_speed': DEFAULT_VOICE_SPEED,
         'keep': True,
         'burn': True,
         'export_clean': False,
@@ -110,6 +256,17 @@ def load_settings() -> dict:
     for key in ('output', 'whisper', 'cookies', 'translator', 'translator_style'):
         if isinstance(raw.get(key), str):
             cfg[key] = raw[key]
+    try:
+        spec = select_voice(raw.get('voice'), raw.get('speaker_id', 0))
+    except ValueError:
+        pass  # Missing, retired or invalid voice settings use the original VAIS voice.
+    else:
+        cfg.update(voice=spec.key, speaker_id=raw.get('speaker_id', 0))
+    try:
+        if 'voice_speed' in raw:
+            cfg['voice_speed'] = normalize_voice_speed(raw.get('voice_speed'))
+    except ValueError:
+        pass
     for key in ('keep', 'burn', 'export_clean'):
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
@@ -183,6 +340,13 @@ class Config:
     translator_base_url: str = ''
     translator_style: str = 'movie'
     translator_api_key: str = ''
+    voice: str = DEFAULT_VOICE
+    speaker_id: int = 0
+    voice_speed: float = DEFAULT_VOICE_SPEED
+
+    def __post_init__(self):
+        select_voice(self.voice, self.speaker_id)
+        self.voice_speed = normalize_voice_speed(self.voice_speed)
 
 @dataclass
 class Segment:
@@ -1263,48 +1427,11 @@ class Pipeline:
             raise RuntimeError('Tất cả bản dịch đều rỗng; kiểm tra mô hình dịch.')
 
     def voice_model(self):
-        self.stage('Piper · Chuẩn bị giọng nữ tiếng Việt')
-        from huggingface_hub import constants, hf_hub_download
-        from piper import PiperVoice
-        prefix = 'vi/vi_VN/vais1000/medium/' + VOICE + '.onnx'
-        from huggingface_hub.errors import LocalEntryNotFoundError
-
-        def get(name, *, force_download: bool = False):
-            cached = None
-            if not force_download:
-                try:
-                    cached = Path(hf_hub_download('rhasspy/piper-voices', name, revision='e929968', local_files_only=True))
-                    if cached.is_file() and cached.stat().st_size > 0:
-                        return str(cached)
-                except LocalEntryNotFoundError:
-                    pass
-            if constants.HF_HUB_OFFLINE:
-                raise RuntimeError(
-                    f'Piper chưa sẵn sàng để chạy offline (thiếu hoặc rỗng {Path(name).name}). '
-                    'Kết nối Internet để tải mô hình giọng nói một lần.'
-                )
-            self.stage(f'Piper · Tải {Path(name).name}')
-            force = force_download or (cached is not None and cached.is_file() and cached.stat().st_size == 0)
-            downloaded = Path(hf_hub_download('rhasspy/piper-voices', name, revision='e929968', force_download=force))
-            if not downloaded.is_file() or downloaded.stat().st_size == 0:
-                raise RuntimeError(f'Piper tải tệp không hợp lệ hoặc rỗng: {Path(name).name}.')
-            return str(downloaded)
-
-        model, config = get(prefix), get(prefix + '.json')
-        self.stage('Piper · Nạp mô hình giọng nói')
-        try:
-            return PiperVoice.load(model, config_path=config)
-        except (OSError, RuntimeError, ValueError) as exc:
-            if constants.HF_HUB_OFFLINE:
-                raise RuntimeError(f'Piper không nạp được giọng nói offline: {exc}') from exc
-            self.log(f'Piper: tệp giọng nói trong cache bị lỗi ({exc}); đang tải lại sạch…')
-            model, config = get(prefix, force_download=True), get(prefix + '.json', force_download=True)
-            self.stage('Piper · Nạp mô hình giọng nói')
-            return PiperVoice.load(model, config_path=config)
+        return load_voice(self.cfg.voice, self.cfg.speaker_id, self.stage)
 
     def synthesize(self, voice, text, path):
-        with wave.open(str(path), 'wb') as output:
-            voice.synthesize_wav(text, output)
+        self.check()
+        synthesize_voice(voice, self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
 
     def separate(self, audio: Path) -> Path:
         self.stage('Demucs · Tách nhạc nền trên CPU')
@@ -1473,6 +1600,10 @@ class Pipeline:
         self.progress(65)
         voice = self.dest / 'voice_vi.wav'
         self.dub(rows,duration,voice)
+        spec = select_voice(self.cfg.voice, self.cfg.speaker_id)
+        details = dict(voice=spec.key, speaker_id=self.cfg.speaker_id, voice_speed=self.cfg.voice_speed,
+                       label=spec.describe(self.cfg.speaker_id), revision=VOICE_REVISION, output_sample_rate=RATE)
+        (self.dest / 'voice.json').write_text(json.dumps(details, ensure_ascii=False, indent=2), encoding='utf-8')
         self.stage('FFmpeg · Ghép âm thanh tiếng Việt')
         mix = self.dest / 'audio_mix.wav'
         if background:

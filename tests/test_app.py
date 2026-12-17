@@ -81,6 +81,7 @@ class JobHistory(unittest.TestCase):
 
     def test_empty_quoted_source_is_rejected_before_launch(self):
         window = Mock(worker=None)
+        window._video_options = lambda: App._video_options(window)
         window.sources.get.return_value = '  ""  \n'
         window.output.get.return_value = 'ket-qua'
         with patch('app.tool') as tool, patch('app.messagebox.showerror') as show_error:
@@ -93,6 +94,8 @@ class UiResponsiveness(unittest.TestCase):
     def window(self):
         window = Mock(worker=None, stop=Event(), events=UiEvents())
         window.poll = lambda: App.poll(window)
+        window._video_options = lambda: App._video_options(window)
+        window._voice_options.return_value = dict(voice='vi_VN-vais1000-medium', speaker_id=0)
         window.progress.get.return_value = 0
         return window
 

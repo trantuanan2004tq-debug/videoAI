@@ -4,7 +4,7 @@ THIS ZIP IS SOURCE + BUILD TOOLS, NOT A PREBUILT WINDOWS INSTALLER.
 
 OPTION A (GitHub Actions)
 1. Upload all files including .github/workflows to your own repository.
-2. Actions > Build DoRa Studio Windows installer > Run workflow.
+2. Actions > Build DoRa Studio Windows installer > Run workflow > feature/voice-selection.
 3. Download DoRaStudio-Windows-x64 artifact after a successful build.
 4. Run DoRaStudio_Setup_2.0_x64.exe.
 
@@ -14,6 +14,8 @@ OPTION B (Windows local build)
 3. Run release\DoRaStudio_Setup_2.0_x64.exe after successful build.
 
 USAGE
-Open DoRa Studio > paste video URL or select local file > Start.
+Open DoRa Studio > Giọng đọc > Người đọc (VIVOS 01–65) > Nghe thử.
+Paste video URL or select local file > Bắt đầu xử lý.
+The same voice applies to the whole batch. See voice.json in the result folder.
 First run requires Internet to download AI models. No OpenAI key.
 Read README.md (Vietnamese) for details and limitations.

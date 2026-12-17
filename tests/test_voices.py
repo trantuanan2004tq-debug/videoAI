@@ -1,0 +1,339 @@
+import hashlib
+import os
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from threading import Event
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pipeline
+from app import App, run_batch, run_voice_preview
+from pipeline import Cancelled, Config, Pipeline
+from supervisor import VideoJob
+
+
+class SelectionTests(unittest.TestCase):
+    def test_invalid_settings_use_safe_defaults_without_dropping_other_options(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('pipeline.DATA', Path(tmp)):
+            for key, speaker in [('removed', 0), (pipeline.DEFAULT_VOICE, 1), (pipeline.VOICES[2].key, 65),
+                                 (None, None), (pipeline.VOICES[2].key, True)]:
+                pipeline.save_settings(dict(voice=key, speaker_id=speaker, voice_speed=99, translator='marian'))
+                saved = pipeline.load_settings()
+                self.assertEqual((saved['voice'], saved['speaker_id'], saved['voice_speed']),
+                                 (pipeline.DEFAULT_VOICE, 0, 1.0))
+                self.assertEqual(saved['translator'], 'marian')
+
+    def test_default_is_original_model(self):
+        cfg = Config('clip', Path('.'))
+        self.assertEqual((cfg.voice, cfg.speaker_id, cfg.voice_speed), ('vi_VN-vais1000-medium', 0, 1.0))
+        self.assertEqual(pipeline.VOICES[0].filename, 'vi/vi_VN/vais1000/medium/vi_VN-vais1000-medium.onnx')
+
+    def test_all_67_choices_and_invalid_ids(self):
+        self.assertEqual([spec.speakers for spec in pipeline.VOICES], [1, 1, 65])
+        for spec in pipeline.VOICES:
+            for speaker in range(spec.speakers):
+                self.assertEqual(pipeline.select_voice(spec.key, speaker), spec)
+            for speaker in (-1, spec.speakers, True, None, '0', 0.0):
+                with self.subTest(key=spec.key, speaker=speaker), self.assertRaises(ValueError):
+                    Config('src', Path('.'), voice=spec.key, speaker_id=speaker)
+        with self.assertRaises(ValueError):
+            Config('src', Path('.'), voice='unknown')
+        for bad_speed in (0.1, 3.0, True, 'fast', float('nan')):
+            with self.subTest(speed=bad_speed), self.assertRaises(ValueError):
+                Config('src', Path('.'), voice_speed=bad_speed)
+
+    def test_batch_keeps_choice_for_every_video(self):
+        key = pipeline.VOICES[2].key
+        with patch('app.VideoJob') as job, patch('app.record'):
+            job.return_value.run.return_value = Path('result')
+            run_batch(['a', 'b'], dict(output=Path('.'), voice=key, speaker_id=64, voice_speed=1.1), Event(), Mock())
+        self.assertEqual([(c.args[0].voice, c.args[0].speaker_id, c.args[0].voice_speed) for c in job.call_args_list],
+                         [(key, 64, 1.1), (key, 64, 1.1)])
+
+    def test_model_load_and_synthesis_use_selected_speaker_and_speed(self):
+        api = Mock()
+        with tempfile.TemporaryDirectory() as folder, patch('pipeline._voice_asset', side_effect=lambda n, *a: Path(n)), \
+                patch('pipeline._piper', return_value=api), patch('pipeline.tool'), patch('pipeline.model_environment'):
+            cfg = Config('src', Path(folder), voice='vi_VN-vivos-x_low', speaker_id=64, voice_speed=1.2)
+            pipe = Pipeline(cfg, Mock(), Mock(), Event())
+            model = api.PiperVoice.load.return_value
+            model.config = SimpleNamespace(num_speakers=65, sample_rate=16000)
+            def synth(text, output, syn_config):
+                self.assertIs(syn_config, api.SynthesisConfig.return_value)
+                output.setparams((1, 2, 16000, 0, 'NONE', ''))
+                output.writeframes(b'\x01\x02' * 100)
+            model.synthesize_wav.side_effect = synth
+            voice = pipe.voice_model()
+            self.assertTrue(api.PiperVoice.load.call_args.args[0].endswith('vi_VN-vivos-x_low.onnx'))
+            pipe.synthesize(voice, 'Xin chào', Path(folder) / 'test.wav')
+            api.SynthesisConfig.assert_called_once_with(speaker_id=64, length_scale=round(1.0 / 1.2, 4))
+
+    def test_punctuation_only_produces_valid_empty_wav_but_preview_reports_it(self):
+        model = Mock()
+        model.config.sample_rate = 16000
+        with tempfile.TemporaryDirectory() as directory, patch('pipeline._piper'), patch('pipeline.load_voice', return_value=model):
+            output = Path(directory) / 'silent.wav'
+            self.assertEqual(pipeline.synthesize_voice(model, 0, '...', output), 0)
+            with wave.open(str(output), 'rb') as f:
+                self.assertEqual(f.getnframes(), 0)
+                self.assertEqual(f.getframerate(), 16000)
+            with self.assertRaisesRegex(RuntimeError, 'không tạo được âm thanh'):
+                pipeline.preview_voice(pipeline.DEFAULT_VOICE, 0, Path(directory), Mock())
+
+    def test_incompatible_speaker_count_is_rejected(self):
+        with patch('pipeline._voice_asset', return_value=Path('model')), patch('pipeline._piper') as api:
+            api.return_value.PiperVoice.load.return_value.config = SimpleNamespace(num_speakers=1, sample_rate=16000)
+            with self.assertRaisesRegex(RuntimeError, 'không khớp'):
+                pipeline.load_voice(pipeline.VOICES[2].key, 12, Mock())
+
+
+class CachedAssets(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / 'voice.onnx'
+        self.checksum = hashlib.md5(b'voice data', usedforsecurity=False).hexdigest()
+        self.hub = ModuleType('huggingface_hub')
+        self.hub.constants = SimpleNamespace(HF_HUB_OFFLINE=False)
+        self.hub.hf_hub_download = Mock(return_value=str(self.file))
+        errors = ModuleType('huggingface_hub.errors')
+        self.missing = errors.LocalEntryNotFoundError = type('Missing', (Exception,), {})
+        modules = patch.dict(sys.modules, {'huggingface_hub': self.hub, 'huggingface_hub.errors': errors})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def asset(self):
+        return pipeline._voice_asset('voice.onnx', self.checksum, Mock())
+
+    def test_complete_cache_is_offline_and_uses_full_revision(self):
+        self.file.write_bytes(b'voice data')
+        self.hub.constants.HF_HUB_OFFLINE = True
+        self.assertEqual(self.asset(), self.file)
+        self.assertEqual(len(pipeline.VOICE_REVISION), 40)
+        self.hub.hf_hub_download.assert_called_once_with(pipeline.VOICE_REPOSITORY, 'voice.onnx',
+                                                         revision=pipeline.VOICE_REVISION, local_files_only=True)
+
+    def test_missing_or_corrupt_offline_does_not_request_network(self):
+        self.hub.constants.HF_HUB_OFFLINE = True
+        self.file.write_bytes(b'corruption')
+        self.hub.hf_hub_download.side_effect = [self.missing(), str(self.file)]
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'offline.*voice.onnx'):
+                self.asset()
+        self.assertTrue(all(c.kwargs['local_files_only'] for c in self.hub.hf_hub_download.call_args_list))
+
+    def test_only_bad_file_needs_force_download(self):
+        def download(repo, name, **kwargs):
+            if not kwargs.get('local_files_only'):
+                self.file.write_bytes(b'voice data')
+            elif not self.file.exists():
+                raise self.missing()
+            return str(self.file)
+        self.hub.hf_hub_download.side_effect = download
+        self.assertEqual(self.asset(), self.file)
+        self.assertFalse(self.hub.hf_hub_download.call_args.kwargs['force_download'])
+        self.file.write_bytes(b'wrong data')
+        self.assertEqual(self.asset(), self.file)
+        self.assertTrue(self.hub.hf_hub_download.call_args.kwargs['force_download'])
+
+    def test_unreadable_cache_path_returns_false_instead_of_crashing(self):
+        self.assertFalse(pipeline._voice_matches(self.file.parent, self.checksum))
+
+    def test_bad_redownload_never_reaches_piper(self):
+        self.file.write_bytes(b'')
+        with self.assertRaisesRegex(RuntimeError, 'không khớp'):
+            self.asset()
+
+
+class PreviewTests(unittest.TestCase):
+    def test_playback_uses_same_choice_and_sample(self):
+        sound = Mock(SND_FILENAME=1, SND_NODEFAULT=2)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {'winsound': sound}), \
+                patch('pipeline.load_voice') as load, patch('pipeline.synthesize_voice') as synth:
+            spec = pipeline.VOICES[2]
+            sample = Path(folder) / 'preview.wav'
+            stage = Mock()
+            pipeline.preview_voice(spec.key, 51, Path(folder), stage, speed=1.1)
+            load.assert_called_once_with(spec.key, 51, stage)
+            synth.assert_called_once_with(load.return_value, 51, pipeline.PREVIEW_TEXT, sample, speed=1.1)
+            sound.PlaySound.assert_called_once_with(str(sample), 3)
+
+    def test_preview_does_not_need_source_ffmpeg_or_history(self):
+        events = []
+        with patch('app.record') as record, patch('app.tool') as tool, patch('app.VideoJob') as job:
+            run_voice_preview(Config('', Path('.')), Event(), events.append)
+        job.return_value.preview_voice.assert_called_once()
+        self.assertIn('Đã phát mẫu', events[-1][1])
+        tool.assert_not_called()
+        record.assert_not_called()
+        self.assertNotIn('path', [kind for kind, _ in events])
+
+    def test_stop_and_audio_failure_both_unlock_ui(self):
+        for error, expected in [(Cancelled(), 'Đã dừng'), (RuntimeError('audio device'), 'thất bại')]:
+            events = []
+            with patch('app.VideoJob') as job:
+                job.return_value.preview_voice.side_effect = error
+                run_voice_preview(Config('', Path('.')), Event(), events.append)
+            self.assertEqual(events[-1][0], 'done')
+            self.assertIn(expected, events[-1][1])
+
+    def test_preview_scratch_is_deleted_on_failure(self):
+        job = VideoJob(Config('', Path('.')), Mock(), Mock(), Event(), Mock())
+        with patch.object(job, '_execute', side_effect=RuntimeError('audio device')), self.assertRaises(RuntimeError):
+            job.preview_voice()
+        self.assertFalse(job.dest.exists())
+
+
+@unittest.skipUnless(os.environ.get('DORA_TEST_TK') == '1', 'Needs a Tk desktop')
+class VoiceWindowTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = patch('pipeline.DATA', Path(tmp.name))
+        settings.start()
+        self.addCleanup(settings.stop)
+        checker = patch('app.check_for_update', return_value=None)
+        checker.start()
+        self.addCleanup(checker.stop)
+        self.ui = App()
+        self.ui.withdraw()
+        self.ui.update_idletasks()
+        self.addCleanup(lambda: self.ui.close())
+
+    def test_switching_models_resets_and_disables_single_speaker(self):
+        ui = self.ui
+        self.assertEqual(ui._voice_options(), dict(voice=pipeline.DEFAULT_VOICE, speaker_id=0, voice_speed=1.0))
+        self.assertTrue(ui.speaker_menu.instate(['disabled']))
+        ui.voice_menu.current(2)
+        ui.voice_menu.event_generate('<<ComboboxSelected>>')
+        ui.update()
+        self.assertEqual(len(ui.speaker_menu['values']), 65)
+        self.assertTrue(ui.speaker_menu.instate(['readonly']))
+        ui.speaker_menu.current(64)
+        self.assertEqual(ui.speaker_menu.get(), '65')
+        ui._select_provider('marian')
+        ui._clear_placeholder()
+        ui.sources.insert('end', 'first.mp4\nsecond.mp4')
+        with patch('app.tool'):
+            sources, opts = ui._video_options()
+        self.assertEqual(len(sources), 2)
+        self.assertEqual((opts['voice'], opts['speaker_id']), ('vi_VN-vivos-x_low', 64))
+        ui.voice_menu.current(1)
+        ui.voice_menu.event_generate('<<ComboboxSelected>>')
+        ui.update()
+        self.assertEqual(ui._voice_options(), dict(voice='vi_VN-25hours_single-low', speaker_id=0, voice_speed=1.0))
+        self.assertTrue(ui.speaker_menu.instate(['disabled']))
+
+    def test_selected_voice_and_speed_persist_immediately_and_survive_restart(self):
+        ui = self.ui
+        ui.voice_menu.current(2)
+        ui.voice_menu.event_generate('<<ComboboxSelected>>')
+        ui.speaker_menu.current(64)
+        ui.speaker_menu.event_generate('<<ComboboxSelected>>')
+        ui.speed_menu.current(4)
+        ui.speed_menu.event_generate('<<ComboboxSelected>>')
+        ui.update()
+        ui._select_provider('marian')
+        # Verify settings were already saved immediately without waiting for close()
+        disk = pipeline.load_settings()
+        self.assertEqual((disk['voice'], disk['speaker_id'], disk['voice_speed']),
+                         (pipeline.VOICES[2].key, 64, pipeline.VOICE_SPEEDS[4]))
+        ui.close()
+        self.ui = App()
+        self.ui.withdraw()
+        self.assertEqual(self.ui._voice_options(),
+                         {'voice': pipeline.VOICES[2].key, 'speaker_id': 64, 'voice_speed': pipeline.VOICE_SPEEDS[4]})
+        self.assertEqual(self.ui.translator.get(), 'marian')
+        self.assertTrue(self.ui.speaker_menu.instate(['readonly']))
+
+    def test_small_window_keeps_voice_picker_and_stop_reachable(self):
+        ui = self.ui
+        ui.geometry('960x700+0+0')
+        ui.deiconify()
+        ui.update()
+        ui.voice_menu.current(2)
+        ui._voice_changed()
+        ui.update_idletasks()
+        for control in (ui.voice_menu, ui.speaker_menu, ui.speed_menu, ui.listen_btn, ui.startbtn, ui.stopbtn):
+            self.assertTrue(control.winfo_ismapped(), control)
+            self.assertGreater(control.winfo_width(), 35)
+            self.assertLessEqual(control.winfo_rootx() + control.winfo_width(),
+                                 ui.winfo_rootx() + ui.winfo_width())
+            self.assertLessEqual(control.winfo_rooty() + control.winfo_height(),
+                                 ui.winfo_rooty() + ui.winfo_height())
+        canvas = ui.settings_canvas
+        self.assertLessEqual(ui.listen_btn.winfo_rooty() + ui.listen_btn.winfo_height(),
+                             canvas.winfo_rooty() + canvas.winfo_height())
+        start_y = ui.startbtn.winfo_rooty()
+        ui.speaker_menu.current(64)
+        ui.speaker_menu.event_generate('<MouseWheel>', delta=-120)
+        ui.update_idletasks()
+        self.assertEqual(ui.speaker_menu.current(), 64)
+        self.assertEqual(ui.startbtn.winfo_rooty(), start_y)
+
+    def test_cancel_blocks_late_update_prompt_until_ui_consumes_done(self):
+        ui = self.ui
+        def wait_for_cancel():
+            if ui.stop.wait(2):
+                raise Cancelled()
+        with patch('app.VideoJob') as job, patch('app.messagebox.askyesno') as prompt:
+            job.return_value.preview_voice.side_effect = wait_for_cancel
+            ui.listen_btn.invoke()
+            ui.cancel()
+            ui.worker.join(timeout=3)
+            self.assertFalse(ui.worker.is_alive())
+            ui._on_update_checked(True, Mock(), None)
+            ui.start(preview=True)
+            job.return_value.preview_voice.assert_called_once()
+            self.assertEqual(ui.updatebtn._state, 'disabled')
+            ui.events.put(('update_checked', (True, Mock(), None)))
+            ui.after(250, ui.quit)
+            ui.mainloop()
+            prompt.assert_not_called()
+            self.assertIn('Đã dừng', ui.status.get())
+            self.assertEqual(ui.updatebtn._state, 'normal')
+            self.assertTrue(ui.listen_btn.instate(['!disabled']))
+            self.assertTrue(ui.speaker_menu.instate(['disabled']))
+
+    def test_thread_failure_unlocks_controls_for_retry(self):
+        ui = self.ui
+        with patch('app.threading.Thread') as thread, patch('app.messagebox.showerror') as show:
+            thread.return_value.start.side_effect = RuntimeError('thread limit')
+            ui.listen_btn.invoke()
+            show.assert_called_once()
+            self.assertFalse(ui._busy)
+            self.assertTrue(ui.listen_btn.instate(['!disabled']))
+            self.assertTrue(ui.voice_menu.instate(['readonly']))
+            self.assertEqual(ui.updatebtn._state, 'normal')
+            self.assertEqual(ui.startbtn._state, 'normal')
+
+    def test_listen_without_source_preserves_last_video_and_reenables_controls(self):
+        ui = self.ui
+        ui.last = Path('previous')
+        ui.progress.set(100)
+        ui.voice_menu.current(2)
+        ui._voice_changed()
+        ui.speaker_menu.current(6)
+        with patch('app.VideoJob') as job, patch('app.tool') as tool:
+            ui.listen_btn.invoke()
+            self.assertEqual(ui.startbtn._state, 'disabled')
+            self.assertTrue(ui.voice_menu.instate(['disabled']))
+            ui.worker.join(timeout=3)
+            self.assertFalse(ui.worker.is_alive())
+            ui.after(250, ui.quit)
+            ui.mainloop()
+            self.assertEqual(ui.startbtn._state, 'normal')
+            self.assertTrue(ui.listen_btn.instate(['!disabled']))
+            self.assertTrue(ui.speaker_menu.instate(['readonly']))
+            self.assertEqual(ui.last, Path('previous'))
+            self.assertEqual(ui.progress.get(), 100)
+            self.assertEqual(job.call_args.args[0].speaker_id, 6)
+            job.return_value.preview_voice.assert_called_once()
+            tool.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

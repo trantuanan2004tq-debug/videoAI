@@ -164,6 +164,46 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(manifest['installer']['sha256'], _sha256(b'installer-fixture'))
             with zipfile.ZipFile(patch_zip, 'r') as zf:
                 self.assertEqual(set(zf.namelist()), set(updater.PATCH_FILES))
+            with patch('updater.fetch_manifest', return_value=manifest):
+                self.assertEqual(updater.check_for_update(current_version='2.0.4', current_runtime='1').mode,
+                                 'installer')
+                self.assertEqual(updater.check_for_update(current_version='2.0.4',
+                                                          current_runtime='2').mode, 'patch')
+
+    def test_runtime_mismatch_cannot_reuse_earlier_installer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / 'old.json'
+            old.write_text(json.dumps({'runtime_version': '1', 'installer': {'url': 'old.exe'}}))
+            script = Path(__file__).resolve().parents[1] / 'build' / 'make_update_artifacts.py'
+            result = subprocess.run([sys.executable, str(script), '--tag', 'vtest', '--out-dir', tmp,
+                                     '--previous-manifest', str(old)], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Runtime changed', result.stderr)
+            self.assertFalse((Path(tmp) / 'update-manifest.json').exists())
+
+    def test_apply_code_patch_allows_safe_flat_python_module_for_future_patches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            app_dir.mkdir()
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w') as zf:
+                zf.writestr('helper_mod.py', 'VALUE = 42\n')
+            zip_bytes = buf.getvalue()
+            info = updater.UpdateInfo(
+                mode='patch',
+                current_version='2.0.5',
+                new_version='2.0.6',
+                runtime_version='2',
+                url='https://github.com/trantuanan2004tq-debug/videoAI/releases/download/v2.0.6/app_patch.zip',
+                sha256=_sha256(zip_bytes),
+                size=len(zip_bytes),
+            )
+            with patch('updater.DATA', root / 'data'), \
+                    patch('updater.urllib.request.urlopen', return_value=_FakeResponse(zip_bytes)):
+                updated = updater.apply_code_patch(info, app_dir=app_dir)
+            self.assertEqual(updated, ['helper_mod.py'])
+            self.assertEqual((app_dir / 'helper_mod.py').read_text(encoding='utf-8'), 'VALUE = 42\n')
 
     def test_app_update_handlers_silent_on_auto_error_and_relaunch_on_patch(self):
         window = Mock(worker=None)

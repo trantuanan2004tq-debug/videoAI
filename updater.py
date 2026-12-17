@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
@@ -229,7 +230,8 @@ def apply_code_patch(
                 if member.is_dir():
                     continue
                 name = member.filename.replace('\\', '/')
-                if '/' in name or name not in allowed:
+                safe_module = bool(re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*\.py', name))
+                if '/' in name or (name not in allowed and not safe_module):
                     raise RuntimeError(f'Gói vá chứa tệp không hợp lệ: {member.filename}')
                 out_file = stage / name
                 with zf.open(member, 'r') as src, out_file.open('wb') as dst:
