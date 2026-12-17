@@ -14,11 +14,141 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 from typing import Callable
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
 VOICE = 'vi_VN-vais1000-medium'
 DATA = Path(os.getenv('LOCALAPPDATA', str(Path.home() / '.local' / 'share'))) / 'DoRaStudio'
+
+TRANSLATOR_PROVIDERS = ('gemini', 'openai', 'ollama', 'marian')
+TRANSLATOR_LABELS = {
+    'gemini': 'Gemini (Free)',
+    'openai': 'Groq / OpenAI',
+    'ollama': 'Ollama Local',
+    'marian': 'MarianMT (Cũ)',
+}
+TRANSLATION_STYLES = {
+    'movie': (
+        'Phim / Hoạt hình',
+        'Phong cách lồng tiếng phim/hoạt hình: lời thoại giàu cảm xúc, tự nhiên như diễn viên lồng tiếng Việt, '
+        'xưng hô nhất quán đúng vai vế nhân vật (ta/ngươi, huynh/muội, anh/em, cậu/tớ, ông/cháu...), '
+        'giữ chuẩn và nhất quán tên riêng/danh xưng Hán-Việt xuyên suốt video.',
+    ),
+    'tiktok': (
+        'Review / TikTok',
+        'Phong cách review phim / TikTok: ngắn gọn, cuốn hút, bắt tai, nhịp kể chuyện nhanh và tự nhiên '
+        'như người Việt thuyết minh, tránh câu văn dịch máy dài dòng.',
+    ),
+    'casual': (
+        'Đời thường',
+        'Phong cách giao tiếp đời thường Việt Nam: gần gũi, dễ hiểu, tự nhiên như nói chuyện hằng ngày, '
+        'không dùng từ Hán-Việt cứng nhắc khi không cần thiết.',
+    ),
+}
+PROVIDER_DEFAULTS = {
+    'gemini': {
+        'model': 'gemini-3.8-flash',
+        'base_url': '',
+        'api_key': '',
+    },
+    'openai': {
+        'model': 'qwen/qwen3.8-27b',
+        'base_url': 'https://api.groq.com/openai/v1',
+        'api_key': '',
+    },
+    'ollama': {
+        'model': 'qwen2.5:7b',
+        'base_url': 'http://localhost:11434',
+        'api_key': '',
+    },
+    'marian': {
+        'model': 'Helsinki-NLP/opus-mt-zh-vi',
+        'base_url': '',
+        'api_key': '',
+    },
+}
+GEMINI_FREE_FALLBACKS = (
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-4-hydrogen',
+    'gemini-2.5-flash',
+)
+LLM_BATCH_SIZE = 25
+
+
+def default_settings() -> dict:
+    return {
+        'output': str(Path.home() / 'DoRaStudio'),
+        'whisper': 'small',
+        'keep': True,
+        'burn': True,
+        'export_clean': False,
+        'music': 35.0,
+        'mask': 0,
+        'cookies': '',
+        'translator': 'gemini',
+        'translator_style': 'movie',
+        'providers': {k: dict(v) for k, v in PROVIDER_DEFAULTS.items()},
+    }
+
+
+def load_settings() -> dict:
+    """Load locally persisted user preferences and API keys from DATA/settings.json."""
+    cfg = default_settings()
+    path = DATA / 'settings.json'
+    if not path.is_file():
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict):
+            return cfg
+    except (OSError, ValueError):
+        return cfg
+    for key in ('output', 'whisper', 'cookies', 'translator', 'translator_style'):
+        if isinstance(raw.get(key), str):
+            cfg[key] = raw[key]
+    for key in ('keep', 'burn', 'export_clean'):
+        if isinstance(raw.get(key), bool):
+            cfg[key] = raw[key]
+    if isinstance(raw.get('music'), (int, float)) and 0 <= float(raw['music']) <= 100:
+        cfg['music'] = float(raw['music'])
+    if isinstance(raw.get('mask'), int) and 0 <= raw['mask'] <= 40:
+        cfg['mask'] = raw['mask']
+    if cfg['translator'] not in TRANSLATOR_PROVIDERS:
+        cfg['translator'] = 'gemini'
+    if cfg['translator_style'] not in TRANSLATION_STYLES:
+        cfg['translator_style'] = 'movie'
+    saved_providers = raw.get('providers')
+    if isinstance(saved_providers, dict):
+        for name, defaults in PROVIDER_DEFAULTS.items():
+            entry = saved_providers.get(name)
+            if isinstance(entry, dict):
+                merged = dict(defaults)
+                for field in ('model', 'base_url', 'api_key'):
+                    if isinstance(entry.get(field), str):
+                        merged[field] = entry[field]
+                cfg['providers'][name] = merged
+    return cfg
+
+
+def save_settings(data: dict) -> Path:
+    """Atomically save user preferences and API keys locally under DATA/settings.json."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    target = DATA / 'settings.json'
+    tmp = target.with_suffix('.json.tmp')
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp.write_text(payload, encoding='utf-8')
+    if sys.platform != 'win32':
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, target)
+    return target
+
 
 def python_cli():
     exe = Path(sys.executable)
@@ -48,6 +178,11 @@ class Config:
     music_volume: float = 0.35
     mask_percent: int = 0  # optional fixed bottom band, not OCR
     cookies_file: Path | None = None
+    translator: str = 'marian'
+    translator_model: str = ''
+    translator_base_url: str = ''
+    translator_style: str = 'movie'
+    translator_api_key: str = ''
 
 @dataclass
 class Segment:
@@ -452,6 +587,404 @@ def new_destination(output: Path) -> Path:
         ) from exc
 
 
+_THINK_RE = re.compile(r'<think>.*?</think>', re.DOTALL | re.IGNORECASE)
+_FENCE_RE = re.compile(r'```(?:json)?\s*(.*?)\s*```', re.DOTALL | re.IGNORECASE)
+
+
+def _strip_secret_env(env: dict[str, str]) -> dict[str, str]:
+    for key in ('OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'DORA_TRANSLATOR_API_KEY'):
+        env.pop(key, None)
+    return env
+
+
+def _build_translation_prompt(
+    batch: list[tuple[int, Segment]],
+    style: str,
+    prev_context: list[tuple[str, str]],
+    glossary: dict[str, str],
+    *,
+    strict_retry: bool = False,
+) -> tuple[str, str]:
+    _, style_guide = TRANSLATION_STYLES.get(style, TRANSLATION_STYLES['movie'])
+    system_prompt = (
+        'Bạn là biên dịch viên chuyên nghiệp dịch phụ đề và kịch bản lồng tiếng từ tiếng Trung sang tiếng Việt.\n'
+        f'{style_guide}\n'
+        'Quy tắc bắt buộc:\n'
+        '1. Dịch theo NGỮ CẢNH XUYÊN SUỐT cả đoạn hội thoại và phần trước đó, tuyệt đối không dịch máy từng từ.\n'
+        '2. Giữ nhất quán tên riêng, địa danh, thuật ngữ và cách xưng hô giữa các nhân vật theo bảng glossary và ngữ cảnh trước.\n'
+        '3. Căn độ dài câu tiếng Việt gọn gàng theo thời lượng "sec" (giây) và gợi ý "max_words" (số âm tiết tối đa) '
+        'để giọng đọc AI lồng tiếng tự nhiên, không bị đọc dồn quá nhanh.\n'
+        '4. Giữ nguyên đủ mọi "id" trong danh sách đầu vào, không gộp câu, không bỏ sót, không đổi thứ tự.\n'
+        '5. Chỉ trả về tiếng Việt tự nhiên để đọc thành tiếng (không để sót chữ Hán, không ghi chú giải thích trong ngoặc).\n'
+        '6. Chỉ xuất DUY NHẤT một đối tượng JSON hợp lệ theo định dạng:\n'
+        '{"items": [{"id": 1, "vi": "Lời dịch tiếng Việt"}], "glossary": {"Tên gốc": "Tên Việt"}}'
+    )
+    if strict_retry:
+        system_prompt += (
+            '\nQUAN TRỌNG: Lần trước thiếu ID hoặc sai định dạng JSON. '
+            'Hãy trả về ĐÚNG JSON thuần túy (không markdown, không văn bản thừa) với ĐẦY ĐỦ tất cả ID được yêu cầu.'
+        )
+
+    payload: dict = {}
+    if glossary:
+        payload['glossary'] = dict(list(glossary.items())[-40:])
+    if prev_context:
+        payload['previous_lines'] = [{'zh': zh, 'vi': vi} for zh, vi in prev_context[-6:]]
+    payload['segments'] = [
+        {
+            'id': seg_id,
+            'sec': round(max(0.2, seg.end - seg.start), 2),
+            'max_words': max(3, min(42, round(max(0.2, seg.end - seg.start) * 3.8))),
+            'zh': seg.zh,
+        }
+        for seg_id, seg in batch
+    ]
+    user_prompt = (
+        'Dịch danh sách câu tiếng Trung sau sang tiếng Việt theo đúng ngữ cảnh và trả về JSON:\n'
+        + json.dumps(payload, ensure_ascii=False)
+    )
+    return system_prompt, user_prompt
+
+
+def _extract_json_text(raw: str) -> str:
+    text = _THINK_RE.sub('', raw or '').strip()
+    if '<think>' in text.lower():
+        idx = text.lower().find('<think>')
+        tail_brace = text.find('{', idx)
+        text = text[tail_brace:].strip() if tail_brace >= 0 else text[:idx].strip()
+    fence = _FENCE_RE.search(text)
+    if fence:
+        text = fence.group(1).strip()
+    return text
+
+
+def _parse_translation_json(raw: str) -> tuple[dict[int, str], dict[str, str]]:
+    text = _extract_json_text(raw)
+    data = None
+    for candidate in (text,):
+        try:
+            data = json.loads(candidate)
+            break
+        except ValueError:
+            pass
+    if data is None:
+        start_obj, end_obj = text.find('{'), text.rfind('}')
+        start_arr, end_arr = text.find('['), text.rfind(']')
+        candidates = []
+        if 0 <= start_obj < end_obj:
+            candidates.append(text[start_obj:end_obj + 1])
+        if 0 <= start_arr < end_arr:
+            candidates.append(text[start_arr:end_arr + 1])
+        for candidate in candidates:
+            try:
+                data = json.loads(candidate)
+                break
+            except ValueError:
+                continue
+    if data is None:
+        raise ValueError('Phản hồi AI không phải JSON hợp lệ.')
+
+    items_raw = None
+    glossary_raw = {}
+    if isinstance(data, dict):
+        if isinstance(data.get('items'), list):
+            items_raw = data['items']
+        elif isinstance(data.get('translations'), list):
+            items_raw = data['translations']
+        if isinstance(data.get('glossary'), dict):
+            glossary_raw = data['glossary']
+        if items_raw is None:
+            # Handle flat {"1": "Xin chào", ...} fallback
+            flat: dict[int, str] = {}
+            for k, v in data.items():
+                if isinstance(k, str) and k.isdigit() and isinstance(v, str):
+                    flat[int(k)] = re.sub(r'\s+', ' ', v).strip()
+            if flat:
+                return flat, {}
+    elif isinstance(data, list):
+        items_raw = data
+
+    if not isinstance(items_raw, list):
+        raise ValueError('JSON phản hồi thiếu danh sách "items".')
+
+    mapped: dict[int, str] = {}
+    for entry in items_raw:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get('id')
+        raw_vi = entry.get('vi') if 'vi' in entry else entry.get('text')
+        if raw_id is None or not isinstance(raw_vi, str):
+            continue
+        try:
+            seg_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        mapped[seg_id] = re.sub(r'\s+', ' ', raw_vi).strip()
+
+    glossary: dict[str, str] = {}
+    for k, v in glossary_raw.items():
+        if isinstance(k, str) and isinstance(v, str):
+            ck, cv = k.strip(), re.sub(r'\s+', ' ', v).strip()
+            if ck and cv and len(ck) <= 40 and len(cv) <= 60:
+                glossary[ck] = cv
+    return mapped, glossary
+
+
+def _extract_http_error_detail(exc: HTTPError) -> str:
+    try:
+        body = exc.read().decode('utf-8', errors='replace')
+    except Exception:
+        return ''
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            err = parsed.get('error')
+            if isinstance(err, dict) and isinstance(err.get('message'), str):
+                return err['message'].strip()
+            if isinstance(err, str):
+                return err.strip()
+            if isinstance(parsed.get('message'), str):
+                return parsed['message'].strip()
+    except ValueError:
+        pass
+    return body.strip()[:300]
+
+
+class _HttpStatusError(RuntimeError):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _http_post_json(
+    url: str,
+    payload: dict,
+    headers: dict[str, str],
+    stop: Event,
+    *,
+    timeout: int = 90,
+    max_retries: int = 3,
+    log: Callable[[str], None] | None = None,
+) -> dict:
+    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    req_headers = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Accept': 'application/json',
+        'User-Agent': 'DoRaStudio/2.0',
+        **headers,
+    }
+    for attempt in range(max_retries + 1):
+        if stop.is_set():
+            raise Cancelled('Đã yêu cầu dừng.')
+        req = Request(url, data=body, headers=req_headers, method='POST')
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode('utf-8', errors='replace')
+            return json.loads(raw)
+        except HTTPError as exc:
+            code = exc.code
+            detail = _extract_http_error_detail(exc)
+            if code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                retry_after = exc.headers.get('Retry-After') if exc.headers else None
+                try:
+                    delay = max(1.0, min(45.0, float(retry_after))) if retry_after else float(min(30, 3 * (2 ** attempt)))
+                except ValueError:
+                    delay = float(min(30, 3 * (2 ** attempt)))
+                if log:
+                    log(f'AI dịch tạm bận (HTTP {code}), tự thử lại sau {int(delay)}s…')
+                if stop.wait(delay):
+                    raise Cancelled('Đã yêu cầu dừng.')
+                continue
+            if code in (401, 403):
+                raise _HttpStatusError(
+                    code,
+                    f'API key không hợp lệ hoặc bị từ chối quyền truy cập (HTTP {code}). '
+                    f'Kiểm tra lại API key. {detail}'.strip(),
+                ) from exc
+            if code == 429:
+                raise _HttpStatusError(
+                    code,
+                    f'Đã chạm giới hạn lượt gọi miễn phí (HTTP 429). Đợi ~1 phút rồi thử lại hoặc đổi sang Groq / Ollama. {detail}'.strip(),
+                ) from exc
+            raise _HttpStatusError(code, f'Lỗi HTTP {code}: {detail or exc.reason}') from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            if attempt < max_retries:
+                delay = float(2 * (attempt + 1))
+                if log:
+                    log(f'Lỗi mạng tạm thời ({exc}), thử lại sau {int(delay)}s…')
+                if stop.wait(delay):
+                    raise Cancelled('Đã yêu cầu dừng.')
+                continue
+            raise RuntimeError(f'Không kết nối được máy chủ dịch AI: {exc}') from exc
+        except ValueError as exc:
+            raise RuntimeError(f'Máy chủ dịch AI trả về dữ liệu không phải JSON: {exc}') from exc
+    raise RuntimeError('Không nhận được phản hồi từ máy chủ dịch AI.')
+
+
+def _call_gemini(
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    api_key: str,
+    stop: Event,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    key = api_key.strip()
+    if not key:
+        raise RuntimeError('Chưa nhập Gemini API Key. Lấy key miễn phí tại aistudio.google.com/apikey rồi dán vào ứng dụng.')
+    requested = (model or PROVIDER_DEFAULTS['gemini']['model']).strip()
+    candidates = [requested] + [m for m in GEMINI_FREE_FALLBACKS if m != requested]
+    last_404: Exception | None = None
+    for idx, candidate in enumerate(candidates):
+        url = f'https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent'
+        payload = {
+            'systemInstruction': {'parts': [{'text': system_prompt}]},
+            'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
+            'generationConfig': {
+                'temperature': 0.25,
+                'responseMimeType': 'application/json',
+            },
+        }
+        try:
+            data = _http_post_json(url, payload, {'x-goog-api-key': key}, stop, log=log)
+        except _HttpStatusError as exc:
+            if exc.code == 404 and idx + 1 < len(candidates):
+                last_404 = exc
+                if log:
+                    log(f'Gemini model "{candidate}" chưa khả dụng trên tài khoản này, chuyển sang model miễn phí "{candidates[idx + 1]}"…')
+                continue
+            raise RuntimeError(f'Gemini API: {exc}') from exc
+        cands = data.get('candidates') or []
+        parts = (((cands[0] if cands else {}) or {}).get('content') or {}).get('parts') or []
+        text = ''.join(p.get('text', '') for p in parts if isinstance(p, dict)).strip()
+        if not text:
+            block = ((data.get('promptFeedback') or {}).get('blockReason') or '')
+            raise RuntimeError(f'Gemini không trả về nội dung dịch{f" ({block})" if block else ""}.')
+        return text, candidate
+    raise RuntimeError(f'Gemini API: không tìm thấy model miễn phí khả dụng ({last_404}).')
+
+
+def _openai_chat_url(base_url: str) -> str:
+    cleaned = (base_url or PROVIDER_DEFAULTS['openai']['base_url']).strip().rstrip('/')
+    if not cleaned:
+        cleaned = PROVIDER_DEFAULTS['openai']['base_url']
+    if cleaned.endswith('/chat/completions'):
+        return cleaned
+    return f'{cleaned}/chat/completions'
+
+
+def _call_openai_compat(
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    stop: Event,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    key = api_key.strip()
+    if not key:
+        raise RuntimeError('Chưa nhập API Key cho Groq / OpenAI-compatible. Lấy key miễn phí tại console.groq.com hoặc openrouter.ai.')
+    chosen_model = (model or PROVIDER_DEFAULTS['openai']['model']).strip()
+    url = _openai_chat_url(base_url)
+    headers = {'Authorization': f'Bearer {key}'}
+    if 'openrouter.ai' in url.lower():
+        headers['HTTP-Referer'] = 'https://github.com/trantuanan2004tq-debug/videoAI'
+        headers['X-Title'] = 'DoRa Studio'
+    payload = {
+        'model': chosen_model,
+        'temperature': 0.25,
+        'messages': [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': user_prompt},
+        ],
+    }
+    try:
+        data = _http_post_json(url, payload, headers, stop, log=log)
+    except _HttpStatusError as exc:
+        raise RuntimeError(f'OpenAI/Groq API: {exc}') from exc
+    choices = data.get('choices') or []
+    message = ((choices[0] if choices else {}) or {}).get('message') or {}
+    content = message.get('content')
+    if isinstance(content, list):
+        content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
+    text = (content or '').strip()
+    if not text:
+        raise RuntimeError('API tương thích OpenAI không trả về nội dung dịch.')
+    return text, chosen_model
+
+
+def _call_ollama(
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    base_url: str,
+    stop: Event,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, str]:
+    chosen_model = (model or PROVIDER_DEFAULTS['ollama']['model']).strip()
+    root_url = (base_url or PROVIDER_DEFAULTS['ollama']['base_url']).strip().rstrip('/')
+    if not root_url:
+        root_url = PROVIDER_DEFAULTS['ollama']['base_url']
+    url = root_url if root_url.endswith('/api/chat') else f'{root_url}/api/chat'
+    payload = {
+        'model': chosen_model,
+        'stream': False,
+        'format': 'json',
+        'options': {'temperature': 0.25},
+        'messages': [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': user_prompt},
+        ],
+    }
+    try:
+        data = _http_post_json(url, payload, {}, stop, timeout=180, max_retries=1, log=log)
+    except _HttpStatusError as exc:
+        if exc.code == 404:
+            raise RuntimeError(
+                f'Ollama chưa có model "{chosen_model}". Mở Terminal/CMD và chạy: ollama pull {chosen_model}'
+            ) from exc
+        raise RuntimeError(f'Ollama: {exc}') from exc
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f'Không kết nối được Ollama tại {root_url}. Hãy mở ứng dụng Ollama và chạy "ollama pull {chosen_model}". Chi tiết: {exc}'
+        ) from exc
+    text = ((data.get('message') or {}).get('content') or '').strip()
+    if not text:
+        raise RuntimeError('Ollama không trả về nội dung dịch.')
+    return text, chosen_model
+
+
+def test_translator_connection(
+    provider: str,
+    *,
+    model: str = '',
+    base_url: str = '',
+    api_key: str = '',
+    style: str = 'movie',
+) -> str:
+    """Verify translator connectivity with a tiny 1-line sample and return a user-friendly status."""
+    if provider == 'marian':
+        folder = _marian_model_dir(model or PROVIDER_DEFAULTS['marian']['model'], lambda _: None)
+        return f'MarianMT offline sẵn sàng tại:\n{folder}'
+    sample = [(1, Segment(0.0, 2.2, '你好，今天天气真好！'))]
+    sys_p, usr_p = _build_translation_prompt(sample, style, [], {})
+    stop = Event()
+    if provider == 'gemini':
+        raw, used_model = _call_gemini(sys_p, usr_p, model, api_key, stop)
+    elif provider == 'openai':
+        raw, used_model = _call_openai_compat(sys_p, usr_p, model, base_url, api_key, stop)
+    elif provider == 'ollama':
+        raw, used_model = _call_ollama(sys_p, usr_p, model, base_url, stop)
+    else:
+        raise ValueError(f'Bộ dịch không hợp lệ: {provider}')
+    mapped, _ = _parse_translation_json(raw)
+    translated = mapped.get(1, '').strip()
+    if not translated:
+        raise RuntimeError('Kết nối được nhưng AI không trả về câu dịch mẫu hợp lệ.')
+    return f'Kết nối thành công ({used_model})!\nDịch thử: "你好，今天天气真好！" → "{translated}"'
+
+
 class Pipeline:
     def __init__(self, config: Config, log: Callable[[str], None], progress: Callable[[float], None],
                  stop: Event, *, stage: Callable[[str], None] | None = None):
@@ -461,8 +994,7 @@ class Pipeline:
         self.ffmpeg = tool('ffmpeg')
         self.ffprobe = tool('ffprobe')
         self.work = self.dest = None
-        self.env = dict(os.environ)
-        self.env.pop('OPENAI_API_KEY', None)  # do not pass API credentials to subprocesses
+        self.env = _strip_secret_env(dict(os.environ))  # do not pass API credentials to subprocesses
         self.env['PATH'] = str(Path(self.ffmpeg).parent) + os.pathsep + self.env.get('PATH', '')
         self.env['PYTHONIOENCODING'] = 'utf-8'
         self.env['PYTHONUTF8'] = '1'
@@ -582,6 +1114,111 @@ class Pipeline:
         return rows
 
     def translate(self, rows: list[Segment]):
+        provider = (self.cfg.translator or 'marian').strip().lower()
+        if provider in ('gemini', 'openai', 'ollama'):
+            self._translate_llm(rows, provider)
+            return
+        if provider != 'marian':
+            raise RuntimeError(f'Bộ dịch không được hỗ trợ: {provider}')
+        self._translate_marian(rows)
+
+    def _translate_llm(self, rows: list[Segment], provider: str):
+        label = TRANSLATOR_LABELS.get(provider, provider)
+        style_key = self.cfg.translator_style if self.cfg.translator_style in TRANSLATION_STYLES else 'movie'
+        style_name = TRANSLATION_STYLES[style_key][0]
+        active_model = (self.cfg.translator_model or PROVIDER_DEFAULTS[provider]['model']).strip()
+        base_url = (self.cfg.translator_base_url or PROVIDER_DEFAULTS[provider]['base_url']).strip()
+        api_key = (self.cfg.translator_api_key or '').strip()
+
+        self.stage(f'{label} · Chuẩn bị dịch ngữ cảnh ({style_name})')
+        self.log(f'Bộ dịch AI: {label} ({active_model}) · Phong cách: {style_name}.')
+
+        def invoke_llm(sys_p: str, usr_p: str) -> str:
+            nonlocal active_model
+            if provider == 'gemini':
+                raw, used = _call_gemini(sys_p, usr_p, active_model, api_key, self.stop, self.log)
+            elif provider == 'openai':
+                raw, used = _call_openai_compat(sys_p, usr_p, active_model, base_url, api_key, self.stop, self.log)
+            else:
+                raw, used = _call_ollama(sys_p, usr_p, active_model, base_url, self.stop, self.log)
+            active_model = used
+            return raw
+
+        glossary: dict[str, str] = {}
+        prev_context: list[tuple[str, str]] = []
+
+        def translate_chunk(
+            chunk: list[tuple[int, Segment]],
+            *,
+            depth: int = 0,
+        ) -> dict[int, str]:
+            expected_ids = [seg_id for seg_id, _ in chunk]
+            collected: dict[int, str] = {}
+            for retry in range(2):
+                self.check()
+                pending = [(seg_id, seg) for seg_id, seg in chunk if seg_id not in collected]
+                if not pending:
+                    break
+                sys_p, usr_p = _build_translation_prompt(
+                    pending, style_key, prev_context, glossary, strict_retry=(retry > 0),
+                )
+                raw = invoke_llm(sys_p, usr_p)
+                try:
+                    parsed, new_gloss = _parse_translation_json(raw)
+                except ValueError as exc:
+                    if retry == 0:
+                        self.log(f'{label}: JSON phản hồi chưa chuẩn ({exc}), thử yêu cầu lại…')
+                        continue
+                    if depth < 2 and len(pending) > 1:
+                        break
+                    raise RuntimeError(f'{label}: Không đọc được bản dịch JSON hợp lệ ({exc}).') from exc
+                for k, v in new_gloss.items():
+                    if k not in glossary:
+                        glossary[k] = v
+                for seg_id in expected_ids:
+                    if seg_id in parsed:
+                        collected[seg_id] = parsed[seg_id]
+                if len(collected) == len(expected_ids):
+                    return collected
+                if retry == 0:
+                    self.log(f'{label}: còn thiếu {len(expected_ids) - len(collected)}/{len(expected_ids)} câu, tự dịch bù…')
+
+            missing = [(seg_id, seg) for seg_id, seg in chunk if seg_id not in collected]
+            if missing:
+                if depth < 2 and len(missing) > 1:
+                    mid = len(missing) // 2
+                    collected.update(translate_chunk(missing[:mid], depth=depth + 1))
+                    collected.update(translate_chunk(missing[mid:], depth=depth + 1))
+                else:
+                    raise RuntimeError(
+                        f'{label}: Bản dịch thiếu {len(missing)} đoạn ({[i for i, _ in missing[:5]]}). '
+                        'Thử đổi model hoặc chạy lại.'
+                    )
+            return collected
+
+        empty_count = 0
+        total = len(rows)
+        for offset in range(0, total, LLM_BATCH_SIZE):
+            self.check()
+            batch_rows = rows[offset:offset + LLM_BATCH_SIZE]
+            indexed = [(offset + i + 1, seg) for i, seg in enumerate(batch_rows)]
+            self.stage(f'{label} · Dịch ngữ cảnh đoạn {offset + 1}–{offset + len(batch_rows)}/{total}')
+            translated_map = translate_chunk(indexed)
+            for seg_id, seg in indexed:
+                cleaned = translated_map.get(seg_id, '').strip()
+                if not cleaned:
+                    empty_count += 1
+                    self.log(f'Cảnh báo đoạn {seg_id}: bản dịch rỗng ("{seg.zh[:40]}"), sẽ bỏ qua giọng đọc đoạn này.')
+                else:
+                    prev_context.append((seg.zh, cleaned))
+                seg.vi = cleaned
+            prev_context = prev_context[-6:]
+            self.progress(40 + 15 * (offset + len(batch_rows)) / max(1, total))
+            self.log(f'{label} ({active_model}): đã dịch {offset + len(batch_rows)}/{total} đoạn.')
+        if rows and empty_count == len(rows):
+            raise RuntimeError(f'{label}: Tất cả bản dịch đều rỗng; kiểm tra model dịch.')
+
+    def _translate_marian(self, rows: list[Segment]):
         self.stage('MarianMT · Nạp thư viện dịch')
         try:
             import torch

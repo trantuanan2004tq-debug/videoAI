@@ -525,4 +525,137 @@ class RenderSmoke(unittest.TestCase):
             self.assertFalse((dest/'_work').exists())
             self.assertEqual(json.loads((dest/'transcript.json').read_text(encoding='utf-8'))[0]['vi'],'Xin chào')
 
+
+class AiTranslatorTests(unittest.TestCase):
+    def test_settings_roundtrip_and_corrupt_fallback(self):
+        import pipeline as pl
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pl, 'DATA', Path(tmp)):
+            defaults = pl.load_settings()
+            self.assertEqual(defaults['translator'], 'gemini')
+            self.assertEqual(defaults['translator_style'], 'movie')
+            defaults['translator'] = 'openai'
+            defaults['translator_style'] = 'tiktok'
+            defaults['providers']['gemini']['api_key'] = 'secret-gem-123'
+            defaults['providers']['openai']['api_key'] = 'secret-groq-456'
+            pl.save_settings(defaults)
+            loaded = pl.load_settings()
+            self.assertEqual(loaded['translator'], 'openai')
+            self.assertEqual(loaded['translator_style'], 'tiktok')
+            self.assertEqual(loaded['providers']['gemini']['api_key'], 'secret-gem-123')
+            self.assertEqual(loaded['providers']['openai']['api_key'], 'secret-groq-456')
+            (Path(tmp) / 'settings.json').write_text('{broken json', encoding='utf-8')
+            recovered = pl.load_settings()
+            self.assertEqual(recovered['translator'], 'gemini')
+
+    def test_build_prompt_includes_style_duration_context_and_glossary(self):
+        import pipeline as pl
+        batch = [(3, Segment(4.0, 6.5, '哪吒快跑！'))]
+        sys_p, usr_p = pl._build_translation_prompt(
+            batch, 'movie', [('师父救命', 'Sư phụ cứu con')], {'哪吒': 'Na Tra'},
+        )
+        self.assertIn('phim/hoạt hình', sys_p)
+        self.assertIn('max_words', usr_p)
+        self.assertIn('"sec": 2.5', usr_p)
+        self.assertIn('"哪吒": "Na Tra"', usr_p)
+        self.assertIn('Sư phụ cứu con', usr_p)
+
+    def test_parse_translation_json_handles_think_tags_fences_and_glossary(self):
+        import pipeline as pl
+        raw = (
+            '<think>Analyzing pronouns and timing...</think>\n'
+            '```json\n'
+            '{"items": [{"id": 1, "vi": "  Na Tra, chạy mau!  "}, {"id": 2, "vi": "Sư phụ đợi con!"}], '
+            '"glossary": {"哪吒": "Na Tra"}}\n'
+            '```'
+        )
+        mapped, glossary = pl._parse_translation_json(raw)
+        self.assertEqual(mapped, {1: 'Na Tra, chạy mau!', 2: 'Sư phụ đợi con!'})
+        self.assertEqual(glossary, {'哪吒': 'Na Tra'})
+
+    def test_llm_translate_carries_glossary_and_context_across_batches(self):
+        import pipeline as pl
+        seen_prompts = []
+
+        def fake_gemini(sys_p, usr_p, model, api_key, stop, log=None):
+            seen_prompts.append(usr_p)
+            self.assertEqual(api_key, 'test-key')
+            if len(seen_prompts) == 1:
+                return json.dumps({
+                    'items': [{'id': 1, 'vi': 'Na Tra tới rồi!'}, {'id': 2, 'vi': 'Sư phụ cẩn thận!'}],
+                    'glossary': {'哪吒': 'Na Tra', '师父': 'Sư phụ'},
+                }, ensure_ascii=False), 'gemini-3.8-flash'
+            return json.dumps({
+                'items': [{'id': 3, 'vi': 'Na Tra không sợ đâu!'}],
+                'glossary': {},
+            }, ensure_ascii=False), 'gemini-3.8-flash'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'), \
+                patch.object(pl, 'LLM_BATCH_SIZE', 2), \
+                patch.object(pl, '_call_gemini', side_effect=fake_gemini):
+            cfg = Config(
+                'src.mp4', Path(tmp),
+                translator='gemini', translator_model='gemini-3.8-flash',
+                translator_style='movie', translator_api_key='test-key',
+            )
+            pipe = Pipeline(cfg, Mock(), Mock(), Event())
+            rows = [
+                Segment(0.0, 2.0, '哪吒来了！'),
+                Segment(2.0, 4.0, '师父小心！'),
+                Segment(4.0, 6.0, '哪吒不怕！'),
+            ]
+            pipe.translate(rows)
+            self.assertEqual([r.vi for r in rows], ['Na Tra tới rồi!', 'Sư phụ cẩn thận!', 'Na Tra không sợ đâu!'])
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertIn('"哪吒": "Na Tra"', seen_prompts[1])
+            self.assertIn('Sư phụ cẩn thận!', seen_prompts[1])
+
+    def test_gemini_404_falls_back_to_next_free_model(self):
+        import pipeline as pl
+        calls = []
+
+        def fake_post(url, payload, headers, stop, **kw):
+            calls.append((url, headers))
+            self.assertEqual(headers.get('x-goog-api-key'), 'gem-key')
+            self.assertNotIn('gem-key', url)
+            if 'gemini-3.8-flash' in url:
+                raise pl._HttpStatusError(404, 'Not found')
+            return {
+                'candidates': [{'content': {'parts': [{'text': '{"items":[{"id":1,"vi":"Xin chào"}]}'}]}}]
+            }
+
+        with patch.object(pl, '_http_post_json', side_effect=fake_post):
+            text, used = pl._call_gemini('sys', 'usr', 'gemini-3.8-flash', 'gem-key', Event())
+        self.assertEqual(used, 'gemini-3.5-flash-lite')
+        self.assertIn('Xin chào', text)
+        self.assertEqual(len(calls), 2)
+
+    def test_openai_compat_and_ollama_clients_and_secret_stripping(self):
+        import pipeline as pl
+        with patch.object(pl, '_http_post_json', return_value={
+            'choices': [{'message': {'content': '<think>ok</think>{"items":[{"id":1,"vi":"Chào bạn"}]}'}}]
+        }) as post_mock:
+            out = pl.test_translator_connection(
+                'openai', model='qwen/qwen3.8-27b', base_url='https://api.groq.com/openai/v1', api_key='gsk_test',
+            )
+            self.assertIn('Chào bạn', out)
+            self.assertTrue(post_mock.call_args.args[0].endswith('/chat/completions'))
+            self.assertEqual(post_mock.call_args.args[2]['Authorization'], 'Bearer gsk_test')
+
+        with patch.object(pl, '_http_post_json', return_value={
+            'message': {'content': '{"items":[{"id":1,"vi":"Chào buổi sáng"}]}'}
+        }) as post_mock:
+            out = pl.test_translator_connection('ollama', model='qwen2.5:7b', base_url='http://localhost:11434')
+            self.assertIn('Chào buổi sáng', out)
+            self.assertTrue(post_mock.call_args.args[0].endswith('/api/chat'))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict('os.environ', {'DORA_TRANSLATOR_API_KEY': 'secret', 'GEMINI_API_KEY': 'secret2'}), \
+                patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+            pipe = Pipeline(Config('src.mp4', Path(tmp), translator_api_key='secret'), Mock(), Mock(), Event())
+            self.assertNotIn('DORA_TRANSLATOR_API_KEY', pipe.env)
+            self.assertNotIn('GEMINI_API_KEY', pipe.env)
+            self.assertNotIn('OPENAI_API_KEY', pipe.env)
+
+
 if __name__=='__main__': unittest.main()
