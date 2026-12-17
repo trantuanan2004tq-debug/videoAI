@@ -33,11 +33,14 @@ Write-Host '[2/5] Installing CPU AI libraries'
 Run $Runtime @('-m','pip','install','torch==2.6.0','torchaudio==2.6.0','--index-url','https://download.pytorch.org/whl/cpu')
 Run $Runtime @('-m','pip','install','-r',"$Root\requirements.txt")
 Run $Runtime @('-m','pip','check')
-Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,demucs,yt_dlp,voices; print(torch.__version__,voices._piper().PiperVoice)')
+Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,demucs,yt_dlp; print(torch.__version__)')
 # Record resolved dependencies for debugging/attribution.
 & $Runtime -m pip freeze | Set-Content -Encoding UTF8 "$Stage\dependencies.lock.txt"
 if ($LASTEXITCODE -ne 0) { throw 'pip freeze failed' }
-Copy-Item "$Root\app.py","$Root\pipeline.py","$Root\supervisor.py","$Root\voices.py" -Destination "$Stage\app"
+Copy-Item "$Root\app.py","$Root\pipeline.py","$Root\supervisor.py","$Root\voices.py","$Root\updater.py","$Root\version.py" -Destination "$Stage\app"
+& $Runtime -c "import sys; sys.path.insert(0, r'$Root'); import version; print(version.RUNTIME_VERSION)" | Set-Content -Encoding ASCII "$Stage\runtime_version.txt"
+if ($LASTEXITCODE -ne 0) { throw 'Failed to write runtime_version.txt' }
+Run $Runtime @('-c',"import sys; sys.path.insert(0, r'$Stage\app'); import app, voices; print(voices._piper().PiperVoice)")
 Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md" -Destination $Stage
 Write-Host '[3/5] Bundling FFmpeg (with libass)'
 $FFZip = Join-Path $Cache 'ffmpeg-release-essentials.zip'
@@ -55,6 +58,19 @@ Get-ChildItem $FF.Directory.Parent.FullName -File | Where-Object { $_.Name -matc
 Run "$Stage\tools\bin\ffmpeg.exe" @('-version')
 $filters = & "$Stage\tools\bin\ffmpeg.exe" -hide_banner -filters 2>&1 | Out-String
 if ($filters -notmatch '\bsubtitles\b') { throw 'FFmpeg build lacks subtitles filter (libass)' }
+Write-Host '[3/5] Bundling Deno JS runtime for yt-dlp'
+$DenoZip = Join-Path $Cache 'deno-x86_64-pc-windows-msvc.zip'
+if (-not (Test-Path $DenoZip)) {
+    Invoke-WebRequest -Uri 'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip' -OutFile "$DenoZip.part"
+    Move-Item "$DenoZip.part" $DenoZip -Force
+}
+$DenoExtract = Join-Path $Cache 'deno'
+if (Test-Path $DenoExtract) { Remove-Item -Recurse -Force $DenoExtract }
+Expand-Archive -Path $DenoZip -DestinationPath $DenoExtract
+$Deno = Get-ChildItem $DenoExtract -Recurse -Filter deno.exe | Select-Object -First 1
+if (-not $Deno) { throw 'deno.exe missing in downloaded archive' }
+Copy-Item $Deno.FullName -Destination "$Stage\tools\bin\deno.exe"
+Run "$Stage\tools\bin\deno.exe" @('--version')
 Write-Host '[4/5] Building EXE launcher'
 if (-not (Test-Path "$Builder\Scripts\python.exe")) { Run $Python @('-m','venv',$Builder) }
 $BuildPython="$Builder\Scripts\python.exe"

@@ -6,6 +6,8 @@ on:
       - app.py
       - pipeline.py
       - supervisor.py
+      - updater.py
+      - version.py
       - launcher.py
       - requirements.txt
       - 'tests/**'

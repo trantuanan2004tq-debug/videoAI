@@ -174,6 +174,9 @@ class PreviewTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('DORA_TEST_TK') == '1', 'Needs a Tk desktop')
 class VoiceWindowTests(unittest.TestCase):
     def setUp(self):
+        checker = patch('app.check_for_update', return_value=None)
+        checker.start()
+        self.addCleanup(checker.stop)
         self.ui = App()
         self.ui.withdraw()
         self.ui.update_idletasks()
@@ -190,6 +193,7 @@ class VoiceWindowTests(unittest.TestCase):
         self.assertTrue(ui.speaker_menu.instate(['readonly']))
         ui.speaker_menu.current(64)
         self.assertEqual(ui.speaker_menu.get(), '65')
+        ui._clear_placeholder()
         ui.sources.insert('end', 'first.mp4\nsecond.mp4')
         with patch('app.tool'):
             sources, opts = ui._video_options()
@@ -201,6 +205,68 @@ class VoiceWindowTests(unittest.TestCase):
         self.assertEqual(ui._voice_options(), dict(voice='vi_VN-25hours_single-low', speaker_id=0))
         self.assertTrue(ui.speaker_menu.instate(['disabled']))
 
+    def test_small_window_keeps_voice_picker_and_stop_reachable(self):
+        ui = self.ui
+        ui.geometry('920x660+0+0')
+        ui.deiconify()
+        ui.update()
+        ui.voice_menu.current(2)
+        ui._voice_changed()
+        ui.update_idletasks()
+        for control in (ui.voice_menu, ui.speaker_menu, ui.listen_btn, ui.startbtn, ui.stopbtn):
+            self.assertTrue(control.winfo_ismapped(), control)
+            self.assertGreater(control.winfo_width(), 35)
+            self.assertLessEqual(control.winfo_rootx() + control.winfo_width(),
+                                 ui.winfo_rootx() + ui.winfo_width())
+            self.assertLessEqual(control.winfo_rooty() + control.winfo_height(),
+                                 ui.winfo_rooty() + ui.winfo_height())
+        canvas = ui.settings_canvas
+        self.assertLessEqual(ui.listen_btn.winfo_rooty() + ui.listen_btn.winfo_height(),
+                             canvas.winfo_rooty() + canvas.winfo_height())
+        start_y = ui.startbtn.winfo_rooty()
+        ui.speaker_menu.current(64)
+        ui.speaker_menu.event_generate('<MouseWheel>', delta=-120)
+        ui.update_idletasks()
+        self.assertEqual(ui.speaker_menu.current(), 64)
+        self.assertGreater(canvas.yview()[0], 0)
+        self.assertEqual(ui.startbtn.winfo_rooty(), start_y)
+
+    def test_cancel_blocks_late_update_prompt_until_ui_consumes_done(self):
+        ui = self.ui
+        def wait_for_cancel():
+            if ui.stop.wait(2):
+                raise Cancelled()
+        with patch('app.VideoJob') as job, patch('app.messagebox.askyesno') as prompt:
+            job.return_value.preview_voice.side_effect = wait_for_cancel
+            ui.listen_btn.invoke()
+            ui.cancel()
+            ui.worker.join(timeout=3)
+            self.assertFalse(ui.worker.is_alive())
+            ui._on_update_checked(True, Mock(), None)
+            ui.start(preview=True)
+            job.return_value.preview_voice.assert_called_once()
+            self.assertEqual(ui.updatebtn._state, 'disabled')
+            ui.events.put(('update_checked', (True, Mock(), None)))
+            ui.after(250, ui.quit)
+            ui.mainloop()
+            prompt.assert_not_called()
+            self.assertIn('Đã dừng', ui.status.get())
+            self.assertEqual(ui.updatebtn._state, 'normal')
+            self.assertTrue(ui.listen_btn.instate(['!disabled']))
+            self.assertTrue(ui.speaker_menu.instate(['disabled']))
+
+    def test_thread_failure_unlocks_controls_for_retry(self):
+        ui = self.ui
+        with patch('app.threading.Thread') as thread, patch('app.messagebox.showerror') as show:
+            thread.return_value.start.side_effect = RuntimeError('thread limit')
+            ui.listen_btn.invoke()
+            show.assert_called_once()
+            self.assertFalse(ui._busy)
+            self.assertTrue(ui.listen_btn.instate(['!disabled']))
+            self.assertTrue(ui.voice_menu.instate(['readonly']))
+            self.assertEqual(ui.updatebtn._state, 'normal')
+            self.assertEqual(ui.startbtn._state, 'normal')
+
     def test_listen_without_source_preserves_last_video_and_reenables_controls(self):
         ui = self.ui
         ui.last = Path('previous')
@@ -210,13 +276,13 @@ class VoiceWindowTests(unittest.TestCase):
         ui.speaker_menu.current(6)
         with patch('app.VideoJob') as job, patch('app.tool') as tool:
             ui.listen_btn.invoke()
-            self.assertTrue(ui.startbtn.instate(['disabled']))
+            self.assertEqual(ui.startbtn._state, 'disabled')
             self.assertTrue(ui.voice_menu.instate(['disabled']))
             ui.worker.join(timeout=3)
             self.assertFalse(ui.worker.is_alive())
             ui.after(250, ui.quit)
             ui.mainloop()
-            self.assertTrue(ui.startbtn.instate(['!disabled']))
+            self.assertEqual(ui.startbtn._state, 'normal')
             self.assertTrue(ui.listen_btn.instate(['!disabled']))
             self.assertTrue(ui.speaker_menu.instate(['readonly']))
             self.assertEqual(ui.last, Path('previous'))

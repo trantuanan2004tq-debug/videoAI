@@ -55,6 +55,8 @@ py -3.11 -m venv .venv
 
 ### Chọn và nghe thử giọng
 
+Bản thử nghiệm 2.0.4 thêm `voices.py`. Khi phát hành lần đầu, cần build bộ cài Windows đầy đủ (runtime 3) vì bộ cập nhật cũ không chấp nhận module mới. Các bản cùng runtime sau đó có thể dùng bản vá nhanh.
+
 1. Chọn **Giọng đọc**. Với VIVOS, chọn thêm **Người đọc** từ 01 đến 65. Đổi mô hình sẽ đặt lại người đọc về 01.
 2. Bấm **Nghe thử** để nghe một câu tiếng Việt trên thiết bị âm thanh mặc định của Windows. Bạn có thể thử trước khi chọn video. Bấm **Dừng** nếu muốn hủy tải hoặc dừng phát. Nghe thử giữ nguyên video đã xuất và không tạo dòng lịch sử.
 3. Bấm **Bắt đầu xử lý**. DoRa dùng cùng giọng cho mọi video trong lượt chạy. Khi hoàn thành, mở `voice.json` trong thư mục kết quả để xem mã giọng, mã người đọc và phiên bản mô hình. Mã nội bộ của VIVOS từ 0 đến 64 tương ứng với số 01 đến 65 trên giao diện.

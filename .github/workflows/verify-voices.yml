@@ -7,6 +7,9 @@ on:
       - pipeline.py
       - supervisor.py
       - voices.py
+      - updater.py
+      - version.py
+      - build/make_update_artifacts.py
       - build_windows.ps1
       - requirements.txt
       - 'tests/**'
