@@ -695,7 +695,8 @@ class OnlineTtsTests(unittest.TestCase):
                 'src', tmp_path,
                 tts_provider='edge', tts_voice='vi-VN-HoaiMyNeural', voice=pipeline.VOICES[0].key,
             )
-            pipe = pipeline.Pipeline(cfg, logs.append, lambda *_: None, Event())
+            with patch('pipeline.tool', side_effect=lambda name: f'/fake/{name}'):
+                pipe = pipeline.Pipeline(cfg, logs.append, lambda *_: None, Event())
             pipe.dest = tmp_path
             pipe.work = tmp_path / '_work'
             pipe.work.mkdir()
@@ -706,6 +707,7 @@ class OnlineTtsTests(unittest.TestCase):
             dub_wav = tmp_path / 'voice_vi.wav'
             with patch.dict(sys.modules, {'edge_tts': fake_mod}), \
                     patch('pipeline.time.sleep'), \
+                    patch.object(pipe.stop, 'wait', return_value=False), \
                     patch('pipeline.load_voice', return_value=fake_piper) as mock_load, \
                     patch('pipeline.synthesize_voice', side_effect=fake_synth):
                 pipe.dub(rows, 3.5, dub_wav)
