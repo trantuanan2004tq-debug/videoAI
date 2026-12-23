@@ -10,3 +10,4 @@ numpy>=1.26,<2
 demucs==4.0.1
 
 soundfile>=0.12,<1
+edge-tts>=7.0,<8

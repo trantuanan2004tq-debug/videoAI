@@ -8,10 +8,12 @@ from tkinter import (
     Text, Frame, Label, Entry, Canvas, END, messagebox, filedialog, ttk,
 )
 from pipeline import (
-    Config, Cancelled, DATA, MUSIC_MODES, MUSIC_MODE_LABELS, PROVIDER_DEFAULTS,
-    TRANSLATION_STYLES, TRANSLATOR_LABELS, TRANSLATOR_PROVIDERS, VOICES, VOICE_SPEEDS,
-    extract_source, load_settings, normalize_voice_speed, save_settings, select_voice,
-    test_translator_connection, tool,
+    Config, Cancelled, DATA, DEFAULT_VOICE_PITCH, MUSIC_MODES, MUSIC_MODE_LABELS, PROVIDER_DEFAULTS,
+    TRANSLATION_STYLES, TRANSLATOR_LABELS, TRANSLATOR_PROVIDERS,
+    TTS_PROVIDERS, TTS_PROVIDER_DEFAULTS, TTS_PROVIDER_LABELS, TTS_VOICES_BY_PROVIDER,
+    VOICES, VOICE_PITCHES, VOICE_SPEEDS,
+    extract_source, load_settings, normalize_voice_pitch, normalize_voice_speed,
+    save_settings, select_online_voice, select_voice, test_translator_connection, tool,
 )
 from supervisor import VideoJob
 from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
@@ -349,7 +351,7 @@ def _step_index_from_status(text: str) -> int:
     lower = text.lower()
     if any(k in lower for k in ('xuất video', 'video_vi_')):
         return 4
-    if any(k in lower for k in ('demucs', 'piper', 'lồng tiếng', 'nhạc nền', 'ghép âm thanh')):
+    if any(k in lower for k in ('demucs', 'piper', 'edge neural', 'fpt.ai', 'viettel ai', 'lồng tiếng', 'nhạc nền', 'ghép âm thanh')):
         return 3
     if any(k in lower for k in ('marianmt', 'gemini', 'groq', 'openai', 'ollama', 'dịch')):
         return 2
@@ -499,6 +501,15 @@ class App(Tk):
         self._active_provider = saved['translator']
         cur_provider = self._provider_configs[self._active_provider]
 
+        self._tts_provider_configs: dict[str, dict[str, str]] = {
+            k: dict(v) for k, v in saved['tts_providers'].items()
+        }
+        self._active_tts_provider = saved['tts_provider']
+        self._piper_voice = saved['voice']
+        self._piper_speaker = saved['speaker_id']
+        self._tts_pitch = saved['tts_pitch']
+        cur_tts = self._tts_provider_configs.get(self._active_tts_provider, {})
+
         self.output = StringVar(value=saved['output'])
         self.whisper = StringVar(value=saved['whisper'])
         self.music_mode = StringVar(value=saved['music_mode'])
@@ -518,6 +529,12 @@ class App(Tk):
         self.translator_api_key = StringVar(value=cur_provider['api_key'])
         self._show_api_key = False
 
+        self.tts_provider = StringVar(value=self._active_tts_provider)
+        self.tts_api_key = StringVar(value=cur_tts.get('api_key', ''))
+        self._show_tts_api_key = False
+        self._speaker_hdr_var = StringVar(value='Số')
+        self._tts_key_label_var = StringVar(value='API Key')
+
         self.progress = DoubleVar(value=0)
         self.status = StringVar(value='Sẵn sàng — Dán link hoặc chọn video để bắt đầu')
         self._source_count_var = StringVar(value='0 nguồn')
@@ -529,15 +546,14 @@ class App(Tk):
         self._music_pills: dict[str, ModernButton] = {}
         self._provider_pills: dict[str, ModernButton] = {}
         self._style_pills: dict[str, ModernButton] = {}
+        self._tts_pills: dict[str, ModernButton] = {}
 
         self._configure_ttk_styles()
         self._build_layout()
-        self.voice_menu.current(next(i for i, spec in enumerate(VOICES) if spec.key == saved['voice']))
-        self._voice_changed(persist=False)
-        self.speaker_menu.current(saved['speaker_id'])
         saved_speed = saved.get('voice_speed', 1.0)
         speed_idx = min(range(len(VOICE_SPEEDS)), key=lambda i: abs(VOICE_SPEEDS[i] - saved_speed))
         self.speed_menu.current(speed_idx)
+        self._select_tts_provider(self._active_tts_provider, persist=False, initial=True)
 
         self.music.trace_add('write', lambda *_: self._sync_slider_labels())
         self.mask.trace_add('write', lambda *_: self._sync_slider_labels())
@@ -552,7 +568,8 @@ class App(Tk):
         self.poll_timer = self.after(100, self.poll)
         self.update_timer = self.after(2000, lambda: self.check_updates(manual=False))
         active_label = TRANSLATOR_LABELS.get(self._active_provider, self._active_provider)
-        self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng • Bộ dịch: {active_label} • Tự động lưu cấu hình cục bộ.')
+        tts_label = TTS_PROVIDER_LABELS.get(self._active_tts_provider, self._active_tts_provider)
+        self.append(f'DoRa Studio v{APP_VERSION} sẵn sàng • Bộ dịch: {active_label} • Giọng: {tts_label} • Tự động lưu cục bộ.')
 
     def _configure_ttk_styles(self):
         self.option_add('*TCombobox*Listbox.background', THEME['input_bg'])
@@ -685,16 +702,32 @@ class App(Tk):
         return panel
 
     def _voice_controls(self, parent):
+        tts_row = Frame(parent, bg=THEME['card'])
+        tts_row.pack(fill='x', pady=(0, 5))
+        for idx, prov_key in enumerate(TTS_PROVIDERS):
+            tts_row.columnconfigure(idx, weight=1)
+            btn = ModernButton(
+                tts_row, text=TTS_PROVIDER_LABELS[prov_key],
+                command=lambda k=prov_key: self._select_tts_provider(k),
+                width=58, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            self._tts_pills[prov_key] = btn
+
         row = Frame(parent, bg=THEME['card'])
         row.pack(fill='x', pady=(0, 3))
         row.columnconfigure(0, weight=1)
-        for col, text in enumerate(('Giọng đọc', 'Số', 'Tốc độ')):
-            Label(row, text=text, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
-                row=0, column=col, sticky='w', padx=(0, 4), pady=(0, 3))
+        Label(row, text='Giọng đọc', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
+            row=0, column=0, sticky='w', padx=(0, 4), pady=(0, 3))
+        Label(row, textvariable=self._speaker_hdr_var, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
+            row=0, column=1, sticky='w', padx=(0, 4), pady=(0, 3))
+        Label(row, text='Tốc độ', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
+            row=0, column=2, sticky='w', padx=(0, 4), pady=(0, 3))
+
         self.voice_menu = ttk.Combobox(row, values=[v.label for v in VOICES], state='readonly',
                                        width=7, font=(UI_FONT, 9), style='Voice.TCombobox')
         self.voice_menu.grid(row=1, column=0, sticky='ew', padx=(0, 4))
-        self.speaker_menu = ttk.Combobox(row, width=2, height=12, state='readonly',
+        self.speaker_menu = ttk.Combobox(row, width=4, height=12, state='readonly',
                                          font=(UI_FONT, 9), style='Voice.TCombobox')
         self.speaker_menu.grid(row=1, column=1, sticky='ew', padx=(0, 4))
         self.speed_menu = ttk.Combobox(row, values=[f'{s:g}x' for s in VOICE_SPEEDS], width=4, state='readonly',
@@ -715,12 +748,24 @@ class App(Tk):
             bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color='#1E3A8A',
         )
         self.listen_btn.grid(row=1, column=3, sticky='ns')
+
+        self._tts_apikey_row = Frame(parent, bg=THEME['card'])
+        Label(self._tts_apikey_row, textvariable=self._tts_key_label_var, bg=THEME['card'], fg=THEME['muted'],
+              font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+        tts_key_wrap, self._tts_apikey_entry = self._styled_entry(self._tts_apikey_row, self.tts_api_key, show='•')
+        tts_key_wrap.pack(side='left', fill='x', expand=True)
+        self._tts_eye_btn = ModernButton(
+            self._tts_apikey_row, text='Hiện', command=self._toggle_tts_api_key_visibility,
+            width=48, height=26, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        )
+        self._tts_eye_btn.pack(side='right', padx=(6, 0))
+
         self.voice_note = Label(parent, bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8),
                                 anchor='w', justify='left', wraplength=270)
-        self.voice_note.pack(fill='x', pady=(0, 7))
+        self.voice_note.pack(fill='x', pady=(0, 6))
         self.voice_note.bind('<Configure>', lambda e: self.voice_note.configure(wraplength=max(1, e.width - 4)))
         self.voice_menu.bind('<<ComboboxSelected>>', self._voice_changed)
-        self.speaker_menu.bind('<<ComboboxSelected>>', lambda e: self._persist_settings())
+        self.speaker_menu.bind('<<ComboboxSelected>>', self._speaker_or_pitch_changed)
         self.speed_menu.bind('<<ComboboxSelected>>', lambda e: self._persist_settings())
 
     def _build_layout(self):
@@ -1059,16 +1104,53 @@ class App(Tk):
             'api_key': self.translator_api_key.get().strip(),
         }
 
+    def _stash_current_tts(self):
+        prov = getattr(self, '_active_tts_provider', None)
+        tts_cfgs = getattr(self, '_tts_provider_configs', None)
+        if not isinstance(prov, str) or not isinstance(tts_cfgs, dict):
+            return
+        if prov == 'piper':
+            idx = self.voice_menu.current() if hasattr(self, 'voice_menu') else -1
+            if 0 <= idx < len(VOICES):
+                self._piper_voice = VOICES[idx].key
+                spk = self.speaker_menu.current() if hasattr(self, 'speaker_menu') else 0
+                if 0 <= spk < VOICES[idx].speakers:
+                    self._piper_speaker = spk
+            return
+        voices = TTS_VOICES_BY_PROVIDER.get(prov)
+        if not voices:
+            return
+        entry = dict(tts_cfgs.get(prov, TTS_PROVIDER_DEFAULTS[prov]))
+        idx = self.voice_menu.current() if hasattr(self, 'voice_menu') else -1
+        if 0 <= idx < len(voices):
+            entry['voice'] = voices[idx][0]
+        if prov in ('fpt', 'viettel') and hasattr(self, 'tts_api_key'):
+            entry['api_key'] = self.tts_api_key.get().strip()
+        tts_cfgs[prov] = entry
+        if prov == 'edge' and hasattr(self, 'speaker_menu'):
+            p_idx = self.speaker_menu.current()
+            if 0 <= p_idx < len(VOICE_PITCHES):
+                self._tts_pitch = VOICE_PITCHES[p_idx]
+
     def _persist_settings(self):
         configs = getattr(self, '_provider_configs', None)
         if not isinstance(configs, dict):
             return
         try:
             self._stash_current_provider()
+            self._stash_current_tts()
+            tts_cfgs = getattr(self, '_tts_provider_configs', {})
+            speed_idx = self.speed_menu.current() if hasattr(self, 'speed_menu') else -1
+            speed = VOICE_SPEEDS[speed_idx] if 0 <= speed_idx < len(VOICE_SPEEDS) else 1.0
             save_settings({
                 'output': self.output.get().strip(),
                 'whisper': self.whisper.get(),
-                **self._voice_options(),
+                'voice': getattr(self, '_piper_voice', VOICES[0].key),
+                'speaker_id': getattr(self, '_piper_speaker', 0),
+                'voice_speed': normalize_voice_speed(speed),
+                'tts_provider': getattr(self, '_active_tts_provider', 'piper'),
+                'tts_pitch': normalize_voice_pitch(getattr(self, '_tts_pitch', DEFAULT_VOICE_PITCH)),
+                'tts_providers': {k: dict(v) for k, v in tts_cfgs.items()},
                 'keep': bool(self.keep.get()),
                 'music_mode': self.music_mode.get(),
                 'burn': bool(self.burn.get()),
@@ -1331,24 +1413,133 @@ class App(Tk):
         finally:
             self.log.configure(state='disabled')
 
+    def _toggle_tts_api_key_visibility(self):
+        self._show_tts_api_key = not self._show_tts_api_key
+        self._tts_apikey_entry.configure(show='' if self._show_tts_api_key else '•')
+        self._tts_eye_btn.configure(text='Ẩn' if self._show_tts_api_key else 'Hiện')
+
+    def _sync_tts_pills(self):
+        current = self._active_tts_provider
+        for val, btn in self._tts_pills.items():
+            if val == current:
+                color = THEME['success'] if val == 'edge' else THEME['cyan']
+                bg = THEME['success_soft'] if val == 'edge' else THEME['accent_soft']
+                btn.configure(bg_color=bg, hover_color=bg, fg_color=color, border_color=color)
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_border'],
+                )
+
+    def _select_tts_provider(self, provider: str, *, persist: bool = True, initial: bool = False):
+        if provider not in TTS_PROVIDERS:
+            return
+        if not initial:
+            self._stash_current_tts()
+        self._active_tts_provider = provider
+        self.tts_provider.set(provider)
+        self._sync_tts_pills()
+        self._tts_apikey_row.pack_forget()
+
+        if provider == 'piper':
+            saved_spk = self._piper_speaker
+            self._speaker_hdr_var.set('Số')
+            self.voice_menu.configure(values=[v.label for v in VOICES], state='readonly')
+            v_idx = next((i for i, spec in enumerate(VOICES) if spec.key == self._piper_voice), 0)
+            self.voice_menu.current(v_idx)
+            self._voice_changed(persist=False)
+            spk = saved_spk if 0 <= saved_spk < VOICES[v_idx].speakers else 0
+            self._piper_speaker = spk
+            self.speaker_menu.current(spk)
+        else:
+            voices = TTS_VOICES_BY_PROVIDER[provider]
+            saved = self._tts_provider_configs.get(provider, TTS_PROVIDER_DEFAULTS[provider])
+            self.voice_menu.configure(values=[label for _, label in voices], state='readonly')
+            v_idx = next((i for i, (code, _) in enumerate(voices) if code == saved.get('voice')), 0)
+            self.voice_menu.current(v_idx)
+            if provider == 'edge':
+                self._speaker_hdr_var.set('Cao độ')
+                self.speaker_menu.configure(
+                    values=[f'{p:+d}Hz' if p else '0Hz' for p in VOICE_PITCHES],
+                    state='readonly',
+                )
+                p_idx = min(range(len(VOICE_PITCHES)), key=lambda i: abs(VOICE_PITCHES[i] - self._tts_pitch))
+                self.speaker_menu.current(p_idx)
+            else:
+                self._speaker_hdr_var.set('Số')
+                self.speaker_menu.configure(values=['—'], state='disabled')
+                self.speaker_menu.current(0)
+                self._tts_key_label_var.set('FPT Key' if provider == 'fpt' else 'Token')
+                self.tts_api_key.set(saved.get('api_key', ''))
+                self._tts_apikey_row.pack(fill='x', pady=(3, 2), before=self.voice_note)
+            self._update_online_voice_note()
+
+        if persist:
+            self._persist_settings()
+
+    def _update_online_voice_note(self):
+        prov = self._active_tts_provider
+        notes = {
+            'edge': 'Microsoft Edge Neural · Miễn phí, không cần API key · Chỉnh được cao độ & tốc độ · Cần mạng.',
+            'fpt': 'FPT.AI Voice Maker · 7 giọng Bắc/Trung/Nam (key miễn phí tại console.fpt.ai) · Tự lưu cục bộ.',
+            'viettel': 'Viettel AI TTS · 16 giọng Bắc/Trung/Nam (token tại viettelai.vn/dashboard/token) · Tự lưu cục bộ.',
+        }
+        self.voice_note.configure(text=notes.get(prov, ''))
+
+    def _speaker_or_pitch_changed(self, event=None):
+        self._stash_current_tts()
+        self._persist_settings()
+
     def _voice_changed(self, event=None, *, persist: bool = True):
-        spec = VOICES[self.voice_menu.current()]
-        self.speaker_menu.configure(values=[f'{n:02d}' for n in range(1, spec.speakers + 1)],
-                                    state='readonly' if spec.speakers > 1 else 'disabled')
-        self.speaker_menu.current(0)
-        self.voice_note.configure(text=f'{spec.speakers} người đọc · {spec.note}')
+        prov = getattr(self, '_active_tts_provider', 'piper')
+        if prov == 'piper':
+            spec = VOICES[self.voice_menu.current()]
+            self._piper_voice = spec.key
+            self._piper_speaker = 0
+            self.speaker_menu.configure(values=[f'{n:02d}' for n in range(1, spec.speakers + 1)],
+                                        state='readonly' if spec.speakers > 1 else 'disabled')
+            self.speaker_menu.current(0)
+            self.voice_note.configure(text=f'{spec.speakers} người đọc · {spec.note}')
+        else:
+            self._stash_current_tts()
+            self._update_online_voice_note()
         if persist:
             self._persist_settings()
 
     def _voice_options(self):
-        index = self.voice_menu.current()
-        if not 0 <= index < len(VOICES):
-            raise ValueError('Hãy chọn một giọng tiếng Việt.')
-        speaker = self.speaker_menu.current()
-        spec = select_voice(VOICES[index].key, speaker)
+        prov = getattr(self, '_active_tts_provider', 'piper')
         speed_idx = self.speed_menu.current() if hasattr(self, 'speed_menu') else -1
-        speed = VOICE_SPEEDS[speed_idx] if 0 <= speed_idx < len(VOICE_SPEEDS) else 1.0
-        return dict(voice=spec.key, speaker_id=speaker, voice_speed=normalize_voice_speed(speed))
+        speed = normalize_voice_speed(VOICE_SPEEDS[speed_idx] if 0 <= speed_idx < len(VOICE_SPEEDS) else 1.0)
+        if prov == 'piper':
+            index = self.voice_menu.current()
+            if not 0 <= index < len(VOICES):
+                raise ValueError('Hãy chọn một giọng tiếng Việt.')
+            speaker = self.speaker_menu.current()
+            spec = select_voice(VOICES[index].key, speaker)
+            return dict(voice=spec.key, speaker_id=speaker, voice_speed=speed)
+        voices = TTS_VOICES_BY_PROVIDER[prov]
+        index = self.voice_menu.current()
+        if not 0 <= index < len(voices):
+            raise ValueError('Hãy chọn một giọng tiếng Việt.')
+        voice_code = voices[index][0]
+        pitch = DEFAULT_VOICE_PITCH
+        if prov == 'edge':
+            p_idx = self.speaker_menu.current()
+            pitch = VOICE_PITCHES[p_idx] if 0 <= p_idx < len(VOICE_PITCHES) else DEFAULT_VOICE_PITCH
+        tts_key = self.tts_api_key.get().strip() if prov in ('fpt', 'viettel') else ''
+        if prov == 'fpt' and not tts_key:
+            raise ValueError('Chưa nhập API Key FPT.AI. Lấy key miễn phí tại console.fpt.ai rồi dán vào ô FPT Key.')
+        if prov == 'viettel' and not tts_key:
+            raise ValueError('Chưa nhập Token Viettel AI. Lấy token tại viettelai.vn/dashboard/token rồi dán vào ô Token.')
+        return dict(
+            voice=getattr(self, '_piper_voice', VOICES[0].key),
+            speaker_id=getattr(self, '_piper_speaker', 0),
+            voice_speed=speed,
+            tts_provider=prov,
+            tts_voice=voice_code,
+            tts_pitch=normalize_voice_pitch(pitch),
+            tts_api_key=tts_key,
+        )
 
     def _voice_busy(self, busy):
         self._busy = busy
@@ -1356,8 +1547,18 @@ class App(Tk):
         self.voice_menu.configure(state='disabled' if busy else 'readonly')
         if hasattr(self, 'speed_menu'):
             self.speed_menu.configure(state='disabled' if busy else 'readonly')
-        multiple = VOICES[self.voice_menu.current()].speakers > 1
-        self.speaker_menu.configure(state='readonly' if multiple and not busy else 'disabled')
+        for btn in getattr(self, '_tts_pills', {}).values():
+            btn.configure(state='disabled' if busy else 'normal')
+        if hasattr(self, '_tts_apikey_entry'):
+            self._tts_apikey_entry.configure(state='disabled' if busy else 'normal')
+        prov = getattr(self, '_active_tts_provider', 'piper')
+        if prov == 'piper':
+            multiple = VOICES[self.voice_menu.current()].speakers > 1
+            self.speaker_menu.configure(state='readonly' if multiple and not busy else 'disabled')
+        elif prov == 'edge':
+            self.speaker_menu.configure(state='readonly' if not busy else 'disabled')
+        else:
+            self.speaker_menu.configure(state='disabled')
 
     def _video_options(self):
         raw_sources = '' if getattr(self, '_placeholder_active', False) is True else self.sources.get('1.0', END)

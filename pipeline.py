@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -28,6 +29,57 @@ DEFAULT_VOICE = 'vi_VN-vais1000-medium'
 PREVIEW_TEXT = 'Xin chào! Đây là giọng đọc tiếng Việt của DoRa Studio.'
 VOICE_SPEEDS = (0.85, 0.95, 1.0, 1.1, 1.2)
 DEFAULT_VOICE_SPEED = 1.0
+VOICE_PITCHES = (-10, -5, 0, 5, 10, 15)
+DEFAULT_VOICE_PITCH = 0
+
+TTS_PROVIDERS = ('piper', 'edge', 'fpt', 'viettel')
+TTS_PROVIDER_LABELS = {
+    'piper': 'Piper (Offline)',
+    'edge': 'Edge Neural',
+    'fpt': 'FPT.AI',
+    'viettel': 'Viettel AI',
+}
+EDGE_VOICES = (
+    ('vi-VN-HoaiMyNeural', 'Hoài My · Nữ Bắc (Tự nhiên)'),
+    ('vi-VN-NamMinhNeural', 'Nam Minh · Nam Bắc (Review / Thuyết minh)'),
+)
+FPT_VOICES = (
+    ('banmai', 'Ban Mai · Nữ miền Bắc'),
+    ('leminh', 'Lê Minh · Nam miền Bắc'),
+    ('thuminh', 'Thu Minh · Nữ miền Bắc'),
+    ('myan', 'Mỹ An · Nữ miền Trung'),
+    ('giahuy', 'Gia Huy · Nam miền Trung'),
+    ('lannhi', 'Lan Nhi · Nữ miền Nam'),
+    ('linhsan', 'Linh San · Nữ miền Nam'),
+)
+VIETTEL_VOICES = (
+    ('hn-quynhanh', 'Quỳnh Anh · Nữ miền Bắc'),
+    ('hcm-diemmy', 'Diễm My · Nữ miền Nam'),
+    ('hue-maingoc', 'Mai Ngọc · Nữ miền Trung'),
+    ('hn-thanhtung', 'Thanh Tùng · Nam miền Bắc'),
+    ('hcm-minhquan', 'Minh Quân · Nam miền Nam'),
+    ('hue-baoquoc', 'Bảo Quốc · Nam miền Trung'),
+    ('hn-phuongtrang', 'Phương Trang · Nữ miền Bắc'),
+    ('hn-thaochi', 'Thảo Chi · Nữ miền Bắc'),
+    ('hn-thanhha', 'Thanh Hà · Nữ miền Bắc'),
+    ('hn-thanhphuong', 'Thanh Phương · Nữ miền Bắc'),
+    ('hn-namkhanh', 'Nam Khánh · Nam miền Bắc'),
+    ('hn-tienquan', 'Tiến Quân · Nam miền Bắc'),
+    ('hcm-phuongly', 'Phương Ly · Nữ miền Nam'),
+    ('hcm-thuydung', 'Thùy Dung · Nữ miền Nam'),
+    ('hcm-thuyduyen', 'Thùy Duyên · Nữ miền Nam'),
+    ('hn-leyen', 'Lệ Yên · Nữ miền Nam'),
+)
+TTS_VOICES_BY_PROVIDER = {
+    'edge': EDGE_VOICES,
+    'fpt': FPT_VOICES,
+    'viettel': VIETTEL_VOICES,
+}
+TTS_PROVIDER_DEFAULTS = {
+    'edge': {'voice': EDGE_VOICES[0][0], 'api_key': ''},
+    'fpt': {'voice': FPT_VOICES[0][0], 'api_key': ''},
+    'viettel': {'voice': VIETTEL_VOICES[0][0], 'api_key': ''},
+}
 
 
 @dataclass(frozen=True)
@@ -69,6 +121,19 @@ def select_voice(key: str, speaker_id: int) -> Voice:
     return spec
 
 
+def select_online_voice(provider: str, voice_id: str) -> tuple[str, str]:
+    voices = TTS_VOICES_BY_PROVIDER.get(provider)
+    if not voices:
+        raise ValueError(f'Bộ tạo giọng đọc trực tuyến không hợp lệ: {provider}')
+    cleaned = (voice_id or '').strip()
+    if not cleaned:
+        return voices[0]
+    match = next((pair for pair in voices if pair[0] == cleaned), None)
+    if match is None:
+        raise ValueError(f'Giọng "{cleaned}" không có trong danh sách {TTS_PROVIDER_LABELS.get(provider, provider)}.')
+    return match
+
+
 def normalize_voice_speed(speed) -> float:
     if isinstance(speed, bool):
         raise ValueError('Tốc độ giọng đọc không hợp lệ.')
@@ -79,6 +144,18 @@ def normalize_voice_speed(speed) -> float:
     if not math.isfinite(value) or not 0.5 <= value <= 2.0:
         raise ValueError('Tốc độ giọng đọc phải từ 0.5x đến 2.0x.')
     return round(value, 2)
+
+
+def normalize_voice_pitch(pitch) -> int:
+    if isinstance(pitch, bool):
+        raise ValueError('Cao độ giọng đọc không hợp lệ.')
+    try:
+        value = int(round(float(pitch)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Cao độ giọng đọc không hợp lệ.') from exc
+    if not -25 <= value <= 25:
+        raise ValueError('Cao độ giọng đọc phải từ -25Hz đến +25Hz.')
+    return value
 
 
 def _voice_matches(path: Path, expected: str) -> bool:
@@ -150,14 +227,361 @@ def synthesize_voice(voice, speaker_id: int, text: str, path: Path, *, speed: fl
         return output.getnframes()
 
 
-def preview_voice(key: str, speaker_id: int, folder: Path, stage, *, speed: float = DEFAULT_VOICE_SPEED):
+def _has_spoken_text(text: str) -> bool:
+    return bool(re.search(r'[0-9A-Za-zÀ-ỹ\u4e00-\u9fff]', text or ''))
+
+
+def _write_empty_wav(path: Path, sample_rate: int = 24000) -> int:
+    with wave.open(str(path), 'wb') as output:
+        output.setparams((1, 2, sample_rate, 0, 'NONE', ''))
+    return 0
+
+
+def _decode_audio_to_wav(src: Path, dst: Path, *, sample_rate: int = 24000) -> int:
+    """Ensure downloaded TTS audio (MP3/WAV) is a standard mono 16-bit PCM WAV."""
+    try:
+        with wave.open(str(src), 'rb') as wf:
+            if (wf.getnchannels() == 1 and wf.getsampwidth() == 2
+                    and wf.getframerate() == sample_rate and wf.getcomptype() == 'NONE'):
+                frames = wf.getnframes()
+                if src.resolve() != dst.resolve():
+                    shutil.copyfile(src, dst)
+                return frames
+    except (wave.Error, OSError, EOFError):
+        pass
+
+    ff = tool('ffmpeg')
+    cmd = [
+        ff, '-y', '-hide_banner', '-loglevel', 'error',
+        '-i', str(src), '-ar', str(sample_rate), '-ac', '1', '-c:a', 'pcm_s16le', str(dst),
+    ]
+    res = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+    if res.returncode != 0 or not dst.is_file():
+        err = res.stderr.decode('utf-8', errors='replace').strip()
+        raise RuntimeError(f'FFmpeg không giải mã được âm thanh TTS: {err or f"mã {res.returncode}"}')
+    with wave.open(str(dst), 'rb') as wf:
+        return wf.getnframes()
+
+
+def _edge_rate_str(speed: float) -> str:
+    pct = int(round((normalize_voice_speed(speed) - 1.0) * 100))
+    return f'{pct:+d}%'
+
+
+def _edge_pitch_str(pitch_hz: int) -> str:
+    hz = normalize_voice_pitch(pitch_hz)
+    return f'{hz:+d}Hz'
+
+
+def _synthesize_edge_tts(
+    voice_id: str,
+    text: str,
+    path: Path,
+    *,
+    speed: float = DEFAULT_VOICE_SPEED,
+    pitch: int = DEFAULT_VOICE_PITCH,
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> int:
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise RuntimeError(
+            'Chưa có thư viện edge-tts cho giọng Microsoft Edge Neural. '
+            'Hãy cập nhật bộ cài DoRa Studio (.exe) mới nhất hoặc chạy: pip install edge-tts'
+        ) from exc
+
+    voice_code, _ = select_online_voice('edge', voice_id)
+    rate_s = _edge_rate_str(speed)
+    pitch_s = _edge_pitch_str(pitch)
+    raw_mp3 = path.with_suffix('.edge.mp3')
+    last_exc: Exception | None = None
+    try:
+        for attempt in range(3):
+            if stop and stop.is_set():
+                raise Cancelled('Đã yêu cầu dừng.')
+            try:
+                raw_mp3.unlink(missing_ok=True)
+                comm = edge_tts.Communicate(text, voice=voice_code, rate=rate_s, pitch=pitch_s)
+                if hasattr(comm, 'save_sync'):
+                    comm.save_sync(str(raw_mp3))
+                else:
+                    asyncio.run(comm.save(str(raw_mp3)))
+                if raw_mp3.is_file() and raw_mp3.stat().st_size > 0:
+                    return _decode_audio_to_wav(raw_mp3, path, sample_rate=RATE)
+                last_exc = RuntimeError('Edge Neural không trả về dữ liệu âm thanh.')
+            except Cancelled:
+                raise
+            except Exception as exc:
+                last_exc = exc
+            if attempt < 2:
+                delay = float(attempt + 1)
+                if log:
+                    log(f'Edge Neural tạm gián đoạn ({last_exc}), thử lại sau {int(delay)}s…')
+                if stop and stop.wait(delay):
+                    raise Cancelled('Đã yêu cầu dừng.')
+                elif not stop:
+                    time.sleep(delay)
+        raise RuntimeError(f'Edge Neural TTS lỗi: {last_exc}. Kiểm tra kết nối Internet.') from last_exc
+    finally:
+        raw_mp3.unlink(missing_ok=True)
+
+
+def _fpt_speed_str(speed: float) -> str:
+    # FPT.AI v5 speed accepts integer -3 (slowest) to +3 (fastest), 0 = normal.
+    step = max(-3, min(3, int(round((normalize_voice_speed(speed) - 1.0) * 10))))
+    return str(step)
+
+
+def _synthesize_fpt_tts(
+    voice_id: str,
+    text: str,
+    path: Path,
+    *,
+    speed: float = DEFAULT_VOICE_SPEED,
+    api_key: str = '',
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> int:
+    key = (api_key or '').strip()
+    if not key:
+        raise RuntimeError('Chưa nhập API Key FPT.AI. Lấy key miễn phí tại console.fpt.ai rồi dán vào mục Giọng đọc.')
+    voice_code, _ = select_online_voice('fpt', voice_id)
+    clean = text.strip()
+    if len(clean) < 3:
+        clean = f'{clean}...'
+    headers = {
+        'api_key': key,
+        'voice': voice_code,
+        'speed': _fpt_speed_str(speed),
+        'format': 'mp3',
+        'Cache-Control': 'no-cache',
+        'User-Agent': 'DoRaStudio/2.1',
+    }
+    body = clean.encode('utf-8')
+    async_url = ''
+    for attempt in range(3):
+        if stop and stop.is_set():
+            raise Cancelled('Đã yêu cầu dừng.')
+        req = Request('https://api.fpt.ai/hmi/tts/v5', data=body, headers=headers, method='POST')
+        try:
+            with urlopen(req, timeout=30) as resp:
+                raw_json = resp.read().decode('utf-8', errors='replace')
+            data = json.loads(raw_json)
+        except HTTPError as exc:
+            detail = _extract_http_error_detail(exc)
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                delay = float(2 * (attempt + 1))
+                if log:
+                    log(f'FPT.AI TTS tạm bận (HTTP {exc.code}), thử lại sau {int(delay)}s…')
+                if stop and stop.wait(delay):
+                    raise Cancelled('Đã yêu cầu dừng.')
+                elif not stop:
+                    time.sleep(delay)
+                continue
+            if exc.code in (401, 403):
+                raise RuntimeError(f'FPT.AI API Key không hợp lệ hoặc đã hết hạn mức (HTTP {exc.code}). {detail}'.strip()) from exc
+            raise RuntimeError(f'FPT.AI TTS lỗi HTTP {exc.code}: {detail or exc.reason}') from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            if attempt < 2:
+                delay = float(2 * (attempt + 1))
+                if stop and stop.wait(delay):
+                    raise Cancelled('Đã yêu cầu dừng.')
+                elif not stop:
+                    time.sleep(delay)
+                continue
+            raise RuntimeError(f'Không kết nối được FPT.AI TTS: {exc}') from exc
+        except ValueError as exc:
+            raise RuntimeError(f'FPT.AI TTS trả về dữ liệu không hợp lệ: {exc}') from exc
+
+        if data.get('error', 0) != 0 or not data.get('async'):
+            msg = data.get('message') or f'mã lỗi {data.get("error")}'
+            raise RuntimeError(f'FPT.AI TTS từ chối yêu cầu: {msg}')
+        async_url = str(data['async']).strip()
+        break
+
+    parsed_async = urlparse(async_url)
+    if parsed_async.scheme not in ('https', 'http') or not parsed_async.netloc:
+        raise RuntimeError('FPT.AI TTS trả về liên kết âm thanh không hợp lệ.')
+
+    # FPT.AI renders audio asynchronously; poll the returned link until ready.
+    raw_audio = path.with_suffix('.fpt.mp3')
+    deadline = time.monotonic() + 40.0
+    delays = (0.6, 1.0, 1.2, 1.5, 2.0)
+    poll_idx = 0
+    try:
+        while True:
+            if stop and stop.is_set():
+                raise Cancelled('Đã yêu cầu dừng.')
+            try:
+                dl_req = Request(async_url, headers={'User-Agent': 'DoRaStudio/2.1'})
+                with urlopen(dl_req, timeout=20) as resp:
+                    audio_bytes = resp.read()
+                if audio_bytes:
+                    raw_audio.write_bytes(audio_bytes)
+                    return _decode_audio_to_wav(raw_audio, path, sample_rate=RATE)
+            except HTTPError as exc:
+                if exc.code not in (403, 404, 429, 500, 502, 503, 504):
+                    raise RuntimeError(f'Không tải được âm thanh FPT.AI (HTTP {exc.code}).') from exc
+            except (URLError, TimeoutError, OSError):
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Hết thời gian chờ FPT.AI xử lý âm thanh. Hãy thử lại sau.')
+            wait_s = delays[min(poll_idx, len(delays) - 1)]
+            poll_idx += 1
+            if stop and stop.wait(wait_s):
+                raise Cancelled('Đã yêu cầu dừng.')
+            elif not stop:
+                time.sleep(wait_s)
+    finally:
+        raw_audio.unlink(missing_ok=True)
+
+
+def _synthesize_viettel_tts(
+    voice_id: str,
+    text: str,
+    path: Path,
+    *,
+    speed: float = DEFAULT_VOICE_SPEED,
+    api_key: str = '',
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> int:
+    token = (api_key or '').strip()
+    if not token:
+        raise RuntimeError('Chưa nhập Token Viettel AI. Lấy token tại viettelai.vn/dashboard/token rồi dán vào mục Giọng đọc.')
+    voice_code, _ = select_online_voice('viettel', voice_id)
+    clamped_speed = round(max(0.8, min(1.2, normalize_voice_speed(speed))), 2)
+    payload = json.dumps({
+        'text': text.strip(),
+        'voice': voice_code,
+        'speed': clamped_speed,
+        'tts_return_option': 2,  # WAV
+        'token': token,
+        'without_filter': False,
+    }, ensure_ascii=False).encode('utf-8')
+    headers = {
+        'Content-Type': 'application/json',
+        'accept': '*/*',
+        'User-Agent': 'DoRaStudio/2.1',
+    }
+    raw_audio = path.with_suffix('.viettel.audio')
+    try:
+        for attempt in range(3):
+            if stop and stop.is_set():
+                raise Cancelled('Đã yêu cầu dừng.')
+            req = Request('https://viettelai.vn/tts/speech_synthesis', data=payload, headers=headers, method='POST')
+            try:
+                with urlopen(req, timeout=35) as resp:
+                    ctype = (resp.headers.get('Content-Type') or '').lower()
+                    audio_bytes = resp.read()
+                if not audio_bytes:
+                    raise RuntimeError('Viettel AI TTS trả về tệp âm thanh rỗng.')
+                if 'json' in ctype or audio_bytes.lstrip().startswith(b'{'):
+                    try:
+                        err_obj = json.loads(audio_bytes.decode('utf-8', errors='replace'))
+                        msg = err_obj.get('vi_message') or err_obj.get('en_message') or str(err_obj)
+                    except ValueError:
+                        msg = audio_bytes.decode('utf-8', errors='replace')[:200]
+                    raise RuntimeError(f'Viettel AI TTS: {msg}')
+                raw_audio.write_bytes(audio_bytes)
+                return _decode_audio_to_wav(raw_audio, path, sample_rate=RATE)
+            except HTTPError as exc:
+                raw_err = ''
+                try:
+                    raw_err = exc.read().decode('utf-8', errors='replace')
+                except OSError:
+                    pass
+                detail = ''
+                if raw_err:
+                    try:
+                        err_obj = json.loads(raw_err)
+                        detail = err_obj.get('vi_message') or err_obj.get('en_message') or ''
+                    except ValueError:
+                        detail = raw_err[:200]
+                if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    delay = float(2 * (attempt + 1))
+                    if log:
+                        log(f'Viettel AI TTS tạm bận (HTTP {exc.code}), thử lại sau {int(delay)}s…')
+                    if stop and stop.wait(delay):
+                        raise Cancelled('Đã yêu cầu dừng.')
+                    elif not stop:
+                        time.sleep(delay)
+                    continue
+                if exc.code in (401, 403):
+                    raise RuntimeError(f'Token Viettel AI không hợp lệ hoặc chưa có quyền truy cập (HTTP {exc.code}). {detail}'.strip()) from exc
+                raise RuntimeError(f'Viettel AI TTS lỗi HTTP {exc.code}: {detail or exc.reason}') from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                if attempt < 2:
+                    delay = float(2 * (attempt + 1))
+                    if stop and stop.wait(delay):
+                        raise Cancelled('Đã yêu cầu dừng.')
+                    elif not stop:
+                        time.sleep(delay)
+                    continue
+                raise RuntimeError(f'Không kết nối được Viettel AI TTS: {exc}') from exc
+        raise RuntimeError('Không nhận được phản hồi từ Viettel AI TTS.')
+    finally:
+        raw_audio.unlink(missing_ok=True)
+
+
+def synthesize_online_voice(
+    provider: str,
+    voice_id: str,
+    text: str,
+    path: Path,
+    *,
+    speed: float = DEFAULT_VOICE_SPEED,
+    pitch: int = DEFAULT_VOICE_PITCH,
+    api_key: str = '',
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> int:
+    if not _has_spoken_text(text):
+        return _write_empty_wav(path, RATE)
+    if provider == 'edge':
+        return _synthesize_edge_tts(voice_id, text, path, speed=speed, pitch=pitch, stop=stop, log=log)
+    if provider == 'fpt':
+        return _synthesize_fpt_tts(voice_id, text, path, speed=speed, api_key=api_key, stop=stop, log=log)
+    if provider == 'viettel':
+        return _synthesize_viettel_tts(voice_id, text, path, speed=speed, api_key=api_key, stop=stop, log=log)
+    raise ValueError(f'Bộ tạo giọng đọc không hợp lệ: {provider}')
+
+
+def preview_voice(
+    key: str,
+    speaker_id: int,
+    folder: Path,
+    stage,
+    *,
+    speed: float = DEFAULT_VOICE_SPEED,
+    tts_provider: str = 'piper',
+    tts_voice: str = '',
+    tts_pitch: int = DEFAULT_VOICE_PITCH,
+    tts_api_key: str = '',
+    stop: Event | None = None,
+):
     rate = normalize_voice_speed(speed)
-    voice = load_voice(key, speaker_id, stage)
-    stage('Piper · Tạo câu nghe thử')
     sample = folder / 'preview.wav'
-    if not synthesize_voice(voice, speaker_id, PREVIEW_TEXT, sample, speed=rate):
-        raise RuntimeError('Piper không tạo được âm thanh nghe thử.')
-    stage('Piper · Đang phát mẫu')
+    if tts_provider == 'piper':
+        voice = load_voice(key, speaker_id, stage)
+        stage('Piper · Tạo câu nghe thử')
+        if not synthesize_voice(voice, speaker_id, PREVIEW_TEXT, sample, speed=rate):
+            raise RuntimeError('Piper không tạo được âm thanh nghe thử.')
+        stage('Piper · Đang phát mẫu')
+    else:
+        label = TTS_PROVIDER_LABELS.get(tts_provider, tts_provider)
+        _, voice_label = select_online_voice(tts_provider, tts_voice)
+        stage(f'{label} · Tạo câu nghe thử ({voice_label})')
+        if not synthesize_online_voice(
+            tts_provider, tts_voice, PREVIEW_TEXT, sample,
+            speed=rate, pitch=tts_pitch, api_key=tts_api_key, stop=stop,
+        ):
+            raise RuntimeError(f'{label} không tạo được âm thanh nghe thử.')
+        stage(f'{label} · Đang phát mẫu')
     try:
         import winsound
         winsound.PlaySound(str(sample), winsound.SND_FILENAME | winsound.SND_NODEFAULT)
@@ -237,6 +661,9 @@ def default_settings() -> dict:
         'voice': DEFAULT_VOICE,
         'speaker_id': 0,
         'voice_speed': DEFAULT_VOICE_SPEED,
+        'tts_provider': 'piper',
+        'tts_pitch': DEFAULT_VOICE_PITCH,
+        'tts_providers': {k: dict(v) for k, v in TTS_PROVIDER_DEFAULTS.items()},
         'keep': True,
         'music_mode': 'demucs',
         'burn': True,
@@ -278,6 +705,29 @@ def load_settings() -> dict:
             cfg['voice_speed'] = normalize_voice_speed(raw.get('voice_speed'))
     except ValueError:
         pass
+    raw_tts_prov = raw.get('tts_provider')
+    if isinstance(raw_tts_prov, str) and raw_tts_prov in TTS_PROVIDERS:
+        cfg['tts_provider'] = raw_tts_prov
+    try:
+        if 'tts_pitch' in raw:
+            cfg['tts_pitch'] = normalize_voice_pitch(raw.get('tts_pitch'))
+    except ValueError:
+        pass
+    saved_tts_providers = raw.get('tts_providers')
+    if isinstance(saved_tts_providers, dict):
+        for name, defaults in TTS_PROVIDER_DEFAULTS.items():
+            entry = saved_tts_providers.get(name)
+            if isinstance(entry, dict):
+                merged = dict(defaults)
+                raw_voice = entry.get('voice')
+                if isinstance(raw_voice, str):
+                    try:
+                        merged['voice'] = select_online_voice(name, raw_voice)[0]
+                    except ValueError:
+                        pass
+                if isinstance(entry.get('api_key'), str):
+                    merged['api_key'] = entry['api_key']
+                cfg['tts_providers'][name] = merged
     for key in ('keep', 'burn', 'export_clean', 'keep_resolution', 'hw_encode'):
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
@@ -363,10 +813,19 @@ class Config:
     voice: str = DEFAULT_VOICE
     speaker_id: int = 0
     voice_speed: float = DEFAULT_VOICE_SPEED
+    tts_provider: str = 'piper'
+    tts_voice: str = ''
+    tts_pitch: int = DEFAULT_VOICE_PITCH
+    tts_api_key: str = ''
 
     def __post_init__(self):
         select_voice(self.voice, self.speaker_id)
         self.voice_speed = normalize_voice_speed(self.voice_speed)
+        if self.tts_provider not in TTS_PROVIDERS:
+            raise ValueError(f'Bộ tạo giọng đọc không hợp lệ: {self.tts_provider}')
+        self.tts_pitch = normalize_voice_pitch(self.tts_pitch)
+        if self.tts_provider != 'piper':
+            self.tts_voice = select_online_voice(self.tts_provider, self.tts_voice)[0]
         if self.music_mode not in MUSIC_MODES:
             raise ValueError(f'Chế độ nhạc nền không hợp lệ: {self.music_mode}')
         if not self.keep_music:
@@ -899,7 +1358,7 @@ _FENCE_RE = re.compile(r'```(?:json)?\s*(.*?)\s*```', re.DOTALL | re.IGNORECASE)
 
 
 def _strip_secret_env(env: dict[str, str]) -> dict[str, str]:
-    for key in ('OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'DORA_TRANSLATOR_API_KEY'):
+    for key in ('OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'DORA_TRANSLATOR_API_KEY', 'DORA_TTS_API_KEY'):
         env.pop(key, None)
     return env
 
@@ -1624,11 +2083,31 @@ class Pipeline:
             raise RuntimeError('Tất cả bản dịch đều rỗng; kiểm tra mô hình dịch.')
 
     def voice_model(self):
-        return load_voice(self.cfg.voice, self.cfg.speaker_id, self.stage)
+        if self.cfg.tts_provider == 'piper':
+            return load_voice(self.cfg.voice, self.cfg.speaker_id, self.stage)
+        label = TTS_PROVIDER_LABELS.get(self.cfg.tts_provider, self.cfg.tts_provider)
+        voice_code, voice_label = select_online_voice(self.cfg.tts_provider, self.cfg.tts_voice)
+        if self.cfg.tts_provider in ('fpt', 'viettel') and not (self.cfg.tts_api_key or '').strip():
+            raise RuntimeError(f'Chưa nhập API Key / Token cho {label}. Hãy dán key vào mục Giọng đọc.')
+        self.stage(f'{label} · Sẵn sàng giọng {voice_label}')
+        return (self.cfg.tts_provider, voice_code)
 
     def synthesize(self, voice, text, path):
         self.check()
-        synthesize_voice(voice, self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
+        if self.cfg.tts_provider == 'piper':
+            synthesize_voice(voice, self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
+            return
+        synthesize_online_voice(
+            self.cfg.tts_provider,
+            self.cfg.tts_voice,
+            text,
+            path,
+            speed=self.cfg.voice_speed,
+            pitch=self.cfg.tts_pitch,
+            api_key=self.cfg.tts_api_key,
+            stop=self.stop,
+            log=self.log,
+        )
 
     def separate(self, audio: Path) -> Path:
         if self.cfg.music_mode == 'fast':
@@ -1667,7 +2146,8 @@ class Pipeline:
 
     def dub(self, rows: list[Segment], duration: float, outpath: Path):
         voice = self.voice_model()
-        self.stage('Piper · Lồng tiếng và căn thời gian')
+        engine_label = 'Piper' if self.cfg.tts_provider == 'piper' else TTS_PROVIDER_LABELS.get(self.cfg.tts_provider, self.cfg.tts_provider)
+        self.stage(f'{engine_label} · Lồng tiếng và căn thời gian')
         total = round(duration * RATE)
         gap_pad = round(0.04 * RATE)
         cursor = 0

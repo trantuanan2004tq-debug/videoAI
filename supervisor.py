@@ -24,10 +24,13 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 def _worker():
     data = json.loads(os.environ.pop('DORA_VIDEO_CONFIG'))
     api_key = os.environ.pop('DORA_TRANSLATOR_API_KEY', '')
+    tts_api_key = os.environ.pop('DORA_TTS_API_KEY', '')
     dest = Path(data.pop('dest'))
     phase = data.pop('phase')
     if api_key:
         data['translator_api_key'] = api_key
+    if tts_api_key:
+        data['tts_api_key'] = tts_api_key
     config = Config(**data)
     config.output = Path(config.output)
     if config.cookies_file:
@@ -44,7 +47,14 @@ def _worker():
 
             if phase == 'voice_preview':
                 model_environment()
-                preview_voice(config.voice, config.speaker_id, dest, stage, speed=config.voice_speed)
+                preview_voice(
+                    config.voice, config.speaker_id, dest, stage,
+                    speed=config.voice_speed,
+                    tts_provider=config.tts_provider,
+                    tts_voice=config.tts_voice,
+                    tts_pitch=config.tts_pitch,
+                    tts_api_key=config.tts_api_key,
+                )
             else:
                 pipe = Pipeline(config, lambda s: send('log', s), lambda p: send('progress', p),
                                 Event(), stage=stage)
@@ -255,10 +265,11 @@ class VideoJob:
 
     def _execute(self, phases, limit):
         env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1', PYTHONUNBUFFERED='1')
-        for secret_var in ('OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'DORA_TRANSLATOR_API_KEY'):
+        for secret_var in ('OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'DORA_TRANSLATOR_API_KEY', 'DORA_TTS_API_KEY'):
             env.pop(secret_var, None)
         api_key = getattr(self.cfg, 'translator_api_key', '') or ''
-        safe_cfg = {k: v for k, v in vars(self.cfg).items() if k != 'translator_api_key'}
+        tts_api_key = getattr(self.cfg, 'tts_api_key', '') or ''
+        safe_cfg = {k: v for k, v in vars(self.cfg).items() if k not in ('translator_api_key', 'tts_api_key')}
         with (self.dest / 'worker.log').open('ab') as log, (self.dest / 'progress.jsonl').open('w+b') as events:
             for phase in phases:
                 if self.stop.is_set():
@@ -269,6 +280,8 @@ class VideoJob:
                 )
                 if phase == 'translate' and api_key:
                     phase_env['DORA_TRANSLATOR_API_KEY'] = api_key
+                if phase in ('render', 'voice_preview') and tts_api_key:
+                    phase_env['DORA_TTS_API_KEY'] = tts_api_key
                 log.write(f'\n--- {phase} ---\n'.encode('ascii'))
                 log.flush()
                 proc = subprocess.Popen(_command(), env=phase_env, stdin=subprocess.PIPE,

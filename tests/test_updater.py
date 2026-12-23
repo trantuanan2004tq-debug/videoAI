@@ -168,7 +168,7 @@ class UpdaterTests(unittest.TestCase):
                 self.assertEqual(updater.check_for_update(current_version='2.0.4', current_runtime='1').mode,
                                  'installer')
                 self.assertEqual(updater.check_for_update(current_version='2.0.4',
-                                                          current_runtime='2').mode, 'patch')
+                                                          current_runtime=updater.RUNTIME_VERSION).mode, 'patch')
 
     def test_runtime_mismatch_cannot_reuse_earlier_installer(self):
         with tempfile.TemporaryDirectory() as tmp:

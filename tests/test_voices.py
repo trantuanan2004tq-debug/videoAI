@@ -334,6 +334,218 @@ class VoiceWindowTests(unittest.TestCase):
             job.return_value.preview_voice.assert_called_once()
             tool.assert_not_called()
 
+    def test_switching_to_edge_fpt_viettel_and_persisting_across_restart(self):
+        ui = self.ui
+        ui._select_tts_provider('edge')
+        ui.update_idletasks()
+        self.assertEqual(ui._speaker_hdr_var.get(), 'Cao độ')
+        self.assertTrue(ui.speaker_menu.instate(['readonly']))
+        ui.voice_menu.current(1)
+        ui.voice_menu.event_generate('<<ComboboxSelected>>')
+        ui.speaker_menu.current(4)  # +10Hz
+        ui.speaker_menu.event_generate('<<ComboboxSelected>>')
+        ui.update()
+        edge_opts = ui._voice_options()
+        self.assertEqual(edge_opts['tts_provider'], 'edge')
+        self.assertEqual(edge_opts['tts_voice'], 'vi-VN-NamMinhNeural')
+        self.assertEqual(edge_opts['tts_pitch'], 10)
+
+        ui._select_tts_provider('fpt')
+        ui.update_idletasks()
+        self.assertTrue(ui.speaker_menu.instate(['disabled']))
+        with self.assertRaisesRegex(ValueError, 'FPT.AI'):
+            ui._voice_options()
+        ui.tts_api_key.set('fpt-secret-123')
+        ui.voice_menu.current(1)  # leminh
+        ui._voice_changed()
+        self.assertEqual(ui._voice_options()['tts_voice'], 'leminh')
+        self.assertEqual(ui._voice_options()['tts_api_key'], 'fpt-secret-123')
+
+        ui._select_tts_provider('viettel')
+        ui.update_idletasks()
+        self.assertEqual(len(ui.voice_menu['values']), len(pipeline.VIETTEL_VOICES))
+        ui.tts_api_key.set('vt-token-xyz')
+        ui.voice_menu.current(3)  # hn-thanhtung
+        ui._voice_changed()
+        ui.close()
+
+        self.ui = App()
+        self.ui.withdraw()
+        self.assertEqual(self.ui._active_tts_provider, 'viettel')
+        opts = self.ui._voice_options()
+        self.assertEqual(opts['tts_provider'], 'viettel')
+        self.assertEqual(opts['tts_voice'], 'hn-thanhtung')
+        self.assertEqual(opts['tts_api_key'], 'vt-token-xyz')
+        self.ui._select_tts_provider('fpt')
+        self.assertEqual(self.ui.tts_api_key.get(), 'fpt-secret-123')
+        self.ui._select_tts_provider('edge')
+        self.assertEqual(self.ui._voice_options()['tts_pitch'], 10)
+
+
+class OnlineTtsTests(unittest.TestCase):
+    @staticmethod
+    def _sample_wav_bytes(sample_rate: int = 24000, frames: int = 240) -> bytes:
+        import io
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as wf:
+            wf.setparams((1, 2, sample_rate, 0, 'NONE', ''))
+            wf.writeframes(b'\x01\x02' * frames)
+        return buf.getvalue()
+
+    def test_edge_tts_uses_rate_pitch_and_handles_punctuation(self):
+        wav_bytes = self._sample_wav_bytes()
+        calls = []
+
+        class FakeCommunicate:
+            def __init__(self, text, *, voice, rate, pitch):
+                calls.append((text, voice, rate, pitch))
+
+            def save_sync(self, dest):
+                Path(dest).write_bytes(wav_bytes)
+
+        fake_mod = ModuleType('edge_tts')
+        fake_mod.Communicate = FakeCommunicate
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'edge_tts': fake_mod}):
+            out = Path(tmp) / 'edge.wav'
+            nframes = pipeline.synthesize_online_voice(
+                'edge', 'vi-VN-NamMinhNeural', 'Xin chào cả nhà!', out,
+                speed=1.1, pitch=5,
+            )
+            self.assertEqual(nframes, 240)
+            self.assertEqual(calls, [('Xin chào cả nhà!', 'vi-VN-NamMinhNeural', '+10%', '+5Hz')])
+
+            silent = Path(tmp) / 'punct.wav'
+            self.assertEqual(pipeline.synthesize_online_voice('edge', 'vi-VN-HoaiMyNeural', '...', silent), 0)
+            self.assertEqual(len(calls), 1)
+
+    def test_fpt_tts_pads_short_text_and_polls_async_url(self):
+        import io
+        import json
+        from urllib.error import HTTPError
+
+        wav_bytes = self._sample_wav_bytes()
+        reqs = []
+        poll_count = {'n': 0}
+
+        class FakeResp:
+            def __init__(self, body: bytes, ctype: str = 'application/json'):
+                self._body = body
+                self.headers = {'Content-Type': ctype}
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=30):
+            reqs.append((req.full_url, dict(req.header_items()), req.data))
+            if 'api.fpt.ai' in req.full_url:
+                return FakeResp(json.dumps({'error': 0, 'async': 'https://cdn.example/fpt.mp3'}).encode('utf-8'))
+            poll_count['n'] += 1
+            if poll_count['n'] == 1:
+                raise HTTPError(req.full_url, 404, 'Not Found', {}, io.BytesIO(b''))
+            return FakeResp(wav_bytes, 'audio/wav')
+
+        with tempfile.TemporaryDirectory() as tmp, patch('pipeline.urlopen', side_effect=fake_urlopen), \
+                patch('pipeline.time.sleep'):
+            out = Path(tmp) / 'fpt.wav'
+            frames = pipeline.synthesize_online_voice(
+                'fpt', 'banmai', 'Ừ', out, speed=1.2, api_key='fpt-key-1',
+            )
+            self.assertEqual(frames, 240)
+            self.assertEqual(reqs[0][0], 'https://api.fpt.ai/hmi/tts/v5')
+            self.assertEqual(reqs[0][2].decode('utf-8'), 'Ừ...')
+            hdrs = {k.lower(): v for k, v in reqs[0][1].items()}
+            self.assertEqual(hdrs['voice'], 'banmai')
+            self.assertEqual(hdrs['speed'], '2')
+            self.assertEqual(poll_count['n'], 2)
+
+    def test_viettel_tts_returns_wav_and_reports_json_error(self):
+        import json
+
+        wav_bytes = self._sample_wav_bytes()
+        captured = []
+
+        class FakeResp:
+            def __init__(self, body: bytes, ctype: str):
+                self._body = body
+                self.headers = {'Content-Type': ctype}
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_ok(req, timeout=35):
+            captured.append(json.loads(req.data.decode('utf-8')))
+            return FakeResp(wav_bytes, 'audio/wav')
+
+        with tempfile.TemporaryDirectory() as tmp, patch('pipeline.urlopen', side_effect=fake_ok):
+            out = Path(tmp) / 'vt.wav'
+            frames = pipeline.synthesize_online_voice(
+                'viettel', 'hcm-diemmy', 'Xin chào Việt Nam', out, speed=1.2, api_key='vt-tok',
+            )
+            self.assertEqual(frames, 240)
+            self.assertEqual(captured[0]['voice'], 'hcm-diemmy')
+            self.assertEqual(captured[0]['token'], 'vt-tok')
+            self.assertEqual(captured[0]['tts_return_option'], 2)
+
+        def fake_json_err(req, timeout=35):
+            return FakeResp(json.dumps({'code': 401, 'vi_message': 'Token hết hạn'}).encode('utf-8'), 'application/json')
+
+        with tempfile.TemporaryDirectory() as tmp, patch('pipeline.urlopen', side_effect=fake_json_err):
+            with self.assertRaisesRegex(RuntimeError, 'Token hết hạn'):
+                pipeline.synthesize_online_voice(
+                    'viettel', 'hn-quynhanh', 'Thử nghiệm', Path(tmp) / 'vt2.wav', api_key='bad',
+                )
+
+    def test_supervisor_scopes_tts_api_key_only_to_render_and_preview(self):
+        seen_envs = []
+
+        class FakeProc:
+            def __init__(self, env):
+                seen_envs.append(env)
+                self.stdin = Mock()
+                self.stdin.__enter__ = Mock(return_value=self.stdin)
+                self.stdin.__exit__ = Mock(return_value=False)
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(
+                'src', Path(tmp),
+                translator='gemini', translator_api_key='tr-secret',
+                tts_provider='fpt', tts_voice='banmai', tts_api_key='tts-secret',
+            )
+            job = VideoJob(cfg, Mock(), Mock(), Event(), Mock())
+            job.dest = Path(tmp)
+            with patch('supervisor.subprocess.Popen', side_effect=lambda cmd, env, **kw: FakeProc(env)), \
+                    patch.object(job, '_watch'), patch('supervisor._windows_job', return_value=None):
+                job._execute(('recognize', 'translate', 'render', 'voice_preview'), 60)
+
+        self.assertEqual(len(seen_envs), 4)
+        for env in seen_envs:
+            self.assertNotIn('tts-secret', env['DORA_VIDEO_CONFIG'])
+            self.assertNotIn('tr-secret', env['DORA_VIDEO_CONFIG'])
+        self.assertNotIn('DORA_TTS_API_KEY', seen_envs[0])
+        self.assertNotIn('DORA_TTS_API_KEY', seen_envs[1])
+        self.assertEqual(seen_envs[2]['DORA_TTS_API_KEY'], 'tts-secret')
+        self.assertEqual(seen_envs[3]['DORA_TTS_API_KEY'], 'tts-secret')
+        self.assertEqual(seen_envs[1]['DORA_TRANSLATOR_API_KEY'], 'tr-secret')
+        self.assertNotIn('DORA_TRANSLATOR_API_KEY', seen_envs[2])
+
 
 if __name__ == '__main__':
     unittest.main()
