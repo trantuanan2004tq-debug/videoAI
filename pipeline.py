@@ -266,6 +266,22 @@ def _decode_audio_to_wav(src: Path, dst: Path, *, sample_rate: int = 24000) -> i
         return wf.getnframes()
 
 
+_ONLINE_TTS_STRIP_RE = re.compile(
+    r'[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef'
+    r'\U00010000-\U0010ffff*_`#~<>|\\\x00-\x1f\x7f]+'
+)
+_ONLINE_TTS_STRICT_RE = re.compile(r'[^0-9A-Za-zÀ-ỹ\s.,?!-]+')
+
+
+def _sanitize_online_tts_text(text: str, *, strict: bool = False) -> str:
+    cleaned = _ONLINE_TTS_STRIP_RE.sub(' ', text or '')
+    cleaned = re.sub(r'\[[^\]]*\]', ' ', cleaned)
+    if strict:
+        cleaned = _ONLINE_TTS_STRICT_RE.sub(' ', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned
+
+
 def _edge_rate_str(speed: float) -> str:
     pct = int(round((normalize_voice_speed(speed) - 1.0) * 100))
     return f'{pct:+d}%'
@@ -285,6 +301,7 @@ def _synthesize_edge_tts(
     pitch: int = DEFAULT_VOICE_PITCH,
     stop: Event | None = None,
     log: Callable[[str], None] | None = None,
+    allow_skip: bool = False,
 ) -> int:
     try:
         import edge_tts
@@ -294,18 +311,25 @@ def _synthesize_edge_tts(
             'Hãy cập nhật bộ cài DoRa Studio (.exe) mới nhất hoặc chạy: pip install edge-tts'
         ) from exc
 
-    voice_code, _ = select_online_voice('edge', voice_id)
+    voice_code, voice_label = select_online_voice('edge', voice_id)
+    cleaned = _sanitize_online_tts_text(text)
+    if not _has_spoken_text(cleaned):
+        return _write_empty_wav(path, RATE)
+
     rate_s = _edge_rate_str(speed)
     pitch_s = _edge_pitch_str(pitch)
     raw_mp3 = path.with_suffix('.edge.mp3')
+    retry_delays = (2.0, 5.0, 9.0, 14.0)
     last_exc: Exception | None = None
+    tried_strict = False
+    current_text = cleaned
     try:
-        for attempt in range(3):
+        for attempt in range(len(retry_delays) + 1):
             if stop and stop.is_set():
                 raise Cancelled('Đã yêu cầu dừng.')
             try:
                 raw_mp3.unlink(missing_ok=True)
-                comm = edge_tts.Communicate(text, voice=voice_code, rate=rate_s, pitch=pitch_s)
+                comm = edge_tts.Communicate(current_text, voice=voice_code, rate=rate_s, pitch=pitch_s)
                 if hasattr(comm, 'save_sync'):
                     comm.save_sync(str(raw_mp3))
                 else:
@@ -317,15 +341,38 @@ def _synthesize_edge_tts(
                 raise
             except Exception as exc:
                 last_exc = exc
-            if attempt < 2:
-                delay = float(attempt + 1)
+                exc_name = type(exc).__name__
+                is_conn_drop = (
+                    exc_name == 'ConnectionClosedBeforeAudio'
+                    or 'closed the connection' in str(exc).lower()
+                )
+                is_no_audio = exc_name == 'NoAudioReceived' or 'no audio' in str(exc).lower()
+                if is_no_audio and not is_conn_drop:
+                    if not tried_strict:
+                        tried_strict = True
+                        strict_text = _sanitize_online_tts_text(current_text, strict=True)
+                        if strict_text and strict_text != current_text and _has_spoken_text(strict_text):
+                            current_text = strict_text
+                            if log:
+                                log('Edge Neural: lọc bớt ký tự đặc biệt rồi thử đọc lại câu này…')
+                            continue
+                    if allow_skip:
+                        if log:
+                            log(f'Cảnh báo Edge Neural: bỏ qua 1 câu không đọc được ("{current_text[:40]}").')
+                        return _write_empty_wav(path, RATE)
+            if attempt < len(retry_delays):
+                delay = retry_delays[attempt]
                 if log:
-                    log(f'Edge Neural tạm gián đoạn ({last_exc}), thử lại sau {int(delay)}s…')
+                    log(f'Edge Neural ({voice_code}) tạm gián đoạn/quá tải, đợi {int(delay)}s rồi thử lại ({attempt + 2}/{len(retry_delays) + 1})…')
                 if stop and stop.wait(delay):
                     raise Cancelled('Đã yêu cầu dừng.')
                 elif not stop:
                     time.sleep(delay)
-        raise RuntimeError(f'Edge Neural TTS lỗi: {last_exc}. Kiểm tra kết nối Internet.') from last_exc
+        raise RuntimeError(
+            f'Edge Neural ({voice_label}) tạm bị Microsoft giới hạn hoặc quá tải ({type(last_exc).__name__}). '
+            'Hãy thử: (1) Đổi sang giọng "Nam Minh", (2) Tắt VPN/Proxy hoặc thử lại sau 1–2 phút, '
+            'hoặc (3) Chuyển sang "Piper (Offline)" / "FPT.AI" / "Viettel AI".'
+        ) from last_exc
     finally:
         raw_mp3.unlink(missing_ok=True)
 
@@ -539,15 +586,20 @@ def synthesize_online_voice(
     api_key: str = '',
     stop: Event | None = None,
     log: Callable[[str], None] | None = None,
+    allow_skip: bool = False,
 ) -> int:
-    if not _has_spoken_text(text):
+    cleaned = _sanitize_online_tts_text(text)
+    if not _has_spoken_text(cleaned):
         return _write_empty_wav(path, RATE)
     if provider == 'edge':
-        return _synthesize_edge_tts(voice_id, text, path, speed=speed, pitch=pitch, stop=stop, log=log)
+        return _synthesize_edge_tts(
+            voice_id, cleaned, path, speed=speed, pitch=pitch,
+            stop=stop, log=log, allow_skip=allow_skip,
+        )
     if provider == 'fpt':
-        return _synthesize_fpt_tts(voice_id, text, path, speed=speed, api_key=api_key, stop=stop, log=log)
+        return _synthesize_fpt_tts(voice_id, cleaned, path, speed=speed, api_key=api_key, stop=stop, log=log)
     if provider == 'viettel':
-        return _synthesize_viettel_tts(voice_id, text, path, speed=speed, api_key=api_key, stop=stop, log=log)
+        return _synthesize_viettel_tts(voice_id, cleaned, path, speed=speed, api_key=api_key, stop=stop, log=log)
     raise ValueError(f'Bộ tạo giọng đọc không hợp lệ: {provider}')
 
 
@@ -2107,6 +2159,7 @@ class Pipeline:
             api_key=self.cfg.tts_api_key,
             stop=self.stop,
             log=self.log,
+            allow_skip=True,
         )
 
     def separate(self, audio: Path) -> Path:
@@ -2151,6 +2204,7 @@ class Pipeline:
         total = round(duration * RATE)
         gap_pad = round(0.04 * RATE)
         cursor = 0
+        online_calls = 0
         with wave.open(str(outpath), 'wb') as out:
             out.setnchannels(1); out.setsampwidth(2); out.setframerate(RATE)
             for i, s in enumerate(rows, 1):
@@ -2167,6 +2221,10 @@ class Pipeline:
                         cursor = natural_end
                     self.progress(65 + 23 * i / len(rows))
                     continue
+                if self.cfg.tts_provider == 'edge' and online_calls > 0:
+                    if self.stop.wait(0.3):
+                        raise Cancelled('Đã yêu cầu dừng.')
+                online_calls += 1
                 mp3, pcm = self.work / 'tts_source.wav', self.work / 'tts.wav'
                 self.synthesize(voice, s.vi, mp3)
                 self.check()

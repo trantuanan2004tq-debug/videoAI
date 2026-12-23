@@ -418,6 +418,66 @@ class OnlineTtsTests(unittest.TestCase):
             self.assertEqual(pipeline.synthesize_online_voice('edge', 'vi-VN-HoaiMyNeural', '...', silent), 0)
             self.assertEqual(len(calls), 1)
 
+            # Stray Chinese characters, emojis, and [tags] are stripped before calling Edge TTS.
+            mixed = Path(tmp) / 'mixed.wav'
+            self.assertEqual(
+                pipeline.synthesize_online_voice('edge', 'vi-VN-HoaiMyNeural', '[nhạc] Xin chào 哈哈哈 😀!', mixed),
+                240,
+            )
+            self.assertEqual(calls[-1][0], 'Xin chào !')
+
+            # Plain NoAudioReceived retries with strict text, and skips single unpronounceable segment in dubbing.
+            class NoAudioReceived(Exception):
+                pass
+
+            class ConnectionClosedBeforeAudio(NoAudioReceived):
+                pass
+
+            seen_texts = []
+
+            class StrictFallbackComm:
+                def __init__(self, text, *, voice, rate, pitch):
+                    seen_texts.append(text)
+                    self._text = text
+
+                def save_sync(self, dest):
+                    if '@' in self._text:
+                        raise NoAudioReceived('The service finished without audio')
+                    Path(dest).write_bytes(wav_bytes)
+
+            fake_mod.Communicate = StrictFallbackComm
+            out_strict = Path(tmp) / 'strict.wav'
+            self.assertEqual(
+                pipeline.synthesize_online_voice('edge', 'vi-VN-HoaiMyNeural', 'Chào @bạn!', out_strict, allow_skip=True),
+                240,
+            )
+            self.assertEqual(seen_texts, ['Chào @bạn!', 'Chào bạn!'])
+
+            class AlwaysNoAudioComm:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def save_sync(self, dest):
+                    raise NoAudioReceived('No audio')
+
+            fake_mod.Communicate = AlwaysNoAudioComm
+            self.assertEqual(
+                pipeline.synthesize_online_voice('edge', 'vi-VN-HoaiMyNeural', 'Câu lỗi', Path(tmp) / 'skip.wav', allow_skip=True),
+                0,
+            )
+
+            class AlwaysDroppedComm:
+                def __init__(self, *a, **kw):
+                    pass
+
+                def save_sync(self, dest):
+                    raise ConnectionClosedBeforeAudio('The service closed the connection before sending any audio')
+
+            fake_mod.Communicate = AlwaysDroppedComm
+            with patch('pipeline.time.sleep'):
+                with self.assertRaisesRegex(RuntimeError, 'Nam Minh'):
+                    pipeline.synthesize_online_voice('edge', 'vi-VN-HoaiMyNeural', 'Xin chào', Path(tmp) / 'drop.wav')
+
     def test_fpt_tts_pads_short_text_and_polls_async_url(self):
         import io
         import json
