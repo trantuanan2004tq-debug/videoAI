@@ -1128,6 +1128,22 @@ def _http_post_json(
     raise RuntimeError('Không nhận được phản hồi từ máy chủ dịch AI.')
 
 
+def _gemini_generation_config(model: str) -> dict:
+    cfg: dict = {
+        'responseMimeType': 'application/json',
+        'maxOutputTokens': 4096,
+    }
+    lower = model.lower()
+    if any(tag in lower for tag in ('gemini-3', 'gemini-4', 'helium')):
+        # Gemini 3.x/4.x warn that custom low temperature can cause looping/timeouts,
+        # and default to medium/high thinking unless thinkingLevel is lowered.
+        level = 'minimal' if 'flash-lite' in lower else 'low'
+        cfg['thinkingConfig'] = {'thinkingLevel': level}
+    else:
+        cfg['temperature'] = 0.25
+    return cfg
+
+
 def _call_gemini(
     system_prompt: str,
     user_prompt: str,
@@ -1135,32 +1151,48 @@ def _call_gemini(
     api_key: str,
     stop: Event,
     log: Callable[[str], None] | None = None,
+    *,
+    timeout: int = 60,
+    max_retries: int = 2,
 ) -> tuple[str, str]:
     key = api_key.strip()
     if not key:
         raise RuntimeError('Chưa nhập Gemini API Key. Lấy key miễn phí tại aistudio.google.com/apikey rồi dán vào ứng dụng.')
+    if key.startswith('gsk_'):
+        raise RuntimeError('Key bắt đầu bằng "gsk_" là API Key của Groq, không phải Gemini. Hãy chuyển sang tab "Groq / OpenAI" rồi dán key vào đó.')
     requested = (model or PROVIDER_DEFAULTS['gemini']['model']).strip()
     candidates = [requested] + [m for m in GEMINI_FREE_FALLBACKS if m != requested]
-    last_404: Exception | None = None
+    last_err: Exception | None = None
+    timeout_fallbacks = 0
     for idx, candidate in enumerate(candidates):
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent'
         payload = {
             'systemInstruction': {'parts': [{'text': system_prompt}]},
             'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
-            'generationConfig': {
-                'temperature': 0.25,
-                'responseMimeType': 'application/json',
-            },
+            'generationConfig': _gemini_generation_config(candidate),
         }
         try:
-            data = _http_post_json(url, payload, {'x-goog-api-key': key}, stop, log=log)
+            data = _http_post_json(
+                url, payload, {'x-goog-api-key': key}, stop,
+                timeout=timeout, max_retries=max_retries, log=log,
+            )
         except _HttpStatusError as exc:
-            if exc.code == 404 and idx + 1 < len(candidates):
-                last_404 = exc
+            if exc.code in (404, 503) and idx + 1 < len(candidates):
+                last_err = exc
                 if log:
-                    log(f'Gemini model "{candidate}" chưa khả dụng trên tài khoản này, chuyển sang model miễn phí "{candidates[idx + 1]}"…')
+                    log(f'Gemini "{candidate}" tạm không khả dụng (HTTP {exc.code}), chuyển sang "{candidates[idx + 1]}"…')
                 continue
             raise RuntimeError(f'Gemini API: {exc}') from exc
+        except RuntimeError as exc:
+            if 'timed out' in str(exc).lower() and timeout_fallbacks < 1 and idx + 1 < len(candidates):
+                timeout_fallbacks += 1
+                last_err = exc
+                if log:
+                    log(f'Gemini "{candidate}" phản hồi chậm (timeout), thử sang "{candidates[idx + 1]}"…')
+                continue
+            raise RuntimeError(
+                f'{exc}. Kiểm tra mạng / VPN / Proxy hoặc thử đổi sang tab Groq / OpenAI.'
+            ) from exc
         cands = data.get('candidates') or []
         parts = (((cands[0] if cands else {}) or {}).get('content') or {}).get('parts') or []
         text = ''.join(p.get('text', '') for p in parts if isinstance(p, dict)).strip()
@@ -1168,7 +1200,7 @@ def _call_gemini(
             block = ((data.get('promptFeedback') or {}).get('blockReason') or '')
             raise RuntimeError(f'Gemini không trả về nội dung dịch{f" ({block})" if block else ""}.')
         return text, candidate
-    raise RuntimeError(f'Gemini API: không tìm thấy model miễn phí khả dụng ({last_404}).')
+    raise RuntimeError(f'Gemini API: không tìm thấy model miễn phí khả dụng ({last_err}).')
 
 
 def _openai_chat_url(base_url: str) -> str:
@@ -1188,10 +1220,15 @@ def _call_openai_compat(
     api_key: str,
     stop: Event,
     log: Callable[[str], None] | None = None,
+    *,
+    timeout: int = 60,
+    max_retries: int = 2,
 ) -> tuple[str, str]:
     key = api_key.strip()
     if not key:
         raise RuntimeError('Chưa nhập API Key cho Groq / OpenAI-compatible. Lấy key miễn phí tại console.groq.com hoặc openrouter.ai.')
+    if key.startswith('AIza'):
+        raise RuntimeError('Key bắt đầu bằng "AIza" là API Key của Gemini. Hãy chuyển sang tab "Gemini (Free)" rồi dán key vào đó.')
     chosen_model = (model or PROVIDER_DEFAULTS['openai']['model']).strip()
     url = _openai_chat_url(base_url)
     headers = {'Authorization': f'Bearer {key}'}
@@ -1207,7 +1244,10 @@ def _call_openai_compat(
         ],
     }
     try:
-        data = _http_post_json(url, payload, headers, stop, log=log)
+        data = _http_post_json(
+            url, payload, headers, stop,
+            timeout=timeout, max_retries=max_retries, log=log,
+        )
     except _HttpStatusError as exc:
         raise RuntimeError(f'OpenAI/Groq API: {exc}') from exc
     choices = data.get('choices') or []
@@ -1228,6 +1268,9 @@ def _call_ollama(
     base_url: str,
     stop: Event,
     log: Callable[[str], None] | None = None,
+    *,
+    timeout: int = 180,
+    max_retries: int = 1,
 ) -> tuple[str, str]:
     chosen_model = (model or PROVIDER_DEFAULTS['ollama']['model']).strip()
     root_url = (base_url or PROVIDER_DEFAULTS['ollama']['base_url']).strip().rstrip('/')
@@ -1245,7 +1288,7 @@ def _call_ollama(
         ],
     }
     try:
-        data = _http_post_json(url, payload, {}, stop, timeout=180, max_retries=1, log=log)
+        data = _http_post_json(url, payload, {}, stop, timeout=timeout, max_retries=max_retries, log=log)
     except _HttpStatusError as exc:
         if exc.code == 404:
             raise RuntimeError(
@@ -1278,11 +1321,11 @@ def test_translator_connection(
     sys_p, usr_p = _build_translation_prompt(sample, style, [], {})
     stop = Event()
     if provider == 'gemini':
-        raw, used_model = _call_gemini(sys_p, usr_p, model, api_key, stop)
+        raw, used_model = _call_gemini(sys_p, usr_p, model, api_key, stop, timeout=20, max_retries=0)
     elif provider == 'openai':
-        raw, used_model = _call_openai_compat(sys_p, usr_p, model, base_url, api_key, stop)
+        raw, used_model = _call_openai_compat(sys_p, usr_p, model, base_url, api_key, stop, timeout=20, max_retries=0)
     elif provider == 'ollama':
-        raw, used_model = _call_ollama(sys_p, usr_p, model, base_url, stop)
+        raw, used_model = _call_ollama(sys_p, usr_p, model, base_url, stop, timeout=45, max_retries=0)
     else:
         raise ValueError(f'Bộ dịch không hợp lệ: {provider}')
     mapped, _ = _parse_translation_json(raw)

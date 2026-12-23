@@ -1,7 +1,7 @@
 """Application and bundled runtime versions for DoRa Studio."""
 from __future__ import annotations
 
-APP_VERSION = '2.0.6'
+APP_VERSION = '2.0.7'
 RUNTIME_VERSION = '2'
 GITHUB_REPO = 'trantuanan2004tq-debug/videoAI'
 MANIFEST_URL = f'https://github.com/{GITHUB_REPO}/releases/latest/download/update-manifest.json'

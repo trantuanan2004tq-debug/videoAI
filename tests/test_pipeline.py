@@ -636,6 +636,27 @@ class AiTranslatorTests(unittest.TestCase):
         self.assertIn('Xin chào', text)
         self.assertEqual(len(calls), 2)
 
+        cfg_38 = pl._gemini_generation_config('gemini-3.8-flash')
+        self.assertNotIn('temperature', cfg_38)
+        self.assertEqual(cfg_38['thinkingConfig'], {'thinkingLevel': 'low'})
+        cfg_lite = pl._gemini_generation_config('gemini-3.5-flash-lite')
+        self.assertEqual(cfg_lite['thinkingConfig'], {'thinkingLevel': 'minimal'})
+
+        with self.assertRaisesRegex(RuntimeError, 'Groq'):
+            pl._call_gemini('sys', 'usr', 'gemini-3.8-flash', 'gsk_wrong_tab', Event())
+        with self.assertRaisesRegex(RuntimeError, 'Gemini'):
+            pl._call_openai_compat('sys', 'usr', 'qwen/qwen3.8-27b', '', 'AIzaWrongTab', Event())
+
+        def fake_timeout_then_ok(url, payload, headers, stop, **kw):
+            if 'gemini-3.8-flash' in url:
+                raise RuntimeError('Không kết nối được máy chủ dịch AI: The read operation timed out')
+            return {'candidates': [{'content': {'parts': [{'text': '{"items":[{"id":1,"vi":"Ổn rồi"}]}'}]}}]}
+
+        with patch.object(pl, '_http_post_json', side_effect=fake_timeout_then_ok):
+            text2, used2 = pl._call_gemini('sys', 'usr', 'gemini-3.8-flash', 'AIzaValidKey', Event())
+        self.assertEqual(used2, 'gemini-3.5-flash-lite')
+        self.assertIn('Ổn rồi', text2)
+
     def test_openai_compat_and_ollama_clients_and_secret_stripping(self):
         import pipeline as pl
         with patch.object(pl, '_http_post_json', return_value={
