@@ -606,6 +606,119 @@ class OnlineTtsTests(unittest.TestCase):
         self.assertEqual(seen_envs[1]['DORA_TRANSLATOR_API_KEY'], 'tr-secret')
         self.assertNotIn('DORA_TRANSLATOR_API_KEY', seen_envs[2])
 
+    def test_edge_voice_failover_switches_to_multilingual_and_remembers_working_voice(self):
+        import sys
+        import types
+
+        wav_bytes = self._sample_wav_bytes()
+        called_voices = []
+
+        class ConnectionClosedBeforeAudio(Exception):
+            pass
+
+        class FailHoaiMyComm:
+            def __init__(self, text, voice, rate='+0%', pitch='+0Hz', **kw):
+                called_voices.append(voice)
+                self._voice = voice
+
+            def save_sync(self, dest):
+                if self._voice == 'vi-VN-HoaiMyNeural':
+                    raise ConnectionClosedBeforeAudio('closed before audio')
+                Path(dest).write_bytes(wav_bytes)
+
+        fake_mod = types.SimpleNamespace(Communicate=FailHoaiMyComm)
+        state = {'provider': 'edge', 'voice': 'vi-VN-HoaiMyNeural', 'dead_voices': set(), 'piper': None}
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {'edge_tts': fake_mod}), \
+                patch('pipeline.time.sleep'):
+            frames1 = pipeline.synthesize_online_voice(
+                'edge', 'vi-VN-HoaiMyNeural', 'Xin chào cả nhà', Path(tmp) / 'seg1.wav',
+                log=logs.append, allow_skip=True, edge_state=state,
+            )
+            self.assertEqual(frames1, 240)
+            self.assertEqual(state['voice'], 'en-US-EmmaMultilingualNeural')
+            self.assertIn('vi-VN-HoaiMyNeural', state['dead_voices'])
+            self.assertEqual(
+                called_voices,
+                ['vi-VN-HoaiMyNeural', 'vi-VN-HoaiMyNeural', 'en-US-EmmaMultilingualNeural'],
+            )
+
+            called_voices.clear()
+            frames2 = pipeline.synthesize_online_voice(
+                'edge', 'vi-VN-HoaiMyNeural', 'Câu thứ hai', Path(tmp) / 'seg2.wav',
+                log=logs.append, allow_skip=True, edge_state=state,
+            )
+            self.assertEqual(frames2, 240)
+            self.assertEqual(called_voices, ['en-US-EmmaMultilingualNeural'])
+
+        self.assertEqual(
+            pipeline._edge_fallback_order('vi-VN-NamMinhNeural'),
+            [
+                'vi-VN-NamMinhNeural',
+                'en-US-AndrewMultilingualNeural',
+                'en-US-BrianMultilingualNeural',
+                'vi-VN-HoaiMyNeural',
+            ],
+        )
+
+    def test_edge_dub_falls_back_to_piper_offline_when_all_edge_voices_blocked(self):
+        import sys
+        import types
+
+        wav_bytes = self._sample_wav_bytes()
+        edge_calls = []
+
+        class ConnectionClosedBeforeAudio(Exception):
+            pass
+
+        class AlwaysBlockedComm:
+            def __init__(self, text, voice, rate='+0%', pitch='+0Hz', **kw):
+                edge_calls.append((voice, text))
+
+            def save_sync(self, dest):
+                raise ConnectionClosedBeforeAudio('blocked by Microsoft')
+
+        fake_mod = types.SimpleNamespace(Communicate=AlwaysBlockedComm)
+        fake_piper = object()
+        piper_texts = []
+
+        def fake_synth(voice_obj, spk, text, path, speed=1.0):
+            self.assertIs(voice_obj, fake_piper)
+            piper_texts.append(text)
+            Path(path).write_bytes(wav_bytes)
+            return 240
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            logs = []
+            cfg = Config(
+                'src', tmp_path,
+                tts_provider='edge', tts_voice='vi-VN-HoaiMyNeural', voice=pipeline.VOICES[0].key,
+            )
+            pipe = pipeline.Pipeline(cfg, logs.append, lambda *_: None, Event())
+            pipe.dest = tmp_path
+            pipe.work = tmp_path / '_work'
+            pipe.work.mkdir()
+            rows = [
+                pipeline.Segment(0.0, 1.5, '你好', 'Xin chào'),
+                pipeline.Segment(1.6, 3.0, '谢谢', 'Cảm ơn nhiều'),
+            ]
+            dub_wav = tmp_path / 'voice_vi.wav'
+            with patch.dict(sys.modules, {'edge_tts': fake_mod}), \
+                    patch('pipeline.time.sleep'), \
+                    patch('pipeline.load_voice', return_value=fake_piper) as mock_load, \
+                    patch('pipeline.synthesize_voice', side_effect=fake_synth):
+                pipe.dub(rows, 3.5, dub_wav)
+
+            self.assertTrue(dub_wav.is_file())
+            with wave.open(str(dub_wav), 'rb') as wf:
+                self.assertGreater(wf.getnframes(), 0)
+            mock_load.assert_called_once()
+            self.assertEqual(piper_texts, ['Xin chào', 'Cảm ơn nhiều'])
+            # Edge should only have been attempted on segment 1; segment 2 goes straight to Piper.
+            self.assertTrue(all(txt == 'Xin chào' for _, txt in edge_calls))
+            self.assertTrue(any('Piper Offline' in msg for msg in logs))
+
 
 if __name__ == '__main__':
     unittest.main()

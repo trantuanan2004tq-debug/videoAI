@@ -41,8 +41,22 @@ TTS_PROVIDER_LABELS = {
     'viettel': 'Viettel AI',
 }
 EDGE_VOICES = (
-    ('vi-VN-HoaiMyNeural', 'Hoài My · Nữ Bắc (Tự nhiên)'),
-    ('vi-VN-NamMinhNeural', 'Nam Minh · Nam Bắc (Review / Thuyết minh)'),
+    ('vi-VN-HoaiMyNeural', 'Hoài My · Nữ Việt'),
+    ('vi-VN-NamMinhNeural', 'Nam Minh · Nam Việt'),
+    ('en-US-EmmaMultilingualNeural', 'Emma · Nữ (Đa ngữ)'),
+    ('en-US-AvaMultilingualNeural', 'Ava · Nữ (Biểu cảm)'),
+    ('en-US-AndrewMultilingualNeural', 'Andrew · Nam (Đa ngữ)'),
+    ('en-US-BrianMultilingualNeural', 'Brian · Nam (Tự nhiên)'),
+)
+EDGE_FEMALE_VOICES = (
+    'vi-VN-HoaiMyNeural',
+    'en-US-EmmaMultilingualNeural',
+    'en-US-AvaMultilingualNeural',
+)
+EDGE_MALE_VOICES = (
+    'vi-VN-NamMinhNeural',
+    'en-US-AndrewMultilingualNeural',
+    'en-US-BrianMultilingualNeural',
 )
 FPT_VOICES = (
     ('banmai', 'Ban Mai · Nữ miền Bắc'),
@@ -293,6 +307,25 @@ def _edge_pitch_str(pitch_hz: int) -> str:
     return f'{hz:+d}Hz'
 
 
+def _edge_fallback_order(voice_id: str) -> list[str]:
+    primary = select_online_voice('edge', voice_id)[0]
+    if primary in EDGE_MALE_VOICES:
+        pool = (*EDGE_MALE_VOICES, 'vi-VN-HoaiMyNeural')
+    else:
+        pool = (*EDGE_FEMALE_VOICES, 'vi-VN-NamMinhNeural')
+    return [primary] + [v for v in pool if v != primary]
+
+
+def _create_edge_communicate(edge_tts, text: str, voice: str, rate: str, pitch: str, *, max_retries: int = 1):
+    try:
+        return edge_tts.Communicate(
+            text, voice=voice, rate=rate, pitch=pitch,
+            max_retries=max_retries, retry_delay=1.5,
+        )
+    except TypeError:
+        return edge_tts.Communicate(text, voice=voice, rate=rate, pitch=pitch)
+
+
 def _synthesize_edge_tts(
     voice_id: str,
     text: str,
@@ -303,6 +336,7 @@ def _synthesize_edge_tts(
     stop: Event | None = None,
     log: Callable[[str], None] | None = None,
     allow_skip: bool = False,
+    edge_state: dict | None = None,
 ) -> int:
     try:
         import edge_tts
@@ -312,67 +346,91 @@ def _synthesize_edge_tts(
             'Hãy cập nhật bộ cài DoRa Studio (.exe) mới nhất hoặc chạy: pip install edge-tts'
         ) from exc
 
-    voice_code, voice_label = select_online_voice('edge', voice_id)
+    active_id = edge_state['voice'] if isinstance(edge_state, dict) and edge_state.get('voice') else voice_id
+    voice_code, voice_label = select_online_voice('edge', active_id)
     cleaned = _sanitize_online_tts_text(text)
     if not _has_spoken_text(cleaned):
         return _write_empty_wav(path, RATE)
 
+    if isinstance(edge_state, dict):
+        dead: set[str] = edge_state.setdefault('dead_voices', set())
+        candidates = [v for v in _edge_fallback_order(voice_code) if v not in dead]
+        if not candidates:
+            candidates = [voice_code]
+    else:
+        dead = set()
+        candidates = [voice_code]
+
     rate_s = _edge_rate_str(speed)
     pitch_s = _edge_pitch_str(pitch)
     raw_mp3 = path.with_suffix('.edge.mp3')
-    retry_delays = (2.0, 5.0, 9.0, 14.0)
     last_exc: Exception | None = None
-    tried_strict = False
-    current_text = cleaned
     try:
-        for attempt in range(len(retry_delays) + 1):
-            if stop and stop.is_set():
-                raise Cancelled('Đã yêu cầu dừng.')
-            try:
-                raw_mp3.unlink(missing_ok=True)
-                comm = edge_tts.Communicate(current_text, voice=voice_code, rate=rate_s, pitch=pitch_s)
-                if hasattr(comm, 'save_sync'):
-                    comm.save_sync(str(raw_mp3))
-                else:
-                    asyncio.run(comm.save(str(raw_mp3)))
-                if raw_mp3.is_file() and raw_mp3.stat().st_size > 0:
-                    return _decode_audio_to_wav(raw_mp3, path, sample_rate=RATE)
-                last_exc = RuntimeError('Edge Neural không trả về dữ liệu âm thanh.')
-            except Cancelled:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                exc_name = type(exc).__name__
-                is_conn_drop = (
-                    exc_name == 'ConnectionClosedBeforeAudio'
-                    or 'closed the connection' in str(exc).lower()
-                )
-                is_no_audio = exc_name == 'NoAudioReceived' or 'no audio' in str(exc).lower()
-                if is_no_audio and not is_conn_drop:
-                    if not tried_strict:
-                        tried_strict = True
-                        strict_text = _sanitize_online_tts_text(current_text, strict=True)
-                        if strict_text and strict_text != current_text and _has_spoken_text(strict_text):
-                            current_text = strict_text
-                            if log:
-                                log('Edge Neural: lọc bớt ký tự đặc biệt rồi thử đọc lại câu này…')
-                            continue
-                    if allow_skip:
-                        if log:
-                            log(f'Cảnh báo Edge Neural: bỏ qua 1 câu không đọc được ("{current_text[:40]}").')
-                        return _write_empty_wav(path, RATE)
-            if attempt < len(retry_delays):
-                delay = retry_delays[attempt]
-                if log:
-                    log(f'Edge Neural ({voice_code}) tạm gián đoạn/quá tải, đợi {int(delay)}s rồi thử lại ({attempt + 2}/{len(retry_delays) + 1})…')
-                if stop and stop.wait(delay):
+        for cand_idx, candidate in enumerate(candidates):
+            cand_code, cand_label = select_online_voice('edge', candidate)
+            if cand_idx > 0 and log:
+                log(f'Edge Neural: tự chuyển sang giọng dự phòng "{cand_label}"…')
+            # Polite retries: primary gets 2 outer tries; backup voices get 1 fast try so failover stays snappy.
+            retry_delays = (2.0,) if cand_idx == 0 else ()
+            tried_strict = False
+            current_text = cleaned
+            for attempt in range(len(retry_delays) + 1):
+                if stop and stop.is_set():
                     raise Cancelled('Đã yêu cầu dừng.')
-                elif not stop:
-                    time.sleep(delay)
+                try:
+                    raw_mp3.unlink(missing_ok=True)
+                    comm = _create_edge_communicate(
+                        edge_tts, current_text, cand_code, rate_s, pitch_s,
+                        max_retries=1 if cand_idx == 0 else 0,
+                    )
+                    if hasattr(comm, 'save_sync'):
+                        comm.save_sync(str(raw_mp3))
+                    else:
+                        asyncio.run(comm.save(str(raw_mp3)))
+                    if raw_mp3.is_file() and raw_mp3.stat().st_size > 0:
+                        if isinstance(edge_state, dict):
+                            edge_state['voice'] = cand_code
+                        return _decode_audio_to_wav(raw_mp3, path, sample_rate=RATE)
+                    last_exc = RuntimeError('Edge Neural không trả về dữ liệu âm thanh.')
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    exc_name = type(exc).__name__
+                    is_conn_drop = (
+                        exc_name == 'ConnectionClosedBeforeAudio'
+                        or 'closed the connection' in str(exc).lower()
+                    )
+                    is_no_audio = exc_name == 'NoAudioReceived' or 'no audio' in str(exc).lower()
+                    if is_no_audio and not is_conn_drop:
+                        if not tried_strict:
+                            tried_strict = True
+                            strict_text = _sanitize_online_tts_text(current_text, strict=True)
+                            if strict_text and strict_text != current_text and _has_spoken_text(strict_text):
+                                current_text = strict_text
+                                if log:
+                                    log('Edge Neural: lọc bớt ký tự đặc biệt rồi thử đọc lại câu này…')
+                                continue
+                        if allow_skip:
+                            if log:
+                                log(f'Cảnh báo Edge Neural: bỏ qua 1 câu không đọc được ("{current_text[:40]}").')
+                            return _write_empty_wav(path, RATE)
+                        break  # Plain NoAudioReceived for this voice — move to backup voice if any.
+                if attempt < len(retry_delays):
+                    delay = retry_delays[attempt]
+                    if log:
+                        log(f'Edge Neural ({cand_code}) tạm gián đoạn/quá tải, đợi {int(delay)}s rồi thử lại…')
+                    if stop and stop.wait(delay):
+                        raise Cancelled('Đã yêu cầu dừng.')
+                    elif not stop:
+                        time.sleep(delay)
+            if isinstance(edge_state, dict):
+                dead.add(cand_code)
+
         raise RuntimeError(
             f'Edge Neural ({voice_label}) tạm bị Microsoft giới hạn hoặc quá tải ({type(last_exc).__name__}). '
-            'Hãy thử: (1) Đổi sang giọng "Nam Minh", (2) Tắt VPN/Proxy hoặc thử lại sau 1–2 phút, '
-            'hoặc (3) Chuyển sang "Piper (Offline)" / "FPT.AI" / "Viettel AI".'
+            'Hãy thử chọn "Emma · Nữ (Đa ngữ)" / "Nam Minh · Nam Việt", tắt VPN/Proxy, '
+            'hoặc chuyển sang "Piper (Offline)" / "FPT.AI" / "Viettel AI".'
         ) from last_exc
     finally:
         raw_mp3.unlink(missing_ok=True)
@@ -588,6 +646,7 @@ def synthesize_online_voice(
     stop: Event | None = None,
     log: Callable[[str], None] | None = None,
     allow_skip: bool = False,
+    edge_state: dict | None = None,
 ) -> int:
     cleaned = _sanitize_online_tts_text(text)
     if not _has_spoken_text(cleaned):
@@ -595,7 +654,7 @@ def synthesize_online_voice(
     if provider == 'edge':
         return _synthesize_edge_tts(
             voice_id, cleaned, path, speed=speed, pitch=pitch,
-            stop=stop, log=log, allow_skip=allow_skip,
+            stop=stop, log=log, allow_skip=allow_skip, edge_state=edge_state,
         )
     if provider == 'fpt':
         return _synthesize_fpt_tts(voice_id, cleaned, path, speed=speed, api_key=api_key, stop=stop, log=log)
@@ -2495,6 +2554,8 @@ class Pipeline:
         if self.cfg.tts_provider in ('fpt', 'viettel') and not (self.cfg.tts_api_key or '').strip():
             raise RuntimeError(f'Chưa nhập API Key / Token cho {label}. Hãy dán key vào mục Giọng đọc.')
         self.stage(f'{label} · Sẵn sàng giọng {voice_label}')
+        if self.cfg.tts_provider == 'edge':
+            return {'provider': 'edge', 'voice': voice_code, 'dead_voices': set(), 'piper': None}
         return (self.cfg.tts_provider, voice_code)
 
     def synthesize(self, voice, text, path):
@@ -2502,6 +2563,41 @@ class Pipeline:
         if self.cfg.tts_provider == 'piper':
             synthesize_voice(voice, self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
             return
+        if self.cfg.tts_provider == 'edge':
+            state = voice if isinstance(voice, dict) else {'provider': 'edge', 'voice': self.cfg.tts_voice, 'dead_voices': set(), 'piper': None}
+            if state.get('piper') is not None:
+                synthesize_voice(state['piper'], self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
+                return
+            try:
+                synthesize_online_voice(
+                    'edge',
+                    state.get('voice') or self.cfg.tts_voice,
+                    text,
+                    path,
+                    speed=self.cfg.voice_speed,
+                    pitch=self.cfg.tts_pitch,
+                    stop=self.stop,
+                    log=self.log,
+                    allow_skip=True,
+                    edge_state=state,
+                )
+                return
+            except Cancelled:
+                raise
+            except RuntimeError as exc:
+                # Microsoft Edge blocked/overloaded across all Edge voices on this network:
+                # seamlessly switch to bundled Piper Offline so 5+ minutes of Whisper/AI/Demucs work isn't lost!
+                spec = select_voice(self.cfg.voice, self.cfg.speaker_id)
+                self.log(
+                    f'Cảnh báo: Microsoft Edge Neural đang bị chặn/quá tải trên mạng này ({exc}). '
+                    f'Tự động chuyển sang giọng dự phòng Piper Offline ({spec.describe(self.cfg.speaker_id)}) '
+                    'để hoàn tất xuất video!'
+                )
+                piper_voice = load_voice(self.cfg.voice, self.cfg.speaker_id, self.stage)
+                state['piper'] = piper_voice
+                self.stage('Piper (Dự phòng) · Lồng tiếng và căn thời gian')
+                synthesize_voice(piper_voice, self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
+                return
         synthesize_online_voice(
             self.cfg.tts_provider,
             self.cfg.tts_voice,
@@ -2574,8 +2670,12 @@ class Pipeline:
                         cursor = natural_end
                     self.progress(65 + 23 * i / len(rows))
                     continue
-                if self.cfg.tts_provider == 'edge' and online_calls > 0:
-                    if self.stop.wait(0.3):
+                edge_still_online = (
+                    self.cfg.tts_provider == 'edge'
+                    and not (isinstance(voice, dict) and voice.get('piper') is not None)
+                )
+                if edge_still_online and online_calls > 0:
+                    if self.stop.wait(0.35):
                         raise Cancelled('Đã yêu cầu dừng.')
                 online_calls += 1
                 mp3, pcm = self.work / 'tts_source.wav', self.work / 'tts.wav'

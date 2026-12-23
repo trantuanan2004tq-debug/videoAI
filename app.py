@@ -632,7 +632,12 @@ class App(Tk):
         left.pack(side='left', fill='x', expand=True)
         Label(left, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 11, 'bold')).pack(anchor='w')
         if subtitle:
-            Label(left, text=subtitle, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(1, 0))
+            sub_lbl = Label(
+                left, text=subtitle, bg=THEME['card'], fg=THEME['muted'],
+                font=(UI_FONT, 8), anchor='w', justify='left', wraplength=320,
+            )
+            sub_lbl.pack(fill='x', pady=(1, 0))
+            sub_lbl.bind('<Configure>', lambda e, lbl=sub_lbl: lbl.configure(wraplength=max(1, e.width - 4)))
         body = Frame(inner, bg=THEME['card'])
         body.pack(fill='both', expand=True)
         return outer, body
@@ -899,7 +904,7 @@ class App(Tk):
         tr_card, tr_body = self._card(
             left_col,
             'Bộ dịch AI & Ngữ cảnh',
-            'Dịch theo mạch truyện xuyên suốt video, giữ tên riêng/xưng hô & căn nhịp giọng đọc',
+            'Dịch theo mạch truyện, giữ tên riêng/xưng hô & căn nhịp thoại',
             right_builder=_translator_actions,
             pady=10,
         )
@@ -961,9 +966,13 @@ class App(Tk):
 
         self._translator_hint_label = Label(
             tr_body, textvariable=self._translator_hint_var,
-            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='w', justify='left',
+            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='w', justify='left', wraplength=420,
         )
         self._translator_hint_label.pack(fill='x', pady=(5, 0))
+        self._translator_hint_label.bind(
+            '<Configure>',
+            lambda e: self._translator_hint_label.configure(wraplength=max(1, e.width - 4)),
+        )
 
         # Left Card 3: Progress & Console
         prog_card, prog_body = self._card(left_col, 'Tiến trình & Nhật ký', pady=10)
@@ -1484,7 +1493,7 @@ class App(Tk):
     def _update_online_voice_note(self):
         prov = self._active_tts_provider
         notes = {
-            'edge': 'Microsoft Edge Neural · Miễn phí, không cần API key · Chỉnh được cao độ & tốc độ · Cần mạng.',
+            'edge': 'Microsoft Edge Neural · 6 giọng miễn phí (không cần key) · Tự dự phòng giọng khác / Piper nếu Microsoft quá tải.',
             'fpt': 'FPT.AI Voice Maker · 7 giọng Bắc/Trung/Nam (key miễn phí tại console.fpt.ai) · Tự lưu cục bộ.',
             'viettel': 'Viettel AI TTS · 16 giọng Bắc/Trung/Nam (token tại viettelai.vn/dashboard/token) · Tự lưu cục bộ.',
         }
