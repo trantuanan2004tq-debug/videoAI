@@ -13,6 +13,7 @@ import tempfile
 import time
 import wave
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from threading import Event
 from typing import Callable
@@ -668,7 +669,7 @@ TRANSLATION_STYLES = {
 }
 PROVIDER_DEFAULTS = {
     'gemini': {
-        'model': 'gemini-3.8-flash',
+        'model': 'gemini-3.5-flash-lite',
         'base_url': '',
         'api_key': '',
     },
@@ -689,13 +690,22 @@ PROVIDER_DEFAULTS = {
     },
 }
 GEMINI_FREE_FALLBACKS = (
-    'gemini-3.8-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.8-flash',
     'gemini-3.6-flash',
+    'gemini-helium',
     'gemini-4-hydrogen',
-    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
 )
-LLM_BATCH_SIZE = 25
+GROQ_FREE_FALLBACKS = (
+    'qwen/qwen3.8-27b',
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b',
+    'llama-3.3-70b-versatile',
+    'llama-3.1-8b-instant',
+)
+LLM_BATCH_SIZE = 40
 
 
 MUSIC_MODES = ('demucs', 'fast', 'off')
@@ -956,7 +966,7 @@ def _missing_marian_files(folder: Path) -> list[str]:
     return [*missing, 'trọng số PyTorch/Safetensors']
 
 
-def _marian_model_dir(model: str, log: Callable[[str], None]) -> Path:
+def _marian_model_dir(model: str, log: Callable[[str], None], *, force: bool = False) -> Path:
     folder = Path(model)
     if folder.is_dir():
         missing = _missing_marian_files(folder)
@@ -969,28 +979,33 @@ def _marian_model_dir(model: str, log: Callable[[str], None]) -> Path:
 
     cached = None
     missing = []
-    try:
-        cached = Path(snapshot_download(model, local_files_only=True))
-        missing = _missing_marian_files(cached)
-    except LocalEntryNotFoundError:
-        pass
-    except OSError as exc:
-        raise RuntimeError(f'MarianMT không đọc được bộ nhớ đệm của {model}: {exc}') from exc
-    if cached is not None and not missing:
-        log('MarianMT: dùng mô hình đã lưu.')
-        return cached
+    if not force:
+        try:
+            cached = Path(snapshot_download(model, local_files_only=True))
+            missing = _missing_marian_files(cached)
+        except LocalEntryNotFoundError:
+            pass
+        except OSError as exc:
+            raise RuntimeError(f'MarianMT không đọc được bộ nhớ đệm của {model}: {exc}') from exc
+        if cached is not None and not missing:
+            log('MarianMT: dùng mô hình đã lưu.')
+            return cached
 
-    detail = f'Thiếu tệp hoặc có tệp rỗng: {", ".join(missing)}.' if missing else 'Chưa có mô hình trong bộ nhớ đệm.'
+    detail = (
+        'Tệp trong bộ nhớ đệm bị hỏng, tải lại sạch.' if force
+        else f'Thiếu tệp hoặc có tệp rỗng: {", ".join(missing)}.' if missing
+        else 'Chưa có mô hình trong bộ nhớ đệm.'
+    )
     if constants.HF_HUB_OFFLINE:
         raise RuntimeError(f'MarianMT chưa sẵn sàng để chạy offline. {detail} Kết nối Internet để tải mô hình một lần.')
 
     log(f'MarianMT: đang tải mô hình {model}. {detail}')
     try:
         # A zero-byte file can still be registered in the Hub cache.
-        force_download = cached is not None and any(
+        force_download = force or (cached is not None and any(
             path.is_file() and path.stat().st_size == 0
             for path in (cached / name for name in (*MARIAN_REQUIRED_FILES, *MARIAN_WEIGHTS))
-        )
+        ))
         folder = Path(snapshot_download(
             model,
             allow_patterns=('*.json', '*.spm', 'model*.safetensors', 'pytorch_model*.bin'),
@@ -1464,27 +1479,57 @@ def _build_translation_prompt(
     return system_prompt, user_prompt
 
 
+_TRAILING_COMMA_RE = re.compile(r',(\s*[}\]])')
+_HAN_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
+_VI_LATIN_RE = re.compile(r'[A-Za-zÀ-ỹ]')
+
+
+def _is_untranslated_chinese(text: str) -> bool:
+    han = len(_HAN_CHAR_RE.findall(text or ''))
+    if han < 3:
+        return False
+    latin = len(_VI_LATIN_RE.findall(text or ''))
+    return han > latin
+
+
 def _extract_json_text(raw: str) -> str:
-    text = _THINK_RE.sub('', raw or '').strip()
+    text = (raw or '').lstrip('\ufeff').strip()
+    text = _THINK_RE.sub('', text).strip()
     if '<think>' in text.lower():
         idx = text.lower().find('<think>')
         tail_brace = text.find('{', idx)
-        text = text[tail_brace:].strip() if tail_brace >= 0 else text[:idx].strip()
+        tail_bracket = text.find('[', idx)
+        starts = [p for p in (tail_brace, tail_bracket) if p >= 0]
+        text = text[min(starts):].strip() if starts else text[:idx].strip()
     fence = _FENCE_RE.search(text)
     if fence:
         text = fence.group(1).strip()
     return text
 
 
-def _parse_translation_json(raw: str) -> tuple[dict[int, str], dict[str, str]]:
-    text = _extract_json_text(raw)
-    data = None
-    for candidate in (text,):
+def _loads_lenient_json(candidate: str):
+    cleaned = candidate.lstrip('\ufeff').strip()
+    if not cleaned:
+        return None
+    for variant in (cleaned, _TRAILING_COMMA_RE.sub(r'\1', cleaned)):
         try:
-            data = json.loads(candidate)
-            break
+            return json.loads(variant)
         except ValueError:
             pass
+        try:
+            return json.loads(variant, strict=False)
+        except ValueError:
+            pass
+    return None
+
+
+def _parse_translation_json(
+    raw: str,
+    *,
+    expected_ids: list[int] | None = None,
+) -> tuple[dict[int, str], dict[str, str]]:
+    text = _extract_json_text(raw)
+    data = _loads_lenient_json(text)
     if data is None:
         start_obj, end_obj = text.find('{'), text.rfind('}')
         start_arr, end_arr = text.find('['), text.rfind(']')
@@ -1494,31 +1539,37 @@ def _parse_translation_json(raw: str) -> tuple[dict[int, str], dict[str, str]]:
         if 0 <= start_arr < end_arr:
             candidates.append(text[start_arr:end_arr + 1])
         for candidate in candidates:
-            try:
-                data = json.loads(candidate)
+            data = _loads_lenient_json(candidate)
+            if data is not None:
                 break
-            except ValueError:
-                continue
     if data is None:
+        if expected_ids and len(expected_ids) == 1:
+            plain = re.sub(r'\s+', ' ', text).strip().strip('"\' ')
+            if (plain and not plain.startswith(('{', '[')) and len(plain) <= 400
+                    and _has_spoken_text(plain) and not _is_untranslated_chinese(plain)):
+                return {expected_ids[0]: plain}, {}
         raise ValueError('Phản hồi AI không phải JSON hợp lệ.')
 
     items_raw = None
     glossary_raw = {}
     if isinstance(data, dict):
-        if isinstance(data.get('items'), list):
-            items_raw = data['items']
-        elif isinstance(data.get('translations'), list):
-            items_raw = data['translations']
+        for list_key in ('items', 'translations', 'segments', 'subtitles', 'results', 'data'):
+            if isinstance(data.get(list_key), list):
+                items_raw = data[list_key]
+                break
         if isinstance(data.get('glossary'), dict):
             glossary_raw = data['glossary']
         if items_raw is None:
-            # Handle flat {"1": "Xin chào", ...} fallback
-            flat: dict[int, str] = {}
-            for k, v in data.items():
-                if isinstance(k, str) and k.isdigit() and isinstance(v, str):
-                    flat[int(k)] = re.sub(r'\s+', ' ', v).strip()
-            if flat:
-                return flat, {}
+            # Handle flat {"1": "Xin chào", ...} or single {"id": 1, "vi": "..."} fallback
+            if any(k in data for k in ('vi', 'text', 'translation', 'vietnamese')):
+                items_raw = [data]
+            else:
+                flat: dict[int, str] = {}
+                for k, v in data.items():
+                    if isinstance(k, str) and k.strip().isdigit() and isinstance(v, str):
+                        flat[int(k.strip())] = re.sub(r'\s+', ' ', v).strip()
+                if flat:
+                    return flat, {}
     elif isinstance(data, list):
         items_raw = data
 
@@ -1526,18 +1577,38 @@ def _parse_translation_json(raw: str) -> tuple[dict[int, str], dict[str, str]]:
         raise ValueError('JSON phản hồi thiếu danh sách "items".')
 
     mapped: dict[int, str] = {}
+    positional_texts: list[str] = []
     for entry in items_raw:
+        if isinstance(entry, str):
+            positional_texts.append(re.sub(r'\s+', ' ', entry).strip())
+            continue
         if not isinstance(entry, dict):
             continue
-        raw_id = entry.get('id')
-        raw_vi = entry.get('vi') if 'vi' in entry else entry.get('text')
-        if raw_id is None or not isinstance(raw_vi, str):
+        raw_id = None
+        for id_key in ('id', 'index', 'segment_id', 'num'):
+            if id_key in entry and entry[id_key] is not None:
+                raw_id = entry[id_key]
+                break
+        raw_vi = None
+        for text_key in ('vi', 'text', 'translation', 'vietnamese', 'translated', 'content'):
+            if isinstance(entry.get(text_key), str):
+                raw_vi = entry[text_key]
+                break
+        if raw_vi is None:
+            continue
+        cleaned_vi = re.sub(r'\s+', ' ', raw_vi).strip()
+        positional_texts.append(cleaned_vi)
+        if raw_id is None:
             continue
         try:
-            seg_id = int(raw_id)
+            seg_id = int(str(raw_id).strip())
         except (TypeError, ValueError):
             continue
-        mapped[seg_id] = re.sub(r'\s+', ' ', raw_vi).strip()
+        mapped[seg_id] = cleaned_vi
+
+    if not mapped and expected_ids and len(positional_texts) == len(expected_ids):
+        for seg_id, txt in zip(expected_ids, positional_texts):
+            mapped[seg_id] = txt
 
     glossary: dict[str, str] = {}
     for k, v in glossary_raw.items():
@@ -1546,6 +1617,45 @@ def _parse_translation_json(raw: str) -> tuple[dict[int, str], dict[str, str]]:
             if ck and cv and len(ck) <= 40 and len(cv) <= 60:
                 glossary[ck] = cv
     return mapped, glossary
+
+
+_RETRY_DURATION_RE = re.compile(
+    r'(?:retry\s+in|retrydelay["\s:=]+)\s*'
+    r'(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s|(\d+(?:\.\d+)?)ms)?',
+    re.IGNORECASE,
+)
+
+
+def _parse_retry_after_seconds(detail: str, header_value: str | None = None) -> float | None:
+    if header_value:
+        try:
+            val = float(header_value.strip())
+            if math.isfinite(val) and val >= 0:
+                return val
+        except ValueError:
+            pass
+    m = _RETRY_DURATION_RE.search(detail or '')
+    if m and any(m.groups()):
+        hours = float(m.group(1) or 0)
+        mins = float(m.group(2) or 0)
+        secs = float(m.group(3) or 0)
+        ms = float(m.group(4) or 0)
+        total = hours * 3600.0 + mins * 60.0 + secs + ms / 1000.0
+        if math.isfinite(total) and total > 0:
+            return total
+    return None
+
+
+def _is_daily_quota_error(detail: str, retry_seconds: float | None = None) -> bool:
+    if retry_seconds is not None and retry_seconds > 60.0:
+        return True
+    lower = (detail or '').lower()
+    if any(tok in lower for tok in (
+        'perday', 'per_day', 'requests per day', 'tokens per day',
+        'limit: 0', 'daily', ' rpd', '(rpd', ' tpd', '(tpd',
+    )):
+        return True
+    return ('quota' in lower or 'limit' in lower) and 'day' in lower
 
 
 def _extract_http_error_detail(exc: HTTPError) -> str:
@@ -1565,13 +1675,32 @@ def _extract_http_error_detail(exc: HTTPError) -> str:
                 return parsed['message'].strip()
     except ValueError:
         pass
-    return body.strip()[:300]
+    return body.strip()[:400]
 
 
 class _HttpStatusError(RuntimeError):
-    def __init__(self, code: int, message: str):
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        *,
+        daily_quota: bool = False,
+        retry_after: float | None = None,
+        detail: str = '',
+    ):
         super().__init__(message)
         self.code = code
+        self.daily_quota = daily_quota
+        self.retry_after = retry_after
+        self.detail = detail
+
+
+class _ContentBlockedError(RuntimeError):
+    pass
+
+
+class _TruncatedResponseError(RuntimeError):
+    pass
 
 
 def _http_post_json(
@@ -1588,7 +1717,7 @@ def _http_post_json(
     req_headers = {
         'Content-Type': 'application/json; charset=utf-8',
         'Accept': 'application/json',
-        'User-Agent': 'DoRaStudio/2.0',
+        'User-Agent': 'DoRaStudio/2.1',
         **headers,
     }
     for attempt in range(max_retries + 1):
@@ -1597,19 +1726,31 @@ def _http_post_json(
         req = Request(url, data=body, headers=req_headers, method='POST')
         try:
             with urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode('utf-8', errors='replace')
+                raw = resp.read().decode('utf-8', errors='replace').lstrip('\ufeff')
             return json.loads(raw)
         except HTTPError as exc:
             code = exc.code
             detail = _extract_http_error_detail(exc)
+            retry_header = exc.headers.get('Retry-After') if exc.headers else None
+            retry_secs = _parse_retry_after_seconds(detail, retry_header)
+            daily_quota = (code == 429 and _is_daily_quota_error(detail, retry_secs))
+
+            if code == 429 and daily_quota:
+                raise _HttpStatusError(
+                    code,
+                    f'Model đã hết hạn mức miễn phí trong ngày (HTTP 429). {detail}'.strip(),
+                    daily_quota=True,
+                    retry_after=retry_secs,
+                    detail=detail,
+                ) from exc
+
             if code in (429, 500, 502, 503, 504) and attempt < max_retries:
-                retry_after = exc.headers.get('Retry-After') if exc.headers else None
-                try:
-                    delay = max(1.0, min(45.0, float(retry_after))) if retry_after else float(min(30, 3 * (2 ** attempt)))
-                except ValueError:
+                if retry_secs is not None and retry_secs <= 45.0:
+                    delay = max(1.0, min(45.0, retry_secs + 1.0))
+                else:
                     delay = float(min(30, 3 * (2 ** attempt)))
                 if log:
-                    log(f'AI dịch tạm bận (HTTP {code}), tự thử lại sau {int(delay)}s…')
+                    log(f'AI dịch tạm bận (HTTP {code}), tự thử lại sau {int(round(delay))}s…')
                 if stop.wait(delay):
                     raise Cancelled('Đã yêu cầu dừng.')
                 continue
@@ -1618,14 +1759,18 @@ def _http_post_json(
                     code,
                     f'API key không hợp lệ hoặc bị từ chối quyền truy cập (HTTP {code}). '
                     f'Kiểm tra lại API key. {detail}'.strip(),
+                    detail=detail,
                 ) from exc
             if code == 429:
                 raise _HttpStatusError(
                     code,
                     f'Đã chạm giới hạn lượt gọi miễn phí (HTTP 429). Đợi ~1 phút rồi thử lại hoặc đổi sang Groq / Ollama. {detail}'.strip(),
+                    daily_quota=daily_quota,
+                    retry_after=retry_secs,
+                    detail=detail,
                 ) from exc
-            raise _HttpStatusError(code, f'Lỗi HTTP {code}: {detail or exc.reason}') from exc
-        except (URLError, TimeoutError, OSError) as exc:
+            raise _HttpStatusError(code, f'Lỗi HTTP {code}: {detail or exc.reason}', detail=detail) from exc
+        except (URLError, TimeoutError, OSError, HTTPException) as exc:
             if attempt < max_retries:
                 delay = float(2 * (attempt + 1))
                 if log:
@@ -1635,14 +1780,30 @@ def _http_post_json(
                 continue
             raise RuntimeError(f'Không kết nối được máy chủ dịch AI: {exc}') from exc
         except ValueError as exc:
+            if attempt < max_retries:
+                delay = float(2 * (attempt + 1))
+                if log:
+                    log(f'Phản hồi máy chủ AI bị cắt ngang ({exc}), thử lại sau {int(delay)}s…')
+                if stop.wait(delay):
+                    raise Cancelled('Đã yêu cầu dừng.')
+                continue
             raise RuntimeError(f'Máy chủ dịch AI trả về dữ liệu không phải JSON: {exc}') from exc
     raise RuntimeError('Không nhận được phản hồi từ máy chủ dịch AI.')
+
+
+_GEMINI_SAFETY_SETTINGS = [
+    {'category': 'HARM_CATEGORY_HARASSMENT', 'threshold': 'BLOCK_NONE'},
+    {'category': 'HARM_CATEGORY_HATE_SPEECH', 'threshold': 'BLOCK_NONE'},
+    {'category': 'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'threshold': 'BLOCK_NONE'},
+    {'category': 'HARM_CATEGORY_DANGEROUS_CONTENT', 'threshold': 'BLOCK_NONE'},
+    {'category': 'HARM_CATEGORY_CIVIC_INTEGRITY', 'threshold': 'BLOCK_NONE'},
+]
 
 
 def _gemini_generation_config(model: str) -> dict:
     cfg: dict = {
         'responseMimeType': 'application/json',
-        'maxOutputTokens': 4096,
+        'maxOutputTokens': 8192,
     }
     lower = model.lower()
     if any(tag in lower for tag in ('gemini-3', 'gemini-4', 'helium')):
@@ -1665,6 +1826,7 @@ def _call_gemini(
     *,
     timeout: int = 60,
     max_retries: int = 2,
+    exhausted: set[str] | None = None,
 ) -> tuple[str, str]:
     key = api_key.strip()
     if not key:
@@ -1672,7 +1834,13 @@ def _call_gemini(
     if key.startswith('gsk_'):
         raise RuntimeError('Key bắt đầu bằng "gsk_" là API Key của Groq, không phải Gemini. Hãy chuyển sang tab "Groq / OpenAI" rồi dán key vào đó.')
     requested = (model or PROVIDER_DEFAULTS['gemini']['model']).strip()
-    candidates = [requested] + [m for m in GEMINI_FREE_FALLBACKS if m != requested]
+    all_candidates = [requested] + [m for m in GEMINI_FREE_FALLBACKS if m != requested]
+    candidates = [m for m in all_candidates if not (exhausted and m in exhausted)]
+    if not candidates:
+        raise RuntimeError(
+            'Tất cả model Gemini miễn phí trên tài khoản này đều đã chạm hạn mức hôm nay. '
+            'Hãy đổi sang tab "Groq / OpenAI" (miễn phí tại console.groq.com), "Ollama Local", hoặc "MarianMT (Cũ)".'
+        )
     last_err: Exception | None = None
     timeout_fallbacks = 0
     for idx, candidate in enumerate(candidates):
@@ -1681,6 +1849,7 @@ def _call_gemini(
             'systemInstruction': {'parts': [{'text': system_prompt}]},
             'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
             'generationConfig': _gemini_generation_config(candidate),
+            'safetySettings': _GEMINI_SAFETY_SETTINGS,
         }
         try:
             data = _http_post_json(
@@ -1688,36 +1857,105 @@ def _call_gemini(
                 timeout=timeout, max_retries=max_retries, log=log,
             )
         except _HttpStatusError as exc:
-            if exc.code in (404, 503) and idx + 1 < len(candidates):
-                last_err = exc
-                if log:
-                    log(f'Gemini "{candidate}" tạm không khả dụng (HTTP {exc.code}), chuyển sang "{candidates[idx + 1]}"…')
-                continue
-            raise RuntimeError(f'Gemini API: {exc}') from exc
+            detail_lower = (exc.detail or str(exc)).lower()
+            if exc.code in (401, 403):
+                raise RuntimeError(f'Gemini API: {exc}') from exc
+            if exc.code == 400:
+                if 'api key' in detail_lower or 'api_key' in detail_lower:
+                    raise RuntimeError(
+                        'Gemini API Key không hợp lệ. Hãy kiểm tra hoặc tạo key mới tại aistudio.google.com/apikey.'
+                    ) from exc
+                if 'location is not supported' in detail_lower or 'not available in your country' in detail_lower:
+                    raise RuntimeError(
+                        'Khu vực mạng / VPN hiện tại không được Google Gemini API hỗ trợ. '
+                        'Hãy tắt VPN hoặc chuyển sang tab "Groq / OpenAI".'
+                    ) from exc
+                # Retry once with bare minimal config if this model rejects thinkingConfig or safetySettings.
+                minimal_payload = {
+                    'systemInstruction': {'parts': [{'text': system_prompt}]},
+                    'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
+                    'generationConfig': {'responseMimeType': 'application/json'},
+                }
+                try:
+                    data = _http_post_json(
+                        url, minimal_payload, {'x-goog-api-key': key}, stop,
+                        timeout=timeout, max_retries=0, log=log,
+                    )
+                except _HttpStatusError as exc2:
+                    if idx + 1 < len(candidates):
+                        last_err = exc2
+                        if log:
+                            log(f'Gemini "{candidate}" không tương thích tham số (HTTP 400), chuyển sang "{candidates[idx + 1]}"…')
+                        continue
+                    raise RuntimeError(f'Gemini API: {exc2}') from exc2
+            elif exc.code in (404, 429, 500, 502, 503, 504):
+                if exhausted is not None and (exc.code == 404 or exc.daily_quota):
+                    exhausted.add(candidate)
+                if idx + 1 < len(candidates):
+                    last_err = exc
+                    reason = (
+                        'hết hạn mức hôm nay (429)' if exc.daily_quota
+                        else f'tạm giới hạn/bận (HTTP {exc.code})'
+                    )
+                    if log:
+                        log(f'Gemini "{candidate}" {reason}, tự chuyển sang "{candidates[idx + 1]}"…')
+                    continue
+                if exc.code == 429:
+                    raise RuntimeError(
+                        'Tất cả model Gemini miễn phí đều đã hết hạn mức (HTTP 429). '
+                        'Đợi qua lượt giới hạn hoặc chuyển sang tab "Groq / OpenAI" (miễn phí, hạn mức cao), '
+                        '"Ollama Local" hoặc "MarianMT (Cũ)".'
+                    ) from exc
+                raise RuntimeError(f'Gemini API: {exc}') from exc
+            else:
+                raise RuntimeError(f'Gemini API: {exc}') from exc
         except RuntimeError as exc:
-            if 'timed out' in str(exc).lower() and timeout_fallbacks < 1 and idx + 1 < len(candidates):
+            if ('timed out' in str(exc).lower() or 'không kết nối' in str(exc).lower()) and timeout_fallbacks < 2 and idx + 1 < len(candidates):
                 timeout_fallbacks += 1
                 last_err = exc
                 if log:
-                    log(f'Gemini "{candidate}" phản hồi chậm (timeout), thử sang "{candidates[idx + 1]}"…')
+                    log(f'Gemini "{candidate}" phản hồi chậm/gián đoạn, thử sang "{candidates[idx + 1]}"…')
                 continue
             raise RuntimeError(
                 f'{exc}. Kiểm tra mạng / VPN / Proxy hoặc thử đổi sang tab Groq / OpenAI.'
             ) from exc
+
         cands = data.get('candidates') or []
-        parts = (((cands[0] if cands else {}) or {}).get('content') or {}).get('parts') or []
+        first = (cands[0] if cands else {}) or {}
+        finish_reason = str(first.get('finishReason') or '').upper()
+        parts = ((first.get('content') or {}).get('parts') or [])
         text = ''.join(p.get('text', '') for p in parts if isinstance(p, dict)).strip()
         if not text:
-            block = ((data.get('promptFeedback') or {}).get('blockReason') or '')
+            block = ((data.get('promptFeedback') or {}).get('blockReason') or finish_reason or '')
+            if block in ('SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'OTHER'):
+                raise _ContentBlockedError(f'Gemini chặn đoạn thoại theo bộ lọc nội dung ({block}).')
+            if idx + 1 < len(candidates):
+                last_err = RuntimeError(f'Gemini "{candidate}" trả về rỗng ({block or "empty"}).')
+                if log:
+                    log(f'Gemini "{candidate}" trả về rỗng, thử sang "{candidates[idx + 1]}"…')
+                continue
             raise RuntimeError(f'Gemini không trả về nội dung dịch{f" ({block})" if block else ""}.')
+        if finish_reason == 'MAX_TOKENS' and _loads_lenient_json(_extract_json_text(text)) is None:
+            raise _TruncatedResponseError('Phản hồi Gemini bị cắt do vượt giới hạn token.')
         return text, candidate
-    raise RuntimeError(f'Gemini API: không tìm thấy model miễn phí khả dụng ({last_err}).')
+    raise RuntimeError(
+        f'Gemini API: tất cả model miễn phí đều tạm không khả dụng ({last_err}). '
+        'Hãy thử chuyển sang tab "Groq / OpenAI", "Ollama Local" hoặc "MarianMT (Cũ)".'
+    )
+
+
+def _normalize_http_base_url(base_url: str, default_url: str) -> str:
+    cleaned = (base_url or default_url).strip().strip('"').strip("'").rstrip('/')
+    if not cleaned:
+        cleaned = default_url
+    if '://' not in cleaned:
+        scheme = 'http://' if cleaned.startswith(('localhost', '127.0.0.1', '0.0.0.0')) else 'https://'
+        cleaned = scheme + cleaned
+    return cleaned
 
 
 def _openai_chat_url(base_url: str) -> str:
-    cleaned = (base_url or PROVIDER_DEFAULTS['openai']['base_url']).strip().rstrip('/')
-    if not cleaned:
-        cleaned = PROVIDER_DEFAULTS['openai']['base_url']
+    cleaned = _normalize_http_base_url(base_url, PROVIDER_DEFAULTS['openai']['base_url'])
     if cleaned.endswith('/chat/completions'):
         return cleaned
     return f'{cleaned}/chat/completions'
@@ -1734,6 +1972,7 @@ def _call_openai_compat(
     *,
     timeout: int = 60,
     max_retries: int = 2,
+    exhausted: set[str] | None = None,
 ) -> tuple[str, str]:
     key = api_key.strip()
     if not key:
@@ -1742,34 +1981,90 @@ def _call_openai_compat(
         raise RuntimeError('Key bắt đầu bằng "AIza" là API Key của Gemini. Hãy chuyển sang tab "Gemini (Free)" rồi dán key vào đó.')
     chosen_model = (model or PROVIDER_DEFAULTS['openai']['model']).strip()
     url = _openai_chat_url(base_url)
+    is_groq = 'api.groq.com' in url.lower()
     headers = {'Authorization': f'Bearer {key}'}
     if 'openrouter.ai' in url.lower():
         headers['HTTP-Referer'] = 'https://github.com/trantuanan2004tq-debug/videoAI'
         headers['X-Title'] = 'DoRa Studio'
-    payload = {
-        'model': chosen_model,
-        'temperature': 0.25,
-        'messages': [
-            {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': user_prompt},
-        ],
-    }
-    try:
-        data = _http_post_json(
-            url, payload, headers, stop,
-            timeout=timeout, max_retries=max_retries, log=log,
-        )
-    except _HttpStatusError as exc:
-        raise RuntimeError(f'OpenAI/Groq API: {exc}') from exc
-    choices = data.get('choices') or []
-    message = ((choices[0] if choices else {}) or {}).get('message') or {}
-    content = message.get('content')
-    if isinstance(content, list):
-        content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
-    text = (content or '').strip()
-    if not text:
-        raise RuntimeError('API tương thích OpenAI không trả về nội dung dịch.')
-    return text, chosen_model
+
+    if is_groq:
+        all_candidates = [chosen_model] + [m for m in GROQ_FREE_FALLBACKS if m != chosen_model]
+        candidates = [m for m in all_candidates if not (exhausted and m in exhausted)] or all_candidates
+    else:
+        candidates = [chosen_model]
+
+    last_err: Exception | None = None
+    for idx, candidate in enumerate(candidates):
+        payload: dict = {
+            'model': candidate,
+            'temperature': 0.25,
+            'messages': [
+                {'role': 'system', 'content': system_prompt},
+                {'role': 'user', 'content': user_prompt},
+            ],
+        }
+        try:
+            data = _http_post_json(
+                url, payload, headers, stop,
+                timeout=timeout, max_retries=max_retries, log=log,
+            )
+        except _HttpStatusError as exc:
+            detail_lower = (exc.detail or str(exc)).lower()
+            if exc.code in (401, 403):
+                raise RuntimeError(f'OpenAI/Groq API: {exc}') from exc
+            if exc.code == 400 and any(tok in detail_lower for tok in ('temperature', 'response_format', 'json_validate_failed')):
+                # Some reasoning models reject temperature or strict JSON mode; retry cleanly without them.
+                bare_payload = {'model': candidate, 'messages': payload['messages']}
+                try:
+                    data = _http_post_json(url, bare_payload, headers, stop, timeout=timeout, max_retries=0, log=log)
+                except _HttpStatusError as exc2:
+                    if idx + 1 < len(candidates):
+                        last_err = exc2
+                        if log:
+                            log(f'Groq "{candidate}" lỗi tham số, tự chuyển sang "{candidates[idx + 1]}"…')
+                        continue
+                    raise RuntimeError(f'OpenAI/Groq API: {exc2}') from exc2
+            elif is_groq and (
+                exc.code in (404, 429, 500, 502, 503, 504)
+                or (exc.code == 400 and any(tok in detail_lower for tok in ('decommissioned', 'not found', 'does not exist', 'model_not_found')))
+            ):
+                if exhausted is not None and (exc.code in (400, 404) or exc.daily_quota):
+                    exhausted.add(candidate)
+                if idx + 1 < len(candidates):
+                    last_err = exc
+                    if log:
+                        log(f'Groq "{candidate}" không khả dụng/hết hạn mức (HTTP {exc.code}), tự chuyển sang "{candidates[idx + 1]}"…')
+                    continue
+                raise RuntimeError(f'OpenAI/Groq API: {exc}') from exc
+            else:
+                raise RuntimeError(f'OpenAI/Groq API: {exc}') from exc
+        except RuntimeError as exc:
+            if is_groq and idx + 1 < len(candidates):
+                last_err = exc
+                if log:
+                    log(f'Groq "{candidate}" gián đoạn, thử sang "{candidates[idx + 1]}"…')
+                continue
+            raise
+
+        choices = data.get('choices') or []
+        first = (choices[0] if choices else {}) or {}
+        finish_reason = str(first.get('finish_reason') or '').lower()
+        message = first.get('message') or {}
+        content = message.get('content')
+        if isinstance(content, list):
+            content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
+        text = (content or '').strip()
+        if not text:
+            if finish_reason == 'content_filter':
+                raise _ContentBlockedError('API lọc nội dung đoạn thoại này.')
+            if idx + 1 < len(candidates):
+                last_err = RuntimeError(f'Model "{candidate}" trả về rỗng.')
+                continue
+            raise RuntimeError('API tương thích OpenAI không trả về nội dung dịch.')
+        if finish_reason == 'length' and _loads_lenient_json(_extract_json_text(text)) is None:
+            raise _TruncatedResponseError('Phản hồi API bị cắt do vượt giới hạn token.')
+        return text, candidate
+    raise RuntimeError(f'OpenAI/Groq API: không có model khả dụng ({last_err}).')
 
 
 def _call_ollama(
@@ -1784,15 +2079,13 @@ def _call_ollama(
     max_retries: int = 1,
 ) -> tuple[str, str]:
     chosen_model = (model or PROVIDER_DEFAULTS['ollama']['model']).strip()
-    root_url = (base_url or PROVIDER_DEFAULTS['ollama']['base_url']).strip().rstrip('/')
-    if not root_url:
-        root_url = PROVIDER_DEFAULTS['ollama']['base_url']
+    root_url = _normalize_http_base_url(base_url, PROVIDER_DEFAULTS['ollama']['base_url'])
     url = root_url if root_url.endswith('/api/chat') else f'{root_url}/api/chat'
     payload = {
         'model': chosen_model,
         'stream': False,
         'format': 'json',
-        'options': {'temperature': 0.25},
+        'options': {'temperature': 0.25, 'num_predict': 4096},
         'messages': [
             {'role': 'system', 'content': system_prompt},
             {'role': 'user', 'content': user_prompt},
@@ -1811,6 +2104,12 @@ def _call_ollama(
             f'Không kết nối được Ollama tại {root_url}. Hãy mở ứng dụng Ollama và chạy "ollama pull {chosen_model}". Chi tiết: {exc}'
         ) from exc
     text = ((data.get('message') or {}).get('content') or '').strip()
+    if not text:
+        # Some local reasoning models output empty content when format="json" is forced; retry without it.
+        fallback_payload = dict(payload)
+        fallback_payload.pop('format', None)
+        data = _http_post_json(url, fallback_payload, {}, stop, timeout=timeout, max_retries=0, log=log)
+        text = ((data.get('message') or {}).get('content') or '').strip()
     if not text:
         raise RuntimeError('Ollama không trả về nội dung dịch.')
     return text, chosen_model
@@ -1831,6 +2130,7 @@ def test_translator_connection(
     sample = [(1, Segment(0.0, 2.2, '你好，今天天气真好！'))]
     sys_p, usr_p = _build_translation_prompt(sample, style, [], {})
     stop = Event()
+    requested = (model or PROVIDER_DEFAULTS.get(provider, {}).get('model', '')).strip()
     if provider == 'gemini':
         raw, used_model = _call_gemini(sys_p, usr_p, model, api_key, stop, timeout=20, max_retries=0)
     elif provider == 'openai':
@@ -1839,11 +2139,14 @@ def test_translator_connection(
         raw, used_model = _call_ollama(sys_p, usr_p, model, base_url, stop, timeout=45, max_retries=0)
     else:
         raise ValueError(f'Bộ dịch không hợp lệ: {provider}')
-    mapped, _ = _parse_translation_json(raw)
+    mapped, _ = _parse_translation_json(raw, expected_ids=[1])
     translated = mapped.get(1, '').strip()
     if not translated:
         raise RuntimeError('Kết nối được nhưng AI không trả về câu dịch mẫu hợp lệ.')
-    return f'Kết nối thành công ({used_model})!\nDịch thử: "你好，今天天气真好！" → "{translated}"'
+    note = ''
+    if requested and used_model != requested:
+        note = f'\n(Model "{requested}" tạm hết hạn mức nên app đã tự chuyển dự phòng sang "{used_model}"!)'
+    return f'Kết nối thành công ({used_model})!{note}\nDịch thử: "你好，今天天气真好！" → "{translated}"'
 
 
 class Pipeline:
@@ -2001,6 +2304,7 @@ class Pipeline:
         active_model = (self.cfg.translator_model or PROVIDER_DEFAULTS[provider]['model']).strip()
         base_url = (self.cfg.translator_base_url or PROVIDER_DEFAULTS[provider]['base_url']).strip()
         api_key = (self.cfg.translator_api_key or '').strip()
+        exhausted_models: set[str] = set()
 
         self.stage(f'{label} · Chuẩn bị dịch ngữ cảnh ({style_name})')
         self.log(f'Bộ dịch AI: {label} ({active_model}) · Phong cách: {style_name}.')
@@ -2008,9 +2312,15 @@ class Pipeline:
         def invoke_llm(sys_p: str, usr_p: str) -> str:
             nonlocal active_model
             if provider == 'gemini':
-                raw, used = _call_gemini(sys_p, usr_p, active_model, api_key, self.stop, self.log)
+                raw, used = _call_gemini(
+                    sys_p, usr_p, active_model, api_key, self.stop, self.log,
+                    exhausted=exhausted_models,
+                )
             elif provider == 'openai':
-                raw, used = _call_openai_compat(sys_p, usr_p, active_model, base_url, api_key, self.stop, self.log)
+                raw, used = _call_openai_compat(
+                    sys_p, usr_p, active_model, base_url, api_key, self.stop, self.log,
+                    exhausted=exhausted_models,
+                )
             else:
                 raw, used = _call_ollama(sys_p, usr_p, active_model, base_url, self.stop, self.log)
             active_model = used
@@ -2031,25 +2341,43 @@ class Pipeline:
                 pending = [(seg_id, seg) for seg_id, seg in chunk if seg_id not in collected]
                 if not pending:
                     break
+                pending_ids = [seg_id for seg_id, _ in pending]
                 sys_p, usr_p = _build_translation_prompt(
                     pending, style_key, prev_context, glossary, strict_retry=(retry > 0),
                 )
-                raw = invoke_llm(sys_p, usr_p)
                 try:
-                    parsed, new_gloss = _parse_translation_json(raw)
+                    raw = invoke_llm(sys_p, usr_p)
+                except (_ContentBlockedError, _TruncatedResponseError) as exc:
+                    if len(pending) > 1 and depth < 6:
+                        self.log(f'{label}: {exc} Tự chia nhỏ đoạn {pending_ids[0]}–{pending_ids[-1]} để dịch tiếp…')
+                        break
+                    if len(pending) == 1:
+                        self.log(f'Cảnh báo đoạn {pending_ids[0]}: {exc} Giữ im lặng đoạn này để không gián đoạn cả video.')
+                        collected[pending_ids[0]] = ''
+                        return collected
+                    raise
+                try:
+                    parsed, new_gloss = _parse_translation_json(raw, expected_ids=pending_ids)
                 except ValueError as exc:
                     if retry == 0:
                         self.log(f'{label}: JSON phản hồi chưa chuẩn ({exc}), thử yêu cầu lại…')
                         continue
-                    if depth < 2 and len(pending) > 1:
+                    if depth < 6 and len(pending) > 1:
                         break
+                    if len(pending) == 1:
+                        self.log(f'Cảnh báo đoạn {pending_ids[0]}: AI không trả về JSON hợp lệ ({exc}), bỏ qua đoạn này.')
+                        collected[pending_ids[0]] = ''
+                        return collected
                     raise RuntimeError(f'{label}: Không đọc được bản dịch JSON hợp lệ ({exc}).') from exc
                 for k, v in new_gloss.items():
                     if k not in glossary:
                         glossary[k] = v
-                for seg_id in expected_ids:
+                for seg_id in pending_ids:
                     if seg_id in parsed:
-                        collected[seg_id] = parsed[seg_id]
+                        val = parsed[seg_id]
+                        if retry == 0 and val and _is_untranslated_chinese(val):
+                            continue
+                        collected[seg_id] = val
                 if len(collected) == len(expected_ids):
                     return collected
                 if retry == 0:
@@ -2057,10 +2385,14 @@ class Pipeline:
 
             missing = [(seg_id, seg) for seg_id, seg in chunk if seg_id not in collected]
             if missing:
-                if depth < 2 and len(missing) > 1:
+                if depth < 6 and len(missing) > 1:
                     mid = len(missing) // 2
                     collected.update(translate_chunk(missing[:mid], depth=depth + 1))
                     collected.update(translate_chunk(missing[mid:], depth=depth + 1))
+                elif len(missing) == 1:
+                    seg_id, seg = missing[0]
+                    self.log(f'Cảnh báo đoạn {seg_id}: AI bỏ sót câu này ("{seg.zh[:40]}"), giữ im lặng để hoàn tất video.')
+                    collected[seg_id] = ''
                 else:
                     raise RuntimeError(
                         f'{label}: Bản dịch thiếu {len(missing)} đoạn ({[i for i, _ in missing[:5]]}). '
@@ -2070,8 +2402,13 @@ class Pipeline:
 
         empty_count = 0
         total = len(rows)
+        batch_index = 0
         for offset in range(0, total, LLM_BATCH_SIZE):
             self.check()
+            if provider in ('gemini', 'openai') and batch_index > 0:
+                if self.stop.wait(0.8):
+                    raise Cancelled('Đã yêu cầu dừng.')
+            batch_index += 1
             batch_rows = rows[offset:offset + LLM_BATCH_SIZE]
             indexed = [(offset + i + 1, seg) for i, seg in enumerate(batch_rows)]
             self.stage(f'{label} · Dịch ngữ cảnh đoạn {offset + 1}–{offset + len(batch_rows)}/{total}')
@@ -2101,16 +2438,32 @@ class Pipeline:
         self.stage('MarianMT · Kiểm tra và tải mô hình nếu thiếu')
         model_dir = _marian_model_dir(self.cfg.model, self.log)
         self.check()
-        try:
+
+        def _load_marian(folder: Path):
             self.stage('MarianMT · Nạp bộ tách từ')
-            tokenizer = MarianTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+            tok = MarianTokenizer.from_pretrained(str(folder), local_files_only=True)
             self.stage('MarianMT · Nạp trọng số')
-            model = MarianMTModel.from_pretrained(str(model_dir), local_files_only=True).eval()
+            mdl = MarianMTModel.from_pretrained(str(folder), local_files_only=True).eval()
+            return tok, mdl
+
+        try:
+            tokenizer, model = _load_marian(model_dir)
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AssertionError) as exc:
-            raise RuntimeError(
-                f'MarianMT tìm thấy tệp nhưng không nạp được mô hình từ {model_dir}. '
-                f'Kiểm tra tính toàn vẹn của bộ mô hình và phiên bản thư viện dịch. Chi tiết: {exc}'
-            ) from exc
+            if Path(self.cfg.model).is_dir() or os.environ.get('HF_HUB_OFFLINE', '').lower() in ('1', 'true', 'yes'):
+                raise RuntimeError(
+                    f'MarianMT tìm thấy tệp nhưng không nạp được mô hình từ {model_dir}. '
+                    f'Kiểm tra tính toàn vẹn của bộ mô hình và phiên bản thư viện dịch. Chi tiết: {exc}'
+                ) from exc
+            self.log(f'MarianMT: tệp mô hình trong cache lỗi ({exc}); đang tải lại sạch…')
+            model_dir = _marian_model_dir(self.cfg.model, self.log, force=True)
+            self.check()
+            try:
+                tokenizer, model = _load_marian(model_dir)
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, AssertionError) as retry_exc:
+                raise RuntimeError(
+                    f'MarianMT vẫn không nạp được mô hình từ {model_dir} sau khi tải lại. '
+                    f'Kiểm tra ổ đĩa hoặc Windows Defender. Chi tiết: {retry_exc}'
+                ) from retry_exc
         empty_count = 0
         with torch.inference_mode():
             for offset in range(0, len(rows), 8):

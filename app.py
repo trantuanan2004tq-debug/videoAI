@@ -423,7 +423,7 @@ def run_batch(sources, opts, stop, emit):
                 success += 1
                 emit(('path', str(dest)))
                 save_history(source, 'Hoàn tất', dest)
-            emit(('progress', 100 * (i + 1) / len(sources)))
+                emit(('progress', 100 * (i + 1) / len(sources)))
     except Exception as exc:
         emit(('log', f'Lỗi điều phối: {exc}'))
     finally:
@@ -432,8 +432,12 @@ def run_batch(sources, opts, stop, emit):
 
 
 def run_voice_preview(config, stop, emit):
-    spec = select_voice(config.voice, config.speaker_id)
-    name = spec.describe(config.speaker_id)
+    if config.tts_provider == 'piper':
+        spec = select_voice(config.voice, config.speaker_id)
+        name = spec.describe(config.speaker_id)
+    else:
+        _, voice_label = select_online_voice(config.tts_provider, config.tts_voice)
+        name = f'{TTS_PROVIDER_LABELS.get(config.tts_provider, config.tts_provider)} · {voice_label}'
     try:
         job = VideoJob(config, lambda text: emit(('log', text)), lambda _: None,
                        stop, lambda text: emit(('preview_status', text)))
@@ -1252,8 +1256,8 @@ class App(Tk):
             if prov in ('gemini', 'openai'):
                 self._apikey_row.pack(fill='x')
             hints = {
-                'gemini': 'Miễn phí (không cần thẻ): lấy key tại aistudio.google.com/apikey • Tự động lưu cục bộ.',
-                'openai': 'Groq Free (console.groq.com · qwen/qwen3.8-27b) hoặc OpenRouter (:free) • Tự động lưu.',
+                'gemini': 'Miễn phí: khuyên dùng gemini-3.5-flash-lite (500 lượt/ngày) • Tự chuyển sang 7 model free khi hết hạn mức.',
+                'openai': 'Groq Free (console.groq.com · tự dự phòng model miễn phí) hoặc OpenRouter (:free) • Tự lưu cục bộ.',
                 'ollama': '100% Offline & Miễn phí • Mở Ollama trên máy và chạy: ollama pull qwen2.5:7b',
             }
             self._translator_hint_var.set(hints.get(prov, ''))

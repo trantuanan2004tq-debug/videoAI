@@ -582,7 +582,7 @@ class AiTranslatorTests(unittest.TestCase):
         import pipeline as pl
         seen_prompts = []
 
-        def fake_gemini(sys_p, usr_p, model, api_key, stop, log=None):
+        def fake_gemini(sys_p, usr_p, model, api_key, stop, log=None, **kw):
             seen_prompts.append(usr_p)
             self.assertEqual(api_key, 'test-key')
             if len(seen_prompts) == 1:
@@ -656,6 +656,165 @@ class AiTranslatorTests(unittest.TestCase):
             text2, used2 = pl._call_gemini('sys', 'usr', 'gemini-3.8-flash', 'AIzaValidKey', Event())
         self.assertEqual(used2, 'gemini-3.5-flash-lite')
         self.assertIn('Ổn rồi', text2)
+
+    def test_gemini_daily_quota_429_rotates_and_remembers_exhausted(self):
+        import io
+        from urllib.error import HTTPError
+        import pipeline as pl
+
+        secs = pl._parse_retry_after_seconds('Please retry in 19h42m52.178754938s.')
+        self.assertIsNotNone(secs)
+        self.assertGreater(secs, 70000)
+        self.assertTrue(pl._is_daily_quota_error('Quota exceeded. Please retry in 19h42m52s.', secs))
+        self.assertFalse(pl._is_daily_quota_error('Please retry in 8.5s.', 8.5))
+
+        hit_urls = []
+
+        class FakeResp:
+            def __init__(self, body: str):
+                self._body = body.encode('utf-8')
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=60):
+            hit_urls.append(req.full_url)
+            if 'gemini-3.8-flash' in req.full_url:
+                err_body = json.dumps({
+                    'error': {
+                        'code': 429,
+                        'message': 'You exceeded your current quota. Please retry in 19h42m52.178754938s.',
+                    }
+                }).encode('utf-8')
+                raise HTTPError(req.full_url, 429, 'Too Many Requests', {}, io.BytesIO(err_body))
+            return FakeResp(json.dumps({
+                'candidates': [{'content': {'parts': [{'text': '{"items":[{"id":1,"vi":"Dịch mượt rồi!"}]}'}]}}]
+            }))
+
+        exhausted = set()
+        with patch('pipeline.urlopen', side_effect=fake_urlopen):
+            txt1, used1 = pl._call_gemini('sys', 'usr', 'gemini-3.8-flash', 'AIzaKey', Event(), exhausted=exhausted)
+            txt2, used2 = pl._call_gemini('sys', 'usr', 'gemini-3.8-flash', 'AIzaKey', Event(), exhausted=exhausted)
+        self.assertEqual(used1, 'gemini-3.5-flash-lite')
+        self.assertEqual(used2, 'gemini-3.5-flash-lite')
+        self.assertIn('gemini-3.8-flash', exhausted)
+        # gemini-3.8-flash was only hit ONCE (no wasted retries on daily quota, skipped on 2nd call)
+        self.assertEqual(sum('gemini-3.8-flash' in u for u in hit_urls), 1)
+        self.assertIn('Dịch mượt rồi!', txt1)
+        self.assertIn('Dịch mượt rồi!', txt2)
+
+    def test_http_exception_retries_and_gemini_400_and_groq_fallback(self):
+        from http.client import RemoteDisconnected
+        import pipeline as pl
+
+        # RemoteDisconnected is caught and retried cleanly
+        attempts = {'n': 0}
+
+        class FakeResp:
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def flake_then_ok(req, timeout=60):
+            attempts['n'] += 1
+            if attempts['n'] == 1:
+                raise RemoteDisconnected('Remote end closed connection without response')
+            return FakeResp()
+
+        with patch('pipeline.urlopen', side_effect=flake_then_ok):
+            res = pl._http_post_json('https://example.test/api', {'a': 1}, {}, Event(), max_retries=2)
+        self.assertEqual(res, {'ok': True})
+        self.assertEqual(attempts['n'], 2)
+
+        # Gemini 400 invalid API key stops immediately without cycling 7 models
+        seen_invalid = []
+        def fake_invalid(url, payload, headers, stop, **kw):
+            seen_invalid.append(url)
+            raise pl._HttpStatusError(400, 'API key not valid', detail='API key not valid. Please pass a valid API key.')
+
+        with patch.object(pl, '_http_post_json', side_effect=fake_invalid):
+            with self.assertRaisesRegex(RuntimeError, 'API Key không hợp lệ'):
+                pl._call_gemini('sys', 'usr', 'gemini-3.5-flash-lite', 'AIzaBad', Event())
+        self.assertEqual(len(seen_invalid), 1)
+
+        # Groq 429 on primary model falls back to next production model
+        groq_models = []
+        def fake_groq(url, payload, headers, stop, **kw):
+            groq_models.append(payload['model'])
+            if payload['model'] == 'qwen/qwen3.8-27b':
+                raise pl._HttpStatusError(429, 'TPD reached', daily_quota=True, detail='tokens per day')
+            return {'choices': [{'message': {'content': '{"items":[{"id":1,"vi":"Nhanh quá!"}]}'}}]}
+
+        with patch.object(pl, '_http_post_json', side_effect=fake_groq):
+            txt, used = pl._call_openai_compat('sys', 'usr', 'qwen/qwen3.8-27b', 'https://api.groq.com/openai/v1', 'gsk_ok', Event())
+        self.assertEqual(used, 'openai/gpt-oss-120b')
+        self.assertEqual(groq_models, ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'])
+        self.assertIn('Nhanh quá!', txt)
+
+    def test_lenient_parser_and_safety_bisection_and_chinese_echo_retry(self):
+        import pipeline as pl
+
+        # Trailing commas + alternative keys
+        mapped, _ = pl._parse_translation_json(
+            '{"translations": [{"index": "1", "vietnamese": "Xin chào",},]}',
+            expected_ids=[1],
+        )
+        self.assertEqual(mapped, {1: 'Xin chào'})
+
+        # Single-item plain-text fallback
+        mapped_plain, _ = pl._parse_translation_json('Xin chào mọi người!', expected_ids=[7])
+        self.assertEqual(mapped_plain, {7: 'Xin chào mọi người!'})
+
+        # Safety block on a 2-segment chunk bisects into 1-segment calls and skips only the blocked line
+        def fake_gemini_blocked(sys_p, usr_p, model, api_key, stop, log=None, **kw):
+            if '杀掉他' in usr_p and '你好' in usr_p:
+                raise pl._ContentBlockedError('SAFETY')
+            if '杀掉他' in usr_p:
+                raise pl._ContentBlockedError('SAFETY')
+            return '{"items":[{"id":2,"vi":"Xin chào"}]}', 'gemini-3.5-flash-lite'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'), \
+                patch.object(pl, '_call_gemini', side_effect=fake_gemini_blocked):
+            pipe = Pipeline(
+                Config('src.mp4', Path(tmp), translator='gemini', translator_api_key='AIzaOk'),
+                Mock(), Mock(), Event(),
+            )
+            rows = [Segment(0.0, 2.0, '杀掉他'), Segment(2.0, 4.0, '你好')]
+            pipe.translate(rows)
+            self.assertEqual(rows[0].vi, '')
+            self.assertEqual(rows[1].vi, 'Xin chào')
+
+        # Untranslated Chinese echo on attempt 1 is retried automatically
+        retry_calls = {'n': 0}
+        def fake_echo_then_vi(sys_p, usr_p, model, api_key, stop, log=None, **kw):
+            retry_calls['n'] += 1
+            if retry_calls['n'] == 1:
+                return '{"items":[{"id":1,"vi":"今天天气真好啊"}]}', 'gemini-3.5-flash-lite'
+            return '{"items":[{"id":1,"vi":"Hôm nay trời đẹp quá"}]}', 'gemini-3.5-flash-lite'
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'), \
+                patch.object(pl, '_call_gemini', side_effect=fake_echo_then_vi):
+            pipe = Pipeline(
+                Config('src.mp4', Path(tmp), translator='gemini', translator_api_key='AIzaOk'),
+                Mock(), Mock(), Event(),
+            )
+            rows = [Segment(0.0, 2.0, '今天天气真好啊')]
+            pipe.translate(rows)
+            self.assertEqual(rows[0].vi, 'Hôm nay trời đẹp quá')
+            self.assertEqual(retry_calls['n'], 2)
 
     def test_openai_compat_and_ollama_clients_and_secret_stripping(self):
         import pipeline as pl
