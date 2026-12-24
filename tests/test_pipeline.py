@@ -971,8 +971,205 @@ class SpeedOptimizationTests(unittest.TestCase):
             with patch.dict(sys.modules, {'faster_whisper': fw}), \
                     patch('pipeline._whisper_model_dir', return_value=model_dir):
                 pipe.transcribe(dest / 'a.wav', 2.0)
+            import pipeline as pl
             self.assertGreaterEqual(fw.WhisperModel.call_args.kwargs['cpu_threads'], 4)
             self.assertEqual(fake_model.transcribe.call_args.kwargs['beam_size'], 1)
+            self.assertEqual(fake_model.transcribe.call_args.kwargs['initial_prompt'], pl.WHISPER_ZH_PROMPT)
+
+
+class BigUpdateTranslationTests(unittest.TestCase):
+    def test_3stage_analysis_vision_proofread_and_series_memory_across_episodes(self):
+        import pipeline as pl
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(pl, 'DATA', Path(tmp) / 'data'), \
+                patch('pipeline.model_environment'), \
+                patch('pipeline.tool', return_value='unused'):
+            dest1 = Path(tmp) / 'ep1'
+            work1 = dest1 / '_work'
+            work1.mkdir(parents=True)
+            src_video = Path(tmp) / 'ep1.mp4'
+            src_video.write_bytes(b'fake-mp4')
+            (work1 / 'media.json').write_text(
+                json.dumps({'source': str(src_video), 'title': 'Phàm Nhân Tu Tiên Tập 1'}),
+                encoding='utf-8',
+            )
+
+            calls = []
+
+            def fake_gemini(sys_p, usr_p, model, api_key, stop, log=None, **kw):
+                calls.append((sys_p, usr_p, kw))
+                if 'Hồ sơ kịch bản' in usr_p:
+                    return json.dumps({
+                        'summary': 'Hàn Lập gặp sư tôn để nhận công pháp tu luyện.',
+                        'genre': 'Cổ trang / Tu tiên',
+                        'characters': [
+                            {'name': 'Hàn Lập', 'gender': 'Nam', 'role': 'Đệ tử', 'pronouns': 'xưng đệ tử với sư tôn, ta với người ngoài'},
+                        ],
+                        'pronoun_rules': ['Hàn Lập gọi Mặc đại phu là sư tôn'],
+                        'glossary': {'韩立': 'Hàn Lập', '师尊': 'sư tôn'},
+                        'asr_fixes': {'2': '师尊 (Whisper nghe nhầm 事情)'},
+                    }, ensure_ascii=False), 'gemini-3.5-flash-lite'
+                if 'Rà soát toàn bài' in usr_p:
+                    return json.dumps({
+                        'fixes': [
+                            {'id': 3, 'vi': 'Đệ tử nhất định chăm chỉ tu luyện!'},
+                            {'id': 4, 'vi': '还是中文不该用'},  # Untranslated Chinese must be ignored
+                        ],
+                    }, ensure_ascii=False), 'gemini-3.5-flash-lite'
+                return json.dumps({
+                    'items': [
+                        {'id': 1, 'vi': 'Sư tôn, đệ tử Hàn Lập bái kiến.'},
+                        {'id': 2, 'vi': 'Sư tôn có chuyện gì căn dặn?'},
+                        {'id': 3, 'vi': 'Tôi chắc chắn sẽ cố gắng luyện tập.'},
+                        {'id': 4, 'vi': 'Linh khí nơi này thật dồi dào.'},
+                    ],
+                    'glossary': {'灵气': 'linh khí'},
+                }, ensure_ascii=False), 'gemini-3.5-flash-lite'
+
+            fake_frames = [(1, b'\xff\xd8\xffframe1'), (3, b'\xff\xd8\xffframe3')]
+            cfg = Config(
+                str(src_video), dest1,
+                translator='gemini', translator_api_key='AIzaTest',
+                translator_style='ancient',
+                translator_series='Phàm Nhân Tu Tiên',
+                translator_context='Hàn Lập luôn gọi thầy là sư tôn',
+                translator_vision=True,
+                translator_proofread=True,
+            )
+            pipe = Pipeline(cfg, Mock(), Mock(), Event())
+            pipe.dest, pipe.work = dest1, work1
+            rows = [
+                Segment(0.0, 2.0, '师尊，弟子韩立拜见。'),
+                Segment(2.0, 4.0, '事情有什么吩咐？'),
+                Segment(4.0, 6.0, '我一定会努力修炼的。'),
+                Segment(6.0, 8.0, '这里的灵气真浓郁。'),
+            ]
+            with patch.object(pl, '_extract_segment_keyframes', return_value=fake_frames), \
+                    patch.object(pl, '_call_gemini', side_effect=fake_gemini), \
+                    patch.object(pipe.stop, 'wait', return_value=False):
+                pipe.translate(rows)
+
+            # 3 calls total: Stage 1 (with keyframes & low thinking), Stage 2 (all 4 lines in 1 call), Stage 3 (proofread)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[0][2].get('images'), fake_frames)
+            self.assertEqual(calls[0][2].get('thinking_level'), 'low')
+            self.assertIn('Phàm Nhân Tu Tiên Tập 1', calls[0][1])
+            self.assertIn('Hàn Lập gọi Mặc đại phu là sư tôn', calls[1][1])
+            self.assertIn('asr_fixes', calls[1][1])
+            self.assertEqual(rows[2].vi, 'Đệ tử nhất định chăm chỉ tu luyện!')
+            self.assertEqual(rows[3].vi, 'Linh khí nơi này thật dồi dào.')
+            self.assertTrue((work1 / 'script_bible.json').is_file())
+
+            # Series memory persisted and reloaded for Episode 2
+            self.assertEqual(pl.list_series_names(), ['Phàm Nhân Tu Tiên'])
+            mem = pl.load_series_memory('phàm nhân tu tiên')
+            self.assertEqual(mem['glossary']['韩立'], 'Hàn Lập')
+            self.assertEqual(mem['glossary']['灵气'], 'linh khí')
+
+            ep2_prompts = []
+
+            def fake_gemini_ep2(sys_p, usr_p, model, api_key, stop, log=None, **kw):
+                ep2_prompts.append(usr_p)
+                if 'Hồ sơ kịch bản' in usr_p:
+                    return '{"summary":"Tập 2"}', 'gemini-3.5-flash-lite'
+                return json.dumps({
+                    'items': [{'id': i, 'vi': f'Câu {i}'} for i in range(1, 5)],
+                }), 'gemini-3.5-flash-lite'
+
+            cfg2 = Config(
+                str(src_video), Path(tmp) / 'ep2',
+                translator='gemini', translator_api_key='AIzaTest',
+                translator_style='ancient',
+                translator_series='Phàm Nhân Tu Tiên',
+                translator_vision=False,
+                translator_proofread=False,
+            )
+            pipe2 = Pipeline(cfg2, Mock(), Mock(), Event())
+            rows2 = [Segment(i * 1.5, (i + 1) * 1.5, f'第{i}句') for i in range(4)]
+            with patch.object(pl, '_call_gemini', side_effect=fake_gemini_ep2), \
+                    patch.object(pipe2.stop, 'wait', return_value=False):
+                pipe2.translate(rows2)
+            self.assertEqual(len(ep2_prompts), 2)
+            self.assertIn('series_memory', ep2_prompts[0])
+            self.assertIn('Hàn Lập', ep2_prompts[0])
+            self.assertIn('Hàn Lập gọi Mặc đại phu là sư tôn', ep2_prompts[1])
+            self.assertTrue(pl.delete_series_memory('Phàm Nhân Tu Tiên'))
+            self.assertEqual(pl.list_series_names(), [])
+
+    def test_keyframe_selection_and_gemini_vision_400_text_fallback(self):
+        import pipeline as pl
+
+        rows = [Segment(i * 1.0, i * 1.0 + 0.8, f'句{i}') for i in range(10)]
+        self.assertEqual(pl._select_keyframe_indices(rows, max_frames=32), list(range(10)))
+        long_rows = [Segment(i * 1.0, i * 1.0 + 0.5, f'句{i}') for i in range(60)]
+        long_rows[30] = Segment(35.0, 36.0, '大间隔')
+        picked = pl._select_keyframe_indices(long_rows, max_frames=12)
+        self.assertEqual(len(picked), 12)
+        self.assertEqual(picked[0], 0)
+        self.assertEqual(picked[-1], 59)
+        self.assertIn(30, picked)
+
+        payloads = []
+
+        def fake_post(url, payload, headers, stop, **kw):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                raise pl._HttpStatusError(400, 'Image not supported on this model')
+            return {'candidates': [{'content': {'parts': [{'text': '{"summary":"OK"}'}]}}]}
+
+        with patch.object(pl, '_http_post_json', side_effect=fake_post):
+            text, _ = pl._call_gemini(
+                'sys', 'usr', 'gemini-3.5-flash-lite', 'AIzaKey', Event(),
+                images=[(1, b'\xff\xd8\xff\xe0jpg')], thinking_level='low',
+            )
+        self.assertEqual(text, '{"summary":"OK"}')
+        self.assertEqual(len(payloads), 2)
+        first_parts = payloads[0]['contents'][0]['parts']
+        self.assertEqual(first_parts[1]['text'], '[Khung hình câu #1]')
+        self.assertEqual(first_parts[2]['inlineData']['mimeType'], 'image/jpeg')
+        self.assertEqual(payloads[0]['generationConfig']['thinkingConfig'], {'thinkingLevel': 'low'})
+        # Second payload dropped inline images gracefully to text-only
+        self.assertEqual(payloads[1]['contents'][0]['parts'], [{'text': 'usr'}])
+
+    def test_demucs_vocals_fed_to_whisper_and_reused_without_double_separation(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch('pipeline.model_environment'), patch('pipeline.tool', return_value='unused'):
+            dest = Path(tmp) / 'out'
+            dest.mkdir()
+            video = Path(tmp) / 'movie.mp4'
+            video.write_bytes(b'mp4')
+            cfg = Config(str(video), dest, keep_music=True, music_mode='demucs', burn=False)
+
+            rec = Pipeline(cfg, Mock(), Mock(), Event())
+            rec.probe = Mock(return_value={'streams': [
+                {'codec_type': 'video', 'width': 1280, 'height': 720, 'index': 0, 'duration': '2.0'},
+                {'codec_type': 'audio'},
+            ]})
+            rec.ff = Mock(side_effect=lambda *args, **kw: Path(args[-1]).write_bytes(b'wav'))
+
+            def fake_separate(audio):
+                stem_dir = rec.work / 'stems' / 'htdemucs' / audio.stem
+                stem_dir.mkdir(parents=True, exist_ok=True)
+                (stem_dir / 'vocals.wav').write_bytes(b'clean-vocals')
+                bg = stem_dir / 'no_vocals.wav'
+                bg.write_bytes(b'clean-bg')
+                return bg
+
+            rec.separate = Mock(side_effect=fake_separate)
+            rec.transcribe = Mock(return_value=[Segment(0.1, 1.5, '你好')])
+            rec.run_phase('recognize', dest)
+            rec.separate.assert_called_once()
+            self.assertEqual(rec.transcribe.call_args.args[0].name, 'vocals.wav')
+
+            Pipeline.save_translated(dest, [Segment(0.1, 1.5, '你好', 'Xin chào')])
+            ren = Pipeline(cfg, Mock(), Mock(), Event())
+            ren.separate = Mock(side_effect=AssertionError('Demucs must not run twice'))
+            ren.dub = Mock()
+            ren.ff = Mock(side_effect=lambda *args, **kw: Path(args[-1]).write_bytes(b'out'))
+            ren.run_phase('render', dest)
+            ren.separate.assert_not_called()
+            self.assertTrue((dest / 'background.wav').is_file())
 
 
 if __name__=='__main__': unittest.main()

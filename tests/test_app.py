@@ -206,6 +206,41 @@ class UiResponsiveness(unittest.TestCase):
         self.assertEqual(opts_arg['translator'], 'ollama')
         self.assertEqual(opts_arg['translator_style'], 'movie')
         self.assertEqual(opts_arg['translator_model'], 'qwen2.5:7b')
+        self.assertFalse(opts_arg['review_subtitles'])
+        self.assertTrue(opts_arg['translator_vision'])
+        self.assertTrue(opts_arg['translator_proofread'])
+
+    def test_video_job_review_subtitles_pauses_between_translate_and_render(self):
+        from pipeline import Cancelled, Config, PHASES
+        from supervisor import VideoJob
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Default review_subtitles=False never invokes review_callback
+            cfg_off = Config('src.mp4', Path(tmp), review_subtitles=False)
+            job_off = VideoJob(cfg_off, Mock(), Mock(), Event(), Mock())
+            cb_off = Mock(return_value=True)
+            with patch.object(job_off, '_execute') as exec_off:
+                job_off.run(review_callback=cb_off)
+            cb_off.assert_not_called()
+            exec_off.assert_called_once_with(PHASES, job_off._limit())
+
+            # review_subtitles=True + approved -> ('recognize', 'translate'), callback, then ('render',)
+            cfg_on = Config('src.mp4', Path(tmp), review_subtitles=True)
+            job_on = VideoJob(cfg_on, Mock(), Mock(), Event(), Mock())
+            order = []
+            with patch.object(job_on, '_execute', side_effect=lambda phases, limit: order.append(('exec', phases))):
+                job_on.run(review_callback=lambda dest: (order.append(('review', dest)), True)[1])
+            self.assertEqual(order[0], ('exec', ('recognize', 'translate')))
+            self.assertEqual(order[1][0], 'review')
+            self.assertEqual(order[2], ('exec', ('render',)))
+
+            # review_subtitles=True + cancelled -> raises Cancelled without running render
+            job_cancel = VideoJob(cfg_on, Mock(), Mock(), Event(), Mock())
+            ran = []
+            with patch.object(job_cancel, '_execute', side_effect=lambda phases, limit: ran.append(phases)):
+                with self.assertRaises(Cancelled):
+                    job_cancel.run(review_callback=lambda dest: False)
+            self.assertEqual(ran, [('recognize', 'translate')])
 
 
 if __name__ == '__main__':

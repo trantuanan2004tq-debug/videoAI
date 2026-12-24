@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, sqlite3, subprocess, sys, threading, traceback
+import json, os, sqlite3, subprocess, sys, threading, traceback
 from contextlib import closing, contextmanager
 from collections import deque
 from pathlib import Path
@@ -9,10 +9,11 @@ from tkinter import (
 )
 from pipeline import (
     Config, Cancelled, DATA, DEFAULT_VOICE_PITCH, MUSIC_MODES, MUSIC_MODE_LABELS, PROVIDER_DEFAULTS,
-    TRANSLATION_STYLES, TRANSLATOR_LABELS, TRANSLATOR_PROVIDERS,
+    Pipeline, Segment, TRANSLATION_STYLES, TRANSLATOR_LABELS, TRANSLATOR_PROVIDERS,
     TTS_PROVIDERS, TTS_PROVIDER_DEFAULTS, TTS_PROVIDER_LABELS, TTS_VOICES_BY_PROVIDER,
     VOICES, VOICE_PITCHES, VOICE_SPEEDS,
-    extract_source, load_settings, normalize_voice_pitch, normalize_voice_speed,
+    delete_series_memory, extract_source, list_series_names, load_settings,
+    normalize_voice_pitch, normalize_voice_speed,
     save_settings, select_online_voice, select_voice, test_translator_connection, tool,
 )
 from supervisor import VideoJob
@@ -351,11 +352,11 @@ def _step_index_from_status(text: str) -> int:
     lower = text.lower()
     if any(k in lower for k in ('xuất video', 'video_vi_')):
         return 4
-    if any(k in lower for k in ('demucs', 'piper', 'edge neural', 'fpt.ai', 'viettel ai', 'lồng tiếng', 'nhạc nền', 'ghép âm thanh')):
+    if any(k in lower for k in ('piper', 'edge neural', 'fpt.ai', 'viettel ai', 'lồng tiếng', 'chuẩn bị nhạc nền', 'tách nhạc nền nhanh', 'ghép âm thanh', 'render')):
         return 3
-    if any(k in lower for k in ('marianmt', 'gemini', 'groq', 'openai', 'ollama', 'dịch')):
+    if any(k in lower for k in ('marianmt', 'gemini', 'groq', 'openai', 'ollama', 'dịch', 'khung hình', 'phân tích', 'rà soát', 'xem & sửa phụ đề', 'translate')):
         return 2
-    if any(k in lower for k in ('whisper', 'ffprobe', 'trích âm thanh', 'recognize')):
+    if any(k in lower for k in ('whisper', 'demucs', 'ffprobe', 'trích âm thanh', 'recognize')):
         return 1
     if 'yt-dlp' in lower or 'tải video' in lower:
         return 0
@@ -379,7 +380,7 @@ def record(source, status, output=None, detail=''):
         db.execute('INSERT INTO jobs(source,status,output,detail) VALUES(?,?,?,?)', (source,status,str(output) if output else None,detail))
 
 
-def run_batch(sources, opts, stop, emit):
+def run_batch(sources, opts, stop, emit, review_request=None):
     success = fail = 0
 
     def save_history(source, status, output=None, detail=''):
@@ -402,7 +403,12 @@ def run_batch(sources, opts, stop, emit):
                     stop,
                     lambda text: emit(('status', f'Video {i + 1}/{len(sources)} · {text}')),
                 )
-                dest = pipe.run()
+                cb = (
+                    (lambda dest, idx=i + 1, tot=len(sources): review_request(dest, idx, tot))
+                    if (review_request is not None and opts.get('review_subtitles'))
+                    else None
+                )
+                dest = pipe.run(review_callback=cb) if cb is not None else pipe.run()
             except Cancelled as exc:
                 emit(('log', str(exc)))
                 save_history(source, 'Đã dừng', pipe.dest if pipe else None, str(exc))
@@ -531,7 +537,14 @@ class App(Tk):
         self.translator_model = StringVar(value=cur_provider['model'])
         self.translator_base_url = StringVar(value=cur_provider['base_url'])
         self.translator_api_key = StringVar(value=cur_provider['api_key'])
+        self.translator_context = StringVar(value=saved.get('translator_context', ''))
+        self.translator_series = StringVar(value=saved.get('translator_series', ''))
+        self.translator_vision = BooleanVar(value=saved.get('translator_vision', True))
+        self.translator_proofread = BooleanVar(value=saved.get('translator_proofread', True))
+        self.review_subtitles = BooleanVar(value=saved.get('review_subtitles', False))
         self._show_api_key = False
+        self._pending_review = None
+        self._review_win = None
 
         self.tts_provider = StringVar(value=self._active_tts_provider)
         self.tts_api_key = StringVar(value=cur_tts.get('api_key', ''))
@@ -924,7 +937,7 @@ class App(Tk):
 
         style_row = Frame(tr_body, bg=THEME['card'])
         style_row.pack(fill='x', pady=(0, 7))
-        Label(style_row, text='Phong cách:', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9)).pack(side='left', padx=(0, 8))
+        Label(style_row, text='Phong cách:', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
         style_pills_wrap = Frame(style_row, bg=THEME['card'])
         style_pills_wrap.pack(side='left', fill='x', expand=True)
         for idx, (s_key, (s_label, _)) in enumerate(TRANSLATION_STYLES.items()):
@@ -932,9 +945,9 @@ class App(Tk):
             btn = ModernButton(
                 style_pills_wrap, text=s_label,
                 command=lambda k=s_key: self._select_style(k),
-                width=120, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=94, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 5, 0))
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
             self._style_pills[s_key] = btn
 
         self._trans_fields_frame = Frame(tr_body, bg=THEME['card'])
@@ -963,6 +976,23 @@ class App(Tk):
             width=54, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
         )
         self._eye_btn.pack(side='right', padx=(6, 0))
+
+        self._context_row = Frame(self._trans_fields_frame, bg=THEME['card'])
+        Label(self._context_row, text='Bộ phim', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
+        self.series_combo = ttk.Combobox(
+            self._context_row, textvariable=self.translator_series,
+            values=list_series_names(), width=14, font=(UI_FONT, 8), style='Voice.TCombobox',
+        )
+        self.series_combo.pack(side='left')
+        self.series_combo.bind('<<ComboboxSelected>>', lambda e: self._persist_settings())
+        self._series_del_btn = ModernButton(
+            self._context_row, text='×', command=self._clear_or_delete_series,
+            width=24, height=26, radius=6, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+        )
+        self._series_del_btn.pack(side='left', padx=(4, 8))
+        Label(self._context_row, text='Ghi chú', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
+        ctx_wrap, self._context_entry = self._styled_entry(self._context_row, self.translator_context)
+        ctx_wrap.pack(side='left', fill='x', expand=True)
 
         self._translator_hint_label = Label(
             tr_body, textvariable=self._translator_hint_var,
@@ -994,7 +1024,7 @@ class App(Tk):
         log_inner = Frame(log_wrap, bg=THEME['input_bg'])
         log_inner.pack(fill='both', expand=True)
         self.log = Text(
-            log_inner, height=6, wrap='word', font=(MONO_FONT, 9),
+            log_inner, height=5, wrap='word', font=(MONO_FONT, 9),
             bg=THEME['input_bg'], fg='#CBD5E1', state='disabled',
             relief='flat', bd=0, padx=10, pady=6, highlightthickness=0,
         )
@@ -1069,6 +1099,9 @@ class App(Tk):
         Label(music_head, textvariable=self._music_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
         ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, height=18, parent_bg=THEME['card']).pack(fill='x', pady=(1, 3))
 
+        self._toggle_row(cfg_body, 'Cho AI xem hình ảnh video', 'Gemini nhìn nhân vật & chữ Trung in trên hình', self.translator_vision, active_color=THEME['cyan'])
+        self._toggle_row(cfg_body, 'Tự rà soát & chuẩn hóa bản dịch', 'Đọc lại toàn bài để chỉnh xưng hô & câu sượng', self.translator_proofread, active_color=THEME['success'])
+        self._toggle_row(cfg_body, 'Xem & sửa phụ đề trước khi lồng tiếng', 'Tạm dừng mở bảng song ngữ trước khi xuất video', self.review_subtitles, active_color=THEME['warning'])
         self._toggle_row(cfg_body, 'Gắn phụ đề tiếng Việt cứng', 'Tự căn cỡ chữ chuẩn cho khung dọc & ngang', self.burn, active_color=THEME['accent'])
         self._toggle_row(cfg_body, 'Giữ độ phân giải gốc (tối đa 1080p)', 'Không ép phóng to video 720p · Tự dùng GPU nếu có', self.keep_resolution, active_color=THEME['success'])
         self._toggle_row(cfg_body, 'Xuất thêm bản sạch (không phụ đề)', 'Tắt đi để render nhanh gấp đôi và tiết kiệm đĩa', self.export_clean, active_color=THEME['accent'])
@@ -1175,10 +1208,42 @@ class App(Tk):
                 'mask': int(self.mask.get()),
                 'translator': self._active_provider,
                 'translator_style': self.translator_style.get(),
+                'translator_context': self.translator_context.get().strip() if hasattr(self, 'translator_context') else '',
+                'translator_series': self.translator_series.get().strip() if hasattr(self, 'translator_series') else '',
+                'translator_vision': bool(self.translator_vision.get()) if hasattr(self, 'translator_vision') else True,
+                'translator_proofread': bool(self.translator_proofread.get()) if hasattr(self, 'translator_proofread') else True,
+                'review_subtitles': bool(self.review_subtitles.get()) if hasattr(self, 'review_subtitles') else False,
                 'providers': {k: dict(v) for k, v in configs.items()},
             })
         except (OSError, TclError, ValueError, TypeError):
             pass
+
+    def _refresh_series_combo(self):
+        if hasattr(self, 'series_combo'):
+            try:
+                self.series_combo.configure(values=list_series_names())
+            except TclError:
+                pass
+
+    def _clear_or_delete_series(self):
+        if getattr(self, '_busy', False):
+            return
+        name = self.translator_series.get().strip()
+        if not name:
+            return
+        saved_names = list_series_names()
+        if any(s.casefold() == name.casefold() for s in saved_names):
+            if messagebox.askyesno(
+                'Bộ nhớ bộ phim',
+                f'Xóa bộ nhớ nhân vật & xưng hô đã lưu của bộ "{name}"?\n\n'
+                '(Chọn Không để chỉ bỏ chọn bộ phim này cho lần chạy tới mà vẫn giữ dữ liệu đã lưu.)',
+                parent=self,
+            ):
+                delete_series_memory(name)
+                self._refresh_series_combo()
+                self.append(f'Đã xóa bộ nhớ bộ phim "{name}".')
+        self.translator_series.set('')
+        self._persist_settings()
 
     def _select_music_mode(self, mode: str):
         if mode not in MUSIC_MODES:
@@ -1254,6 +1319,8 @@ class App(Tk):
 
         self._url_box.pack_forget()
         self._apikey_row.pack_forget()
+        if hasattr(self, '_context_row'):
+            self._context_row.pack_forget()
         self._trans_fields_frame.pack_forget()
 
         if prov == 'marian':
@@ -1264,9 +1331,11 @@ class App(Tk):
                 self._url_box.pack(side='left', fill='x', expand=True)
             if prov in ('gemini', 'openai'):
                 self._apikey_row.pack(fill='x')
+            if hasattr(self, '_context_row'):
+                self._context_row.pack(fill='x', pady=(6, 0))
             hints = {
-                'gemini': 'Miễn phí: khuyên dùng gemini-3.5-flash-lite (500 lượt/ngày) • Tự chuyển sang 7 model free khi hết hạn mức.',
-                'openai': 'Groq Free (console.groq.com · tự dự phòng model miễn phí) hoặc OpenRouter (:free) • Tự lưu cục bộ.',
+                'gemini': 'Phân tích cả video + xem khung hình & rà soát toàn bài · Bộ phim tự nhớ nhân vật/xưng hô qua từng tập.',
+                'openai': 'Groq Free (qwen3.8-27b rất mạnh tiếng Trung · phân tích & rà soát bằng chữ) • Tự lưu cục bộ.',
                 'ollama': '100% Offline & Miễn phí • Mở Ollama trên máy và chạy: ollama pull qwen2.5:7b',
             }
             self._translator_hint_var.set(hints.get(prov, ''))
@@ -1560,6 +1629,12 @@ class App(Tk):
         self.voice_menu.configure(state='disabled' if busy else 'readonly')
         if hasattr(self, 'speed_menu'):
             self.speed_menu.configure(state='disabled' if busy else 'readonly')
+        if hasattr(self, 'series_combo'):
+            self.series_combo.configure(state='disabled' if busy else 'normal')
+        if hasattr(self, '_series_del_btn'):
+            self._series_del_btn.configure(state='disabled' if busy else 'normal')
+        if hasattr(self, '_context_entry'):
+            self._context_entry.configure(state='disabled' if busy else 'normal')
         for btn in getattr(self, '_tts_pills', {}).values():
             btn.configure(state='disabled' if busy else 'normal')
         if hasattr(self, '_tts_apikey_entry'):
@@ -1601,6 +1676,16 @@ class App(Tk):
         translator_base_url = raw_url.strip() if isinstance(raw_url, str) else ''
         raw_key = self.translator_api_key.get() if hasattr(self, 'translator_api_key') else ''
         translator_api_key = raw_key.strip() if isinstance(raw_key, str) else ''
+        raw_ctx = self.translator_context.get() if hasattr(self, 'translator_context') else ''
+        translator_context = raw_ctx.strip() if isinstance(raw_ctx, str) else ''
+        raw_series = self.translator_series.get() if hasattr(self, 'translator_series') else ''
+        translator_series = raw_series.strip() if isinstance(raw_series, str) else ''
+        raw_vision = self.translator_vision.get() if hasattr(self, 'translator_vision') else True
+        translator_vision = raw_vision if isinstance(raw_vision, bool) else True
+        raw_proof = self.translator_proofread.get() if hasattr(self, 'translator_proofread') else True
+        translator_proofread = raw_proof if isinstance(raw_proof, bool) else True
+        raw_review = self.review_subtitles.get() if hasattr(self, 'review_subtitles') else False
+        review_subtitles = raw_review if isinstance(raw_review, bool) else False
         if translator in ('gemini', 'openai') and not translator_api_key:
             raise ValueError(
                 f'Chưa nhập API Key cho {TRANSLATOR_LABELS.get(translator, translator)}. '
@@ -1625,6 +1710,11 @@ class App(Tk):
                              translator_base_url=translator_base_url,
                              translator_style=translator_style,
                              translator_api_key=translator_api_key,
+                             translator_context=translator_context,
+                             translator_series=translator_series,
+                             translator_vision=translator_vision,
+                             translator_proofread=translator_proofread,
+                             review_subtitles=review_subtitles,
                              export_clean=bool(self.export_clean.get()), **self._voice_options())
 
     def start(self, *, preview=False):
@@ -1633,9 +1723,14 @@ class App(Tk):
         try:
             if preview:
                 config = Config(source='', output=DATA, **self._voice_options())
-                target, args = run_voice_preview, (config,)
+                target, args, thread_kwargs = run_voice_preview, (config,), {}
             else:
                 target, args = run_batch, self._video_options()
+                thread_kwargs = (
+                    {'review_request': self._request_subtitle_review}
+                    if args[1].get('review_subtitles')
+                    else {}
+                )
         except Exception as exc:
             messagebox.showerror('Cấu hình', str(exc))
             return
@@ -1651,7 +1746,12 @@ class App(Tk):
             self.last = None
             self.stepper.set_state(0)
         try:
-            self.worker = threading.Thread(target=target, args=(*args, self.stop, self.events.put), daemon=True)
+            if thread_kwargs:
+                self.worker = threading.Thread(
+                    target=target, args=(*args, self.stop, self.events.put), kwargs=thread_kwargs, daemon=True,
+                )
+            else:
+                self.worker = threading.Thread(target=target, args=(*args, self.stop, self.events.put), daemon=True)
             self.worker.start()
         except (RuntimeError, OSError, MemoryError) as exc:
             self.worker = None
@@ -1668,14 +1768,306 @@ class App(Tk):
         self.stop.set()
         self.stopbtn.configure(state='disabled')
         self.status.set('Đang dừng tác vụ…')
+        pending = getattr(self, '_pending_review', None)
+        if pending is not None:
+            evt, result = pending
+            result['approved'] = False
+            evt.set()
+        win = getattr(self, '_review_win', None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except TclError:
+                pass
+            self._review_win = None
+
+    def _request_subtitle_review(self, dest: Path, index: int, total: int) -> bool:
+        done_evt = threading.Event()
+        result = {'approved': False}
+        self._pending_review = (done_evt, result)
+        self.events.put(('review_subtitles', (dest, index, total, done_evt, result)))
+        try:
+            while not done_evt.wait(0.1):
+                if self.stop.is_set():
+                    return False
+            return bool(result.get('approved')) and not self.stop.is_set()
+        finally:
+            self._pending_review = None
+
+    def _open_subtitle_review_dialog(self, dest: Path, index: int, total: int, done_evt: threading.Event, result: dict):
+        if self.stop.is_set():
+            result['approved'] = False
+            done_evt.set()
+            return
+        transcript_path = Path(dest) / 'transcript.json'
+        try:
+            rows = Pipeline._read_rows(transcript_path)
+        except Exception as exc:
+            self.append(f'Không mở được bảng sửa phụ đề ({exc}), tự tiếp tục lồng tiếng…')
+            result['approved'] = True
+            done_evt.set()
+            return
+        if not rows:
+            result['approved'] = True
+            done_evt.set()
+            return
+
+        bible: dict = {}
+        bible_path = Path(dest) / '_work' / 'script_bible.json'
+        if bible_path.is_file():
+            try:
+                loaded_bible = json.loads(bible_path.read_text(encoding='utf-8'))
+                if isinstance(loaded_bible, dict):
+                    bible = loaded_bible
+            except (OSError, ValueError):
+                bible = {}
+
+        win = Toplevel(self)
+        self._review_win = win
+        win.title(f'Xem & Sửa phụ đề — Video {index}/{total} ({len(rows)} câu)')
+        win.geometry('1020x660')
+        win.minsize(820, 520)
+        win.configure(bg=THEME['bg'])
+        _enable_windows_polish(win)
+
+        finished = {'done': False}
+        selected_idx = {'i': 0}
+
+        def finish(approved: bool):
+            if finished['done']:
+                return
+            finished['done'] = True
+            if approved:
+                commit_current_edit()
+                try:
+                    Pipeline.save_translated(Path(dest), rows)
+                except Exception as exc:
+                    finished['done'] = False
+                    messagebox.showerror('Lưu phụ đề', f'Không lưu được phụ đề đã sửa: {exc}', parent=win)
+                    return
+            result['approved'] = approved
+            self._review_win = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except TclError:
+                pass
+            done_evt.set()
+
+        outer = Frame(win, bg=THEME['bg'], padx=14, pady=12)
+        outer.pack(fill='both', expand=True)
+
+        # Header + optional Script Bible preview
+        head = Frame(outer, bg=THEME['bg'])
+        head.pack(fill='x', pady=(0, 8))
+        Label(
+            head,
+            text=f'Xem & chỉnh sửa phụ đề tiếng Việt trước khi lồng tiếng ({len(rows)} câu)',
+            bg=THEME['bg'], fg=THEME['text'], font=(UI_FONT, 11, 'bold'),
+        ).pack(side='left')
+        Label(
+            head,
+            text='Mẹo: Bấm vào từng câu để sửa bên dưới · Ctrl+Enter lưu & qua câu tiếp',
+            bg=THEME['bg'], fg=THEME['muted'], font=(UI_FONT, 8),
+        ).pack(side='right')
+
+        bible_bits = []
+        if bible.get('summary'):
+            bible_bits.append(f"Bối cảnh: {bible['summary']}")
+        rules = bible.get('pronoun_rules')
+        if isinstance(rules, list) and rules:
+            bible_bits.append('Xưng hô: ' + ' • '.join(str(r) for r in rules[:4]))
+        if bible_bits:
+            info_wrap = Frame(outer, bg=THEME['border'], padx=1, pady=1)
+            info_wrap.pack(fill='x', pady=(0, 8))
+            info_inner = Frame(info_wrap, bg=THEME['card'], padx=10, pady=6)
+            info_inner.pack(fill='x')
+            info_lbl = Label(
+                info_inner, text='\n'.join(bible_bits), bg=THEME['card'], fg=THEME['cyan'],
+                font=(UI_FONT, 8), anchor='w', justify='left', wraplength=960,
+            )
+            info_lbl.pack(fill='x')
+            info_lbl.bind('<Configure>', lambda e, l=info_lbl: l.configure(wraplength=max(1, e.width - 4)))
+
+        # Quick Find & Replace bar (ideal for fixing a pronoun or character name across all lines!)
+        fr_row = Frame(outer, bg=THEME['card'], padx=10, pady=7)
+        fr_row.pack(fill='x', pady=(0, 8))
+        find_var = StringVar()
+        repl_var = StringVar()
+        fr_msg_var = StringVar(value='')
+        Label(fr_row, text='Tìm:', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
+        f_wrap, _ = self._styled_entry(fr_row, find_var)
+        f_wrap.pack(side='left', fill='x', expand=True, padx=(0, 8))
+        Label(fr_row, text='Thay bằng:', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
+        r_wrap, _ = self._styled_entry(fr_row, repl_var)
+        r_wrap.pack(side='left', fill='x', expand=True, padx=(0, 8))
+
+        def _fmt_time(sec: float) -> str:
+            m, s = divmod(max(0.0, sec), 60.0)
+            return f'{int(m):02d}:{s:04.1f}'
+
+        def _row_values(idx: int) -> tuple[str, str, str, str]:
+            seg = rows[idx]
+            dur = max(0.2, seg.end - seg.start)
+            return (
+                str(idx + 1),
+                f'{_fmt_time(seg.start)}–{_fmt_time(seg.end)} ({dur:.1f}s)',
+                seg.zh,
+                seg.vi,
+            )
+
+        def _row_tags(idx: int) -> tuple[str, ...]:
+            seg = rows[idx]
+            dur = max(0.2, seg.end - seg.start)
+            max_w = max(3, min(42, round(dur * 3.8)))
+            words = len(seg.vi.split())
+            return ('long',) if words > max_w + 3 else ()
+
+        # Main bilingual table
+        tree_wrap = Frame(outer, bg=THEME['border'], padx=1, pady=1)
+        tree_wrap.pack(fill='both', expand=True, pady=(0, 8))
+        cols = ('id', 'time', 'zh', 'vi')
+        tree = ttk.Treeview(tree_wrap, columns=cols, show='headings', style='Dark.Treeview', selectmode='browse')
+        for col, caption, width, stretch in (
+            ('id', '#', 42, False),
+            ('time', 'Thời gian', 135, False),
+            ('zh', 'Tiếng Trung (gốc)', 340, True),
+            ('vi', 'Tiếng Việt (sẽ lồng tiếng)', 450, True),
+        ):
+            tree.heading(col, text=caption)
+            tree.column(col, width=width, stretch=stretch)
+        tree.tag_configure('long', foreground='#FCD34D')
+        for idx in range(len(rows)):
+            tree.insert('', END, iid=str(idx), values=_row_values(idx), tags=_row_tags(idx))
+        bar = ttk.Scrollbar(tree_wrap, command=tree.yview, style='Dark.Vertical.TScrollbar')
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side='right', fill='y')
+        tree.pack(side='left', fill='both', expand=True)
+
+        # Bottom live editor pane
+        edit_card = Frame(outer, bg=THEME['card'], padx=12, pady=9)
+        edit_card.pack(fill='x', pady=(0, 10))
+        meta_var = StringVar(value='')
+        zh_var = StringVar(value='')
+        Label(edit_card, textvariable=meta_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack(anchor='w')
+        zh_lbl = Label(edit_card, textvariable=zh_var, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 9), anchor='w', justify='left', wraplength=940)
+        zh_lbl.pack(fill='x', pady=(2, 5))
+        zh_lbl.bind('<Configure>', lambda e, l=zh_lbl: l.configure(wraplength=max(1, e.width - 4)))
+
+        ed_row = Frame(edit_card, bg=THEME['card'])
+        ed_row.pack(fill='x')
+        ed_wrap = Frame(ed_row, bg=THEME['input_border'], padx=1, pady=1)
+        ed_wrap.pack(side='left', fill='x', expand=True)
+        editor = Text(
+            ed_wrap, height=3, wrap='word', font=(UI_FONT, 10),
+            bg=THEME['input_bg'], fg=THEME['text'], insertbackground=THEME['cyan'],
+            relief='flat', bd=0, padx=8, pady=5, highlightthickness=0,
+        )
+        editor.pack(fill='both', expand=True)
+
+        def load_row(idx: int):
+            if not (0 <= idx < len(rows)):
+                return
+            selected_idx['i'] = idx
+            seg = rows[idx]
+            dur = max(0.2, seg.end - seg.start)
+            max_w = max(3, min(42, round(dur * 3.8)))
+            cur_w = len(seg.vi.split())
+            warn = '  ⚠ Hơi dài so với thời lượng' if cur_w > max_w + 3 else ''
+            meta_var.set(f'Câu #{idx + 1}/{len(rows)} · {_fmt_time(seg.start)} → {_fmt_time(seg.end)} ({dur:.1f}s · {cur_w}/{max_w} từ){warn}')
+            zh_var.set(f'Trung: {seg.zh}')
+            editor.delete('1.0', END)
+            editor.insert('1.0', seg.vi)
+
+        def commit_current_edit():
+            idx = selected_idx['i']
+            if not (0 <= idx < len(rows)):
+                return
+            new_text = ' '.join(editor.get('1.0', END).splitlines()).strip()
+            if new_text != rows[idx].vi:
+                rows[idx].vi = new_text
+                tree.item(str(idx), values=_row_values(idx), tags=_row_tags(idx))
+
+        def on_select(_=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            new_idx = int(sel[0])
+            if new_idx != selected_idx['i']:
+                commit_current_edit()
+            load_row(new_idx)
+
+        def save_and_next(_=None):
+            commit_current_edit()
+            nxt = min(len(rows) - 1, selected_idx['i'] + 1)
+            tree.selection_set(str(nxt))
+            tree.see(str(nxt))
+            load_row(nxt)
+            return 'break'
+
+        def replace_all():
+            needle = find_var.get()
+            if not needle:
+                return
+            commit_current_edit()
+            repl = repl_var.get()
+            hits = 0
+            for idx, seg in enumerate(rows):
+                if needle in seg.vi:
+                    count = seg.vi.count(needle)
+                    seg.vi = seg.vi.replace(needle, repl)
+                    hits += count
+                    tree.item(str(idx), values=_row_values(idx), tags=_row_tags(idx))
+            load_row(selected_idx['i'])
+            fr_msg_var.set(f'Đã thay {hits} vị trí' if hits else 'Không tìm thấy')
+
+        ModernButton(
+            fr_row, text='Thay tất cả', command=replace_all,
+            width=96, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color='#1E3A8A',
+        ).pack(side='left')
+        Label(fr_row, textvariable=fr_msg_var, bg=THEME['card'], fg='#6EE7B7', font=(UI_FONT, 8)).pack(side='left', padx=(8, 0))
+
+        ModernButton(
+            ed_row, text='Lưu &\nCâu tiếp →', command=save_and_next,
+            width=96, height=58, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        ).pack(side='right', padx=(8, 0))
+
+        tree.bind('<<TreeviewSelect>>', on_select)
+        editor.bind('<Control-Return>', save_and_next)
+        editor.bind('<KeyRelease>', lambda e: commit_current_edit())
+
+        # Bottom action buttons
+        btns = Frame(outer, bg=THEME['bg'])
+        btns.pack(fill='x')
+        ModernButton(
+            btns, text='Hủy xuất video (giữ SRT)', command=lambda: finish(False),
+            width=185, height=38, radius=9, font=(UI_FONT, 9), parent_bg=THEME['bg'],
+        ).pack(side='left')
+        ModernButton(
+            btns, text='▶  Tiếp tục lồng tiếng & Xuất video', command=lambda: finish(True),
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
+            width=265, height=38, radius=9, font=(UI_FONT, 10, 'bold'), parent_bg=THEME['bg'],
+        ).pack(side='right')
+
+        tree.selection_set('0')
+        load_row(0)
+        win.protocol('WM_DELETE_WINDOW', lambda: finish(False))
+        win.transient(self)
+        win.lift()
+        win.focus_force()
 
     def poll(self):
         try:
             values, lines = self.events.drain()
             if 'path' in values:
                 self.last = Path(values['path'])
+            if 'review_subtitles' in values:
+                self._open_subtitle_review_dialog(*values['review_subtitles'])
             if 'done' in values:
                 self._voice_busy(False)
+                self._refresh_series_combo()
                 self.startbtn.configure(state='normal')
                 self.stopbtn.configure(state='disabled')
                 if hasattr(self, 'updatebtn'):

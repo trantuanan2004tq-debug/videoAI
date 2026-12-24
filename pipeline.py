@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import math
@@ -712,8 +713,14 @@ TRANSLATION_STYLES = {
     'movie': (
         'Phim / Hoạt hình',
         'Phong cách lồng tiếng phim/hoạt hình: lời thoại giàu cảm xúc, tự nhiên như diễn viên lồng tiếng Việt, '
-        'xưng hô nhất quán đúng vai vế nhân vật (ta/ngươi, huynh/muội, anh/em, cậu/tớ, ông/cháu...), '
-        'giữ chuẩn và nhất quán tên riêng/danh xưng Hán-Việt xuyên suốt video.',
+        'xưng hô nhất quán đúng vai vế nhân vật (anh/em, cậu/tớ, tôi/ông, cháu/chú, con/bố mẹ...), '
+        'giữ chuẩn và nhất quán tên riêng xuyên suốt video.',
+    ),
+    'ancient': (
+        'Cổ trang / Tu tiên',
+        'Phong cách phim/hoạt hình cổ trang, tu tiên, kiếm hiệp, huyền huyễn: lời thoại hào sảng, cổ phong mà dễ nghe; '
+        'xưng hô chuẩn vai vế cổ trang (ta/ngươi, huynh/đệ, sư huynh/sư muội, sư tôn/đồ nhi, tiền bối/vãn bối, bản tọa, tại hạ); '
+        'dùng đúng thuật ngữ Hán-Việt quen thuộc với khán giả Việt (linh khí, công pháp, cảnh giới, tông môn...).',
     ),
     'tiktok': (
         'Review / TikTok',
@@ -764,7 +771,11 @@ GROQ_FREE_FALLBACKS = (
     'llama-3.3-70b-versatile',
     'llama-3.1-8b-instant',
 )
-LLM_BATCH_SIZE = 40
+LLM_BATCH_SIZE = 120
+LLM_LOOKBEHIND = 8
+LLM_LOOKAHEAD = 4
+LLM_MAX_VISION_FRAMES = 32
+WHISPER_ZH_PROMPT = '以下是普通话简体中文对话字幕，请准确识别人名、称呼与标点符号。'
 
 
 MUSIC_MODES = ('demucs', 'fast', 'off')
@@ -796,6 +807,11 @@ def default_settings() -> dict:
         'cookies': '',
         'translator': 'gemini',
         'translator_style': 'movie',
+        'translator_context': '',
+        'translator_series': '',
+        'translator_vision': True,
+        'translator_proofread': True,
+        'review_subtitles': False,
         'providers': {k: dict(v) for k, v in PROVIDER_DEFAULTS.items()},
     }
 
@@ -812,7 +828,7 @@ def load_settings() -> dict:
             return cfg
     except (OSError, ValueError):
         return cfg
-    for key in ('output', 'whisper', 'cookies', 'translator', 'translator_style'):
+    for key in ('output', 'whisper', 'cookies', 'translator', 'translator_style', 'translator_context', 'translator_series'):
         if isinstance(raw.get(key), str):
             cfg[key] = raw[key]
     try:
@@ -849,7 +865,10 @@ def load_settings() -> dict:
                 if isinstance(entry.get('api_key'), str):
                     merged['api_key'] = entry['api_key']
                 cfg['tts_providers'][name] = merged
-    for key in ('keep', 'burn', 'export_clean', 'keep_resolution', 'hw_encode'):
+    for key in (
+        'keep', 'burn', 'export_clean', 'keep_resolution', 'hw_encode',
+        'translator_vision', 'translator_proofread', 'review_subtitles',
+    ):
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
     raw_mode = raw.get('music_mode')
@@ -895,6 +914,131 @@ def save_settings(data: dict) -> Path:
     return target
 
 
+def _normalize_series_key(series_name: str) -> str:
+    return re.sub(r'\s+', ' ', (series_name or '').strip()).casefold()
+
+
+def _load_all_series_memory() -> dict[str, dict]:
+    path = DATA / 'series_memory.json'
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_all_series_memory(store: dict[str, dict]) -> Path:
+    DATA.mkdir(parents=True, exist_ok=True)
+    target = DATA / 'series_memory.json'
+    tmp = target.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp, target)
+    return target
+
+
+def list_series_names() -> list[str]:
+    """Return saved series display names ordered by most recently updated."""
+    store = _load_all_series_memory()
+    entries = [v for v in store.values() if isinstance(v, dict) and isinstance(v.get('name'), str) and v['name'].strip()]
+    entries.sort(key=lambda e: str(e.get('updated_at', '')), reverse=True)
+    return [e['name'].strip() for e in entries]
+
+
+def load_series_memory(series_name: str) -> dict:
+    """Load persisted characters, pronoun rules, and glossary for a series."""
+    key = _normalize_series_key(series_name)
+    if not key:
+        return {}
+    entry = _load_all_series_memory().get(key)
+    if not isinstance(entry, dict):
+        return {}
+    return {
+        'name': str(entry.get('name') or series_name).strip(),
+        'summary': str(entry.get('summary') or '').strip(),
+        'characters': list(entry.get('characters') or [])[:30],
+        'pronoun_rules': list(entry.get('pronoun_rules') or [])[:25],
+        'glossary': dict(entry.get('glossary') or {}),
+    }
+
+
+def merge_series_memory(series_name: str, bible: dict, extra_glossary: dict[str, str] | None = None) -> Path | None:
+    """Merge newly discovered characters, pronoun rules, and glossary terms into series memory."""
+    clean_name = re.sub(r'\s+', ' ', (series_name or '').strip())
+    key = _normalize_series_key(clean_name)
+    if not key:
+        return None
+    store = _load_all_series_memory()
+    existing = store.get(key) if isinstance(store.get(key), dict) else {}
+
+    glossary: dict[str, str] = {}
+    for src in (existing.get('glossary'), bible.get('glossary'), extra_glossary):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    ck, cv = k.strip(), re.sub(r'\s+', ' ', v).strip()
+                    if ck and cv and len(ck) <= 40 and len(cv) <= 60:
+                        glossary[ck] = cv
+    if len(glossary) > 120:
+        glossary = dict(list(glossary.items())[-120:])
+
+    # Merge characters keyed by normalized name so repeated episodes refine rather than duplicate.
+    char_map: dict[str, dict] = {}
+    for src_chars in (existing.get('characters'), bible.get('characters')):
+        if not isinstance(src_chars, list):
+            continue
+        for item in src_chars:
+            if isinstance(item, dict):
+                cname = re.sub(r'\s+', ' ', str(item.get('name') or '')).strip()
+                if not cname:
+                    continue
+                ckey = cname.casefold()
+                prev = char_map.get(ckey, {'name': cname})
+                for field in ('role', 'gender', 'pronouns'):
+                    val = re.sub(r'\s+', ' ', str(item.get(field) or '')).strip()
+                    if val:
+                        prev[field] = val[:140]
+                char_map[ckey] = prev
+    characters = list(char_map.values())[-30:]
+
+    rules_seen: set[str] = set()
+    pronoun_rules: list[str] = []
+    for src_rules in (existing.get('pronoun_rules'), bible.get('pronoun_rules')):
+        if not isinstance(src_rules, list):
+            continue
+        for rule in src_rules:
+            if isinstance(rule, str):
+                cleaned = re.sub(r'\s+', ' ', rule).strip()
+                if cleaned and cleaned.casefold() not in rules_seen:
+                    rules_seen.add(cleaned.casefold())
+                    pronoun_rules.append(cleaned[:180])
+    pronoun_rules = pronoun_rules[-25:]
+
+    summary = re.sub(r'\s+', ' ', str(bible.get('summary') or existing.get('summary') or '')).strip()[:400]
+    store[key] = {
+        'name': clean_name,
+        'summary': summary,
+        'characters': characters,
+        'pronoun_rules': pronoun_rules,
+        'glossary': glossary,
+        'updated_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    }
+    return _save_all_series_memory(store)
+
+
+def delete_series_memory(series_name: str) -> bool:
+    key = _normalize_series_key(series_name)
+    if not key:
+        return False
+    store = _load_all_series_memory()
+    if key not in store:
+        return False
+    store.pop(key, None)
+    _save_all_series_memory(store)
+    return True
+
+
 def python_cli():
     exe = Path(sys.executable)
     return str(exe.with_name('python.exe')) if exe.name.lower() == 'pythonw.exe' else str(exe)
@@ -931,6 +1075,11 @@ class Config:
     translator_base_url: str = ''
     translator_style: str = 'movie'
     translator_api_key: str = ''
+    translator_context: str = ''
+    translator_series: str = ''
+    translator_vision: bool = True
+    translator_proofread: bool = True
+    review_subtitles: bool = False
     voice: str = DEFAULT_VOICE
     speaker_id: int = 0
     voice_speed: float = DEFAULT_VOICE_SPEED
@@ -1489,12 +1638,234 @@ def _strip_secret_env(env: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def _select_keyframe_indices(rows: list[Segment], max_frames: int = LLM_MAX_VISION_FRAMES) -> list[int]:
+    n = len(rows)
+    if n <= 0 or max_frames <= 0:
+        return []
+    if n <= max_frames:
+        return list(range(n))
+    # Always include start, end, largest scene-gap transitions, plus evenly spaced coverage.
+    chosen: set[int] = {0, n - 1}
+    gap_budget = max(0, max_frames // 3)
+    if gap_budget > 0 and n > 2:
+        gaps = sorted(
+            ((rows[i].start - rows[i - 1].end, i) for i in range(1, n)),
+            key=lambda pair: pair[0],
+            reverse=True,
+        )
+        for gap, idx in gaps:
+            if len(chosen) >= 2 + gap_budget:
+                break
+            if gap >= 0.6:
+                chosen.add(idx)
+    remaining = max_frames - len(chosen)
+    if remaining > 0:
+        step = (n - 1) / max(1, max_frames - 1)
+        for k in range(max_frames):
+            if len(chosen) >= max_frames:
+                break
+            chosen.add(min(n - 1, round(k * step)))
+    if len(chosen) < max_frames:
+        for idx in range(n):
+            if len(chosen) >= max_frames:
+                break
+            chosen.add(idx)
+    return sorted(chosen)[:max_frames]
+
+
+def _extract_segment_keyframes(
+    ffmpeg: str,
+    env: dict[str, str],
+    source_path: str | Path,
+    rows: list[Segment],
+    work_dir: Path,
+    *,
+    max_frames: int = LLM_MAX_VISION_FRAMES,
+    max_total_bytes: int = 1_200_000,
+    max_seconds: float = 18.0,
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> list[tuple[int, bytes]]:
+    src = Path(source_path)
+    if not src.is_file() or not rows:
+        return []
+    indices = _select_keyframe_indices(rows, max_frames=max_frames)
+    if not indices:
+        return []
+    out_dir = work_dir / '_frames'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames: list[tuple[int, bytes]] = []
+    total_bytes = 0
+    deadline = time.monotonic() + max_seconds
+    no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    try:
+        for idx in indices:
+            if stop and stop.is_set():
+                raise Cancelled('Đã yêu cầu dừng.')
+            if time.monotonic() >= deadline or total_bytes >= max_total_bytes:
+                break
+            seg = rows[idx]
+            mid = max(0.0, (seg.start + seg.end) / 2.0)
+            frame_file = out_dir / f'f_{idx + 1}.jpg'
+            try:
+                proc = subprocess.run(
+                    [
+                        ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                        '-ss', f'{mid:.3f}', '-i', str(src),
+                        '-frames:v', '1', '-vf', "scale='min(384,iw)':-2",
+                        '-q:v', '7', str(frame_file),
+                    ],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=5, creationflags=no_win, env=env,
+                )
+                if proc.returncode == 0 and frame_file.is_file():
+                    data = frame_file.read_bytes()
+                    if data and total_bytes + len(data) <= max_total_bytes:
+                        frames.append((idx + 1, data))
+                        total_bytes += len(data)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            finally:
+                frame_file.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+    if frames and log:
+        log(f'Đã trích {len(frames)} khung hình tại các câu thoại (~{max(1, round(total_bytes / 1024))} KB) cho AI phân tích bối cảnh & chữ trên hình.')
+    return frames
+
+
+def _build_analysis_prompt(
+    rows: list[Segment],
+    style: str,
+    *,
+    title: str = '',
+    user_context: str = '',
+    series_memory: dict | None = None,
+    frame_ids: list[int] | None = None,
+) -> tuple[str, str]:
+    _, style_guide = TRANSLATION_STYLES.get(style, TRANSLATION_STYLES['movie'])
+    vision_note = (
+        '\nBạn ĐƯỢC ĐÍNH KÈM các ảnh khung hình chụp ngay tại thời điểm các câu thoại (ghi chú [Khung hình câu #id]). '
+        'Hãy quan sát kỹ hình ảnh để:\n'
+        '- Xác định giới tính, độ tuổi, trang phục, bối cảnh (cổ trang/hiện đại/học đường/gia đình) và AI đang nói với AI.\n'
+        '- Đọc PHỤ ĐỀ TIẾNG TRUNG IN CỨNG TRÊN HÌNH (nếu có) để phát hiện và sửa chính xác những chữ Whisper nghe nhầm đồng âm hoặc sai tên riêng!'
+        if frame_ids else ''
+    )
+    system_prompt = (
+        'Bạn là đạo diễn biên dịch phụ đề phim & lồng tiếng Trung–Việt. '
+        'Trước khi dịch từng câu, hãy đọc TOÀN BỘ kịch bản tiếng Trung dưới đây để lập HỒ SƠ KỊCH BẢN chuẩn xác.\n'
+        f'{style_guide}{vision_note}\n'
+        'Nhiệm vụ bắt buộc:\n'
+        '1. Nắm mạch truyện từ đầu đến cuối để xác định đúng thể loại, sắc thái và bối cảnh.\n'
+        '2. Xác định rõ từng nhân vật (giới tính, vai vế, quan hệ với nhau) và chốt QUY ƯỚC XƯNG HÔ TIẾNG VIỆT cố định '
+        '(ví dụ: nam chính gọi nữ chính là gì, đệ tử gọi sư phụ là gì, không để nhảy xưng hô giữa chừng).\n'
+        '3. Nếu có "series_memory" hoặc "user_context", PHẢI ưu tiên giữ nhất quán tên riêng và xưng hô đã quy ước.\n'
+        '4. Rà các chỗ nhận diện giọng nói (Whisper) nghe nhầm đồng âm tiếng Trung (như 他/她/它, tên riêng, thuật ngữ) '
+        '— đặc biệt đối chiếu với chữ phụ đề in trên khung hình nếu có — và liệt kê vào "asr_fixes" (chỉ ghi các ID thật sự nghi sai).\n'
+        '5. Chỉ xuất DUY NHẤT một đối tượng JSON hợp lệ theo định dạng:\n'
+        '{"summary": "Tóm tắt 2-3 câu", "genre": "Thể loại", '
+        '"characters": [{"name": "Tên/Vai", "gender": "Nam/Nữ", "role": "Vai trò", "pronouns": "Cách xưng hô cụ thể"}], '
+        '"pronoun_rules": ["Quy tắc xưng hô 1", "Quy tắc xưng hô 2"], '
+        '"glossary": {"Tên gốc/Thuật ngữ": "Bản Việt thống nhất"}, '
+        '"asr_fixes": {"12": "Chữ Trung chuẩn hoặc nghĩa đúng"}}'
+    )
+    payload: dict = {}
+    if title:
+        payload['video_title'] = title[:240]
+    if user_context:
+        payload['user_context'] = user_context[:600]
+    if series_memory:
+        mem: dict = {}
+        if series_memory.get('name'):
+            mem['series'] = series_memory['name']
+        if series_memory.get('characters'):
+            mem['characters'] = series_memory['characters'][:20]
+        if series_memory.get('pronoun_rules'):
+            mem['pronoun_rules'] = series_memory['pronoun_rules'][:15]
+        if series_memory.get('glossary'):
+            mem['glossary'] = dict(list(series_memory['glossary'].items())[-60:])
+        if mem:
+            payload['series_memory'] = mem
+    if frame_ids:
+        payload['attached_frame_segment_ids'] = frame_ids
+    # Include full script (capped cleanly for extremely long videos).
+    payload['script'] = [
+        {'id': idx + 1, 't': round(seg.start, 1), 'zh': seg.zh}
+        for idx, seg in enumerate(rows[:300])
+    ]
+    user_prompt = (
+        'Phân tích toàn bộ kịch bản tiếng Trung sau và trả về JSON Hồ sơ kịch bản:\n'
+        + json.dumps(payload, ensure_ascii=False)
+    )
+    return system_prompt, user_prompt
+
+
+def _parse_script_bible(raw: str) -> dict:
+    text = _extract_json_text(raw)
+    data = _loads_lenient_json(text)
+    if not isinstance(data, dict):
+        start_obj, end_obj = text.find('{'), text.rfind('}')
+        if 0 <= start_obj < end_obj:
+            data = _loads_lenient_json(text[start_obj:end_obj + 1])
+    if not isinstance(data, dict):
+        return {}
+    bible: dict = {}
+    for key in ('summary', 'genre'):
+        if isinstance(data.get(key), str) and data[key].strip():
+            bible[key] = re.sub(r'\s+', ' ', data[key]).strip()[:400]
+    chars_out = []
+    if isinstance(data.get('characters'), list):
+        for item in data['characters'][:30]:
+            if isinstance(item, dict):
+                entry = {}
+                for f in ('name', 'gender', 'role', 'pronouns'):
+                    v = item.get(f)
+                    if isinstance(v, str) and v.strip():
+                        entry[f] = re.sub(r'\s+', ' ', v).strip()[:140]
+                if entry.get('name'):
+                    chars_out.append(entry)
+    if chars_out:
+        bible['characters'] = chars_out
+    rules_out = []
+    if isinstance(data.get('pronoun_rules'), list):
+        for rule in data['pronoun_rules'][:25]:
+            if isinstance(rule, str) and rule.strip():
+                rules_out.append(re.sub(r'\s+', ' ', rule).strip()[:180])
+    if rules_out:
+        bible['pronoun_rules'] = rules_out
+    gloss_out: dict[str, str] = {}
+    if isinstance(data.get('glossary'), dict):
+        for k, v in data['glossary'].items():
+            if isinstance(k, str) and isinstance(v, str):
+                ck, cv = k.strip(), re.sub(r'\s+', ' ', v).strip()
+                if ck and cv and len(ck) <= 40 and len(cv) <= 60:
+                    gloss_out[ck] = cv
+    if gloss_out:
+        bible['glossary'] = gloss_out
+    fixes_out: dict[int, str] = {}
+    if isinstance(data.get('asr_fixes'), dict):
+        for k, v in data['asr_fixes'].items():
+            if isinstance(v, str) and v.strip():
+                try:
+                    sid = int(str(k).strip().lstrip('#'))
+                except ValueError:
+                    continue
+                fixes_out[sid] = re.sub(r'\s+', ' ', v).strip()[:160]
+    if fixes_out:
+        bible['asr_fixes'] = fixes_out
+    return bible
+
+
 def _build_translation_prompt(
     batch: list[tuple[int, Segment]],
     style: str,
     prev_context: list[tuple[str, str]],
     glossary: dict[str, str],
     *,
+    next_context: list[str] | None = None,
+    script_bible: dict | None = None,
+    user_context: str = '',
+    title: str = '',
     strict_retry: bool = False,
 ) -> tuple[str, str]:
     _, style_guide = TRANSLATION_STYLES.get(style, TRANSLATION_STYLES['movie'])
@@ -1502,13 +1873,18 @@ def _build_translation_prompt(
         'Bạn là biên dịch viên chuyên nghiệp dịch phụ đề và kịch bản lồng tiếng từ tiếng Trung sang tiếng Việt.\n'
         f'{style_guide}\n'
         'Quy tắc bắt buộc:\n'
-        '1. Dịch theo NGỮ CẢNH XUYÊN SUỐT cả đoạn hội thoại và phần trước đó, tuyệt đối không dịch máy từng từ.\n'
-        '2. Giữ nhất quán tên riêng, địa danh, thuật ngữ và cách xưng hô giữa các nhân vật theo bảng glossary và ngữ cảnh trước.\n'
-        '3. Căn độ dài câu tiếng Việt gọn gàng theo thời lượng "sec" (giây) và gợi ý "max_words" (số âm tiết tối đa) '
+        '1. Dịch theo NGỮ CẢNH XUYÊN SUỐT cả đoạn hội thoại, hồ sơ kịch bản (script_bible), câu trước (previous_lines) '
+        'và câu tiếp theo (upcoming_lines) — tuyệt đối không dịch máy từng từ hay dịch cứng kiểu chữ Hán.\n'
+        '2. Tuân thủ NGHIÊM NGẶT bảng nhân vật, quy tắc xưng hô (pronoun_rules), ghi chú người dùng (user_context) '
+        'và bảng từ điển (glossary) để xưng hô & tên riêng nhất quán 100% từ đầu đến cuối.\n'
+        '3. Đầu vào tiếng Trung được nhận diện từ giọng nói (Whisper) nên có thể bị nghe nhầm từ đồng âm hoặc cắt dở 1 câu '
+        'sang 2 đoạn liên tiếp: hãy tham chiếu "asr_fixes" và ngữ cảnh xung quanh để dịch ĐÚNG Ý GỐC và nối mạch câu tự nhiên '
+        '(vẫn giữ đúng từng "id").\n'
+        '4. Căn độ dài câu tiếng Việt gọn gàng theo thời lượng "sec" (giây) và gợi ý "max_words" (số âm tiết tối đa) '
         'để giọng đọc AI lồng tiếng tự nhiên, không bị đọc dồn quá nhanh.\n'
-        '4. Giữ nguyên đủ mọi "id" trong danh sách đầu vào, không gộp câu, không bỏ sót, không đổi thứ tự.\n'
-        '5. Chỉ trả về tiếng Việt tự nhiên để đọc thành tiếng (không để sót chữ Hán, không ghi chú giải thích trong ngoặc).\n'
-        '6. Chỉ xuất DUY NHẤT một đối tượng JSON hợp lệ theo định dạng:\n'
+        '5. Giữ nguyên đủ mọi "id" trong danh sách đầu vào, không gộp câu, không bỏ sót, không đổi thứ tự.\n'
+        '6. Chỉ trả về tiếng Việt tự nhiên để đọc thành tiếng (không để sót chữ Hán, không ghi chú giải thích trong ngoặc).\n'
+        '7. Chỉ xuất DUY NHẤT một đối tượng JSON hợp lệ theo định dạng:\n'
         '{"items": [{"id": 1, "vi": "Lời dịch tiếng Việt"}], "glossary": {"Tên gốc": "Tên Việt"}}'
     )
     if strict_retry:
@@ -1518,10 +1894,29 @@ def _build_translation_prompt(
         )
 
     payload: dict = {}
+    if title:
+        payload['video_title'] = title[:240]
+    if user_context:
+        payload['user_context'] = user_context[:600]
+    if script_bible:
+        sb: dict = {}
+        for field in ('summary', 'genre', 'characters', 'pronoun_rules'):
+            if script_bible.get(field):
+                sb[field] = script_bible[field]
+        batch_ids = {seg_id for seg_id, _ in batch}
+        asr_fixes = script_bible.get('asr_fixes')
+        if isinstance(asr_fixes, dict):
+            local_fixes = {str(k): v for k, v in asr_fixes.items() if k in batch_ids}
+            if local_fixes:
+                sb['asr_fixes'] = local_fixes
+        if sb:
+            payload['script_bible'] = sb
     if glossary:
-        payload['glossary'] = dict(list(glossary.items())[-40:])
+        payload['glossary'] = dict(list(glossary.items())[-60:])
     if prev_context:
-        payload['previous_lines'] = [{'zh': zh, 'vi': vi} for zh, vi in prev_context[-6:]]
+        payload['previous_lines'] = [{'zh': zh, 'vi': vi} for zh, vi in prev_context[-LLM_LOOKBEHIND:]]
+    if next_context:
+        payload['upcoming_lines'] = list(next_context[:LLM_LOOKAHEAD])
     payload['segments'] = [
         {
             'id': seg_id,
@@ -1536,6 +1931,99 @@ def _build_translation_prompt(
         + json.dumps(payload, ensure_ascii=False)
     )
     return system_prompt, user_prompt
+
+
+def _build_proofread_prompt(
+    batch: list[tuple[int, Segment]],
+    style: str,
+    script_bible: dict | None,
+    glossary: dict[str, str],
+    *,
+    user_context: str = '',
+) -> tuple[str, str]:
+    _, style_guide = TRANSLATION_STYLES.get(style, TRANSLATION_STYLES['movie'])
+    system_prompt = (
+        'Bạn là biên tập viên hiệu đính phụ đề lồng tiếng Trung–Việt kỳ cựu.\n'
+        f'{style_guide}\n'
+        'Hãy đọc rà toàn bộ bản dịch nháp bên dưới và CHỈ SỬA những câu có ít nhất một lỗi sau:\n'
+        '1. Lệch xưng hô giữa các nhân vật hoặc không khớp quy ước trong script_bible / user_context.\n'
+        '2. Tên riêng/thuật ngữ chưa thống nhất với glossary.\n'
+        '3. Dịch sát chữ Hán, văn phong sượng/máy móc hoặc bị hiểu sai nghĩa do Whisper nghe nhầm đồng âm.\n'
+        '4. Câu tiếng Việt quá dài so với "max_words" (dễ khiến giọng đọc bị tua quá nhanh) — hãy rút gọn nhưng giữ trọn ý.\n'
+        '5. Sót chữ Hán hoặc câu cụt/lặp ý khi bị ngắt từ câu liền kề.\n'
+        'QUAN TRỌNG: Câu nào đã hay và chuẩn rồi thì KHÔNG CẦN đưa vào danh sách.\n'
+        'Chỉ xuất DUY NHẤT JSON hợp lệ theo định dạng:\n'
+        '{"fixes": [{"id": 12, "vi": "Câu tiếng Việt đã hiệu đính"}]}'
+    )
+    payload: dict = {}
+    if user_context:
+        payload['user_context'] = user_context[:600]
+    if script_bible:
+        sb = {k: script_bible[k] for k in ('summary', 'characters', 'pronoun_rules') if script_bible.get(k)}
+        if sb:
+            payload['script_bible'] = sb
+    if glossary:
+        payload['glossary'] = dict(list(glossary.items())[-60:])
+    payload['draft'] = [
+        {
+            'id': seg_id,
+            'sec': round(max(0.2, seg.end - seg.start), 2),
+            'max_words': max(3, min(42, round(max(0.2, seg.end - seg.start) * 3.8))),
+            'zh': seg.zh,
+            'vi': seg.vi,
+        }
+        for seg_id, seg in batch
+    ]
+    user_prompt = (
+        'Rà soát toàn bài bản dịch nháp sau và trả về JSON các câu cần chỉnh sửa:\n'
+        + json.dumps(payload, ensure_ascii=False)
+    )
+    return system_prompt, user_prompt
+
+
+def _parse_proofread_fixes(raw: str, valid_ids: set[int]) -> dict[int, str]:
+    text = _extract_json_text(raw)
+    data = _loads_lenient_json(text)
+    if data is None:
+        start_obj, end_obj = text.find('{'), text.rfind('}')
+        if 0 <= start_obj < end_obj:
+            data = _loads_lenient_json(text[start_obj:end_obj + 1])
+    if data is None:
+        return {}
+    entries = None
+    if isinstance(data, dict):
+        for key in ('fixes', 'items', 'edits', 'corrections', 'updates'):
+            if isinstance(data.get(key), list):
+                entries = data[key]
+                break
+    elif isinstance(data, list):
+        entries = data
+    if not isinstance(entries, list):
+        return {}
+    fixes: dict[int, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = None
+        for id_key in ('id', 'index', 'segment_id', 'num'):
+            if id_key in entry and entry[id_key] is not None:
+                raw_id = entry[id_key]
+                break
+        raw_vi = None
+        for text_key in ('vi', 'text', 'fixed', 'corrected', 'translation'):
+            if isinstance(entry.get(text_key), str):
+                raw_vi = entry[text_key]
+                break
+        if raw_id is None or raw_vi is None:
+            continue
+        try:
+            seg_id = int(str(raw_id).strip())
+        except (TypeError, ValueError):
+            continue
+        cleaned = re.sub(r'\s+', ' ', raw_vi).strip()
+        if seg_id in valid_ids and cleaned and _has_spoken_text(cleaned) and not _is_untranslated_chinese(cleaned):
+            fixes[seg_id] = cleaned
+    return fixes
 
 
 _TRAILING_COMMA_RE = re.compile(r',(\s*[}\]])')
@@ -1859,16 +2347,16 @@ _GEMINI_SAFETY_SETTINGS = [
 ]
 
 
-def _gemini_generation_config(model: str) -> dict:
+def _gemini_generation_config(model: str, *, thinking_level: str | None = None) -> dict:
     cfg: dict = {
         'responseMimeType': 'application/json',
-        'maxOutputTokens': 8192,
+        'maxOutputTokens': 12288,
     }
     lower = model.lower()
     if any(tag in lower for tag in ('gemini-3', 'gemini-4', 'helium')):
         # Gemini 3.x/4.x warn that custom low temperature can cause looping/timeouts,
         # and default to medium/high thinking unless thinkingLevel is lowered.
-        level = 'minimal' if 'flash-lite' in lower else 'low'
+        level = thinking_level or ('minimal' if 'flash-lite' in lower else 'low')
         cfg['thinkingConfig'] = {'thinkingLevel': level}
     else:
         cfg['temperature'] = 0.25
@@ -1883,9 +2371,11 @@ def _call_gemini(
     stop: Event,
     log: Callable[[str], None] | None = None,
     *,
-    timeout: int = 60,
+    timeout: int = 75,
     max_retries: int = 2,
     exhausted: set[str] | None = None,
+    images: list[tuple[int, bytes]] | None = None,
+    thinking_level: str | None = None,
 ) -> tuple[str, str]:
     key = api_key.strip()
     if not key:
@@ -1900,14 +2390,26 @@ def _call_gemini(
             'Tất cả model Gemini miễn phí trên tài khoản này đều đã chạm hạn mức hôm nay. '
             'Hãy đổi sang tab "Groq / OpenAI" (miễn phí tại console.groq.com), "Ollama Local", hoặc "MarianMT (Cũ)".'
         )
+    user_parts: list[dict] = [{'text': user_prompt}]
+    if images:
+        for seg_id, jpg_bytes in images:
+            if not jpg_bytes:
+                continue
+            user_parts.append({'text': f'[Khung hình câu #{seg_id}]'})
+            user_parts.append({
+                'inlineData': {
+                    'mimeType': 'image/jpeg',
+                    'data': base64.b64encode(jpg_bytes).decode('ascii'),
+                }
+            })
     last_err: Exception | None = None
     timeout_fallbacks = 0
     for idx, candidate in enumerate(candidates):
         url = f'https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent'
         payload = {
             'systemInstruction': {'parts': [{'text': system_prompt}]},
-            'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
-            'generationConfig': _gemini_generation_config(candidate),
+            'contents': [{'role': 'user', 'parts': user_parts}],
+            'generationConfig': _gemini_generation_config(candidate, thinking_level=thinking_level),
             'safetySettings': _GEMINI_SAFETY_SETTINGS,
         }
         try:
@@ -1929,7 +2431,7 @@ def _call_gemini(
                         'Khu vực mạng / VPN hiện tại không được Google Gemini API hỗ trợ. '
                         'Hãy tắt VPN hoặc chuyển sang tab "Groq / OpenAI".'
                     ) from exc
-                # Retry once with bare minimal config if this model rejects thinkingConfig or safetySettings.
+                # Retry once with text-only bare minimal config if this model rejects images, thinkingConfig, or safetySettings.
                 minimal_payload = {
                     'systemInstruction': {'parts': [{'text': system_prompt}]},
                     'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
@@ -2265,13 +2767,28 @@ class Pipeline:
             raise RuntimeError(f'Không đọc được media: {p.stderr}')
         return json.loads(p.stdout)
 
+    def _read_video_title(self, source_path: Path) -> str:
+        if self.work:
+            info_json = self.work / 'source.info.json'
+            if info_json.is_file():
+                try:
+                    meta = json.loads(info_json.read_text(encoding='utf-8'))
+                    if isinstance(meta, dict) and isinstance(meta.get('title'), str) and meta['title'].strip():
+                        return re.sub(r'\s+', ' ', meta['title']).strip()[:240]
+                except (OSError, ValueError):
+                    pass
+        stem = source_path.stem.strip()
+        if stem and stem.lower() != 'source':
+            return stem[:240]
+        return ''
+
     def acquire(self) -> Path:
         source = extract_source(self.cfg.source)
         if urlparse(source).scheme in ('http', 'https'):
             self.stage('yt-dlp · Tải video')
             args = [
                 python_cli(), '-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--no-mtime',
-                '--match-filters', '!is_live', '--socket-timeout', '30', '--retries', '5',
+                '--write-info-json', '--match-filters', '!is_live', '--socket-timeout', '30', '--retries', '5',
                 '--fragment-retries', '5', '--newline', '--progress-delta', '5',
                 '--ffmpeg-location', str(Path(self.ffmpeg).parent),
                 '-f', 'bv*[height<=1920]+ba/b[height<=1920]/b', '--merge-output-format', 'mp4',
@@ -2335,6 +2852,7 @@ class Pipeline:
         segments, _ = model.transcribe(
             str(audio), language='zh', task='transcribe',
             vad_filter=True, beam_size=beam, condition_on_previous_text=False,
+            initial_prompt=WHISPER_ZH_PROMPT,
         )
         rows = []
         for s in segments:
@@ -2363,17 +2881,41 @@ class Pipeline:
         active_model = (self.cfg.translator_model or PROVIDER_DEFAULTS[provider]['model']).strip()
         base_url = (self.cfg.translator_base_url or PROVIDER_DEFAULTS[provider]['base_url']).strip()
         api_key = (self.cfg.translator_api_key or '').strip()
+        user_context = (self.cfg.translator_context or '').strip()
+        series_name = (self.cfg.translator_series or '').strip()
         exhausted_models: set[str] = set()
 
-        self.stage(f'{label} · Chuẩn bị dịch ngữ cảnh ({style_name})')
-        self.log(f'Bộ dịch AI: {label} ({active_model}) · Phong cách: {style_name}.')
+        media_meta: dict = {}
+        if self.work and (self.work / 'media.json').is_file():
+            try:
+                loaded_meta = json.loads((self.work / 'media.json').read_text(encoding='utf-8'))
+                if isinstance(loaded_meta, dict):
+                    media_meta = loaded_meta
+            except (OSError, ValueError):
+                media_meta = {}
+        video_title = str(media_meta.get('title') or '').strip()
+        video_source = str(media_meta.get('source') or '').strip()
 
-        def invoke_llm(sys_p: str, usr_p: str) -> str:
+        self.stage(f'{label} · Chuẩn bị dịch ngữ cảnh ({style_name})')
+        series_note = f' · Bộ phim: {series_name}' if series_name else ''
+        self.log(f'Bộ dịch AI: {label} ({active_model}) · Phong cách: {style_name}{series_note}.')
+
+        def invoke_llm(
+            sys_p: str,
+            usr_p: str,
+            *,
+            images: list[tuple[int, bytes]] | None = None,
+            thinking_level: str | None = None,
+        ) -> str:
             nonlocal active_model
             if provider == 'gemini':
+                extra: dict = {'exhausted': exhausted_models}
+                if images:
+                    extra['images'] = images
+                if thinking_level:
+                    extra['thinking_level'] = thinking_level
                 raw, used = _call_gemini(
-                    sys_p, usr_p, active_model, api_key, self.stop, self.log,
-                    exhausted=exhausted_models,
+                    sys_p, usr_p, active_model, api_key, self.stop, self.log, **extra,
                 )
             elif provider == 'openai':
                 raw, used = _call_openai_compat(
@@ -2385,12 +2927,108 @@ class Pipeline:
             active_model = used
             return raw
 
-        glossary: dict[str, str] = {}
+        series_mem = load_series_memory(series_name) if series_name else {}
+        glossary: dict[str, str] = dict(series_mem.get('glossary') or {})
+        script_bible: dict = {}
+        if series_mem:
+            for field in ('summary', 'characters', 'pronoun_rules'):
+                if series_mem.get(field):
+                    script_bible[field] = series_mem[field]
+            self.log(
+                f'Đã nạp bộ nhớ bộ phim "{series_mem["name"]}": '
+                f'{len(series_mem.get("characters") or [])} nhân vật, '
+                f'{len(series_mem.get("pronoun_rules") or [])} quy tắc xưng hô, '
+                f'{len(glossary)} thuật ngữ.'
+            )
+
+        # Stage 1: Whole-script analysis (+ per-segment keyframes on Gemini Vision) for videos >= 4 lines.
+        total = len(rows)
+        if total >= 4:
+            self.check()
+            frames: list[tuple[int, bytes]] = []
+            if provider == 'gemini' and self.cfg.translator_vision and video_source and self.work:
+                self.stage(f'{label} · Trích khung hình câu thoại cho AI phân tích')
+                frames = _extract_segment_keyframes(
+                    self.ffmpeg, self.env, video_source, rows, self.work,
+                    stop=self.stop, log=self.log,
+                )
+            elif provider != 'gemini' and self.cfg.translator_vision:
+                self.log(f'{label}: phân tích kịch bản toàn bài bằng văn bản (xem ảnh khung hình chỉ hỗ trợ trên Gemini).')
+            self.stage(f'{label} · Phân tích toàn bộ kịch bản & quy ước xưng hô')
+            a_sys, a_usr = _build_analysis_prompt(
+                rows, style_key, title=video_title, user_context=user_context,
+                series_memory=series_mem, frame_ids=[sid for sid, _ in frames],
+            )
+            try:
+                raw_bible = invoke_llm(
+                    a_sys, a_usr,
+                    images=frames or None,
+                    thinking_level='low' if provider == 'gemini' else None,
+                )
+                parsed_bible = _parse_script_bible(raw_bible)
+                if parsed_bible:
+                    if parsed_bible.get('glossary'):
+                        for k, v in parsed_bible['glossary'].items():
+                            if k not in glossary:
+                                glossary[k] = v
+                    # Merge newly discovered characters & pronoun rules while preserving series memory first.
+                    if parsed_bible.get('summary'):
+                        script_bible['summary'] = parsed_bible['summary']
+                    if parsed_bible.get('genre'):
+                        script_bible['genre'] = parsed_bible['genre']
+                    if parsed_bible.get('characters'):
+                        existing_names = {str(c.get('name', '')).casefold() for c in script_bible.get('characters') or []}
+                        merged_chars = list(script_bible.get('characters') or [])
+                        for ch in parsed_bible['characters']:
+                            if str(ch.get('name', '')).casefold() not in existing_names:
+                                merged_chars.append(ch)
+                                existing_names.add(str(ch.get('name', '')).casefold())
+                        script_bible['characters'] = merged_chars[:30]
+                    if parsed_bible.get('pronoun_rules'):
+                        seen_r = {r.casefold() for r in script_bible.get('pronoun_rules') or []}
+                        merged_r = list(script_bible.get('pronoun_rules') or [])
+                        for r in parsed_bible['pronoun_rules']:
+                            if r.casefold() not in seen_r:
+                                merged_r.append(r)
+                                seen_r.add(r.casefold())
+                        script_bible['pronoun_rules'] = merged_r[:25]
+                    if parsed_bible.get('asr_fixes'):
+                        script_bible['asr_fixes'] = parsed_bible['asr_fixes']
+                    self.log(
+                        f'Hồ sơ kịch bản: {script_bible.get("genre") or style_name} · '
+                        f'{len(script_bible.get("characters") or [])} nhân vật · '
+                        f'{len(script_bible.get("pronoun_rules") or [])} quy tắc xưng hô · '
+                        f'{len(script_bible.get("asr_fixes") or {})} gợi ý sửa nghe nhầm.'
+                    )
+                    if self.work:
+                        try:
+                            save_bible = {
+                                k: (
+                                    {str(ak): av for ak, av in v.items()} if k == 'asr_fixes' and isinstance(v, dict) else v
+                                )
+                                for k, v in script_bible.items()
+                            }
+                            save_bible['glossary'] = glossary
+                            (self.work / 'script_bible.json').write_text(
+                                json.dumps(save_bible, ensure_ascii=False, indent=2), encoding='utf-8',
+                            )
+                        except OSError:
+                            pass
+            except Cancelled:
+                raise
+            except RuntimeError as exc:
+                msg_low = str(exc).lower()
+                if any(tok in msg_low for tok in ('api key', '401', '403', 'hết hạn mức', 'không được google gemini api hỗ trợ')):
+                    raise
+                self.log(f'{label}: bỏ qua bước phân tích trước ({exc}), chuyển thẳng sang dịch toàn bài…')
+            self.progress(43)
+
         prev_context: list[tuple[str, str]] = []
 
         def translate_chunk(
             chunk: list[tuple[int, Segment]],
             *,
+            next_context: list[str] | None = None,
             depth: int = 0,
         ) -> dict[int, str]:
             expected_ids = [seg_id for seg_id, _ in chunk]
@@ -2402,7 +3040,12 @@ class Pipeline:
                     break
                 pending_ids = [seg_id for seg_id, _ in pending]
                 sys_p, usr_p = _build_translation_prompt(
-                    pending, style_key, prev_context, glossary, strict_retry=(retry > 0),
+                    pending, style_key, prev_context, glossary,
+                    next_context=next_context,
+                    script_bible=script_bible or None,
+                    user_context=user_context,
+                    title=video_title,
+                    strict_retry=(retry > 0),
                 )
                 try:
                     raw = invoke_llm(sys_p, usr_p)
@@ -2446,8 +3089,8 @@ class Pipeline:
             if missing:
                 if depth < 6 and len(missing) > 1:
                     mid = len(missing) // 2
-                    collected.update(translate_chunk(missing[:mid], depth=depth + 1))
-                    collected.update(translate_chunk(missing[mid:], depth=depth + 1))
+                    collected.update(translate_chunk(missing[:mid], next_context=[s.zh for _, s in missing[mid:mid + LLM_LOOKAHEAD]], depth=depth + 1))
+                    collected.update(translate_chunk(missing[mid:], next_context=next_context, depth=depth + 1))
                 elif len(missing) == 1:
                     seg_id, seg = missing[0]
                     self.log(f'Cảnh báo đoạn {seg_id}: AI bỏ sót câu này ("{seg.zh[:40]}"), giữ im lặng để hoàn tất video.')
@@ -2459,19 +3102,24 @@ class Pipeline:
                     )
             return collected
 
+        # Stage 2: Translate full video at once (<= LLM_BATCH_SIZE) or in large 2-way context batches.
         empty_count = 0
-        total = len(rows)
         batch_index = 0
         for offset in range(0, total, LLM_BATCH_SIZE):
             self.check()
-            if provider in ('gemini', 'openai') and batch_index > 0:
+            if provider in ('gemini', 'openai') and (batch_index > 0 or total >= 4):
                 if self.stop.wait(0.8):
                     raise Cancelled('Đã yêu cầu dừng.')
             batch_index += 1
             batch_rows = rows[offset:offset + LLM_BATCH_SIZE]
             indexed = [(offset + i + 1, seg) for i, seg in enumerate(batch_rows)]
-            self.stage(f'{label} · Dịch ngữ cảnh đoạn {offset + 1}–{offset + len(batch_rows)}/{total}')
-            translated_map = translate_chunk(indexed)
+            next_start = offset + len(batch_rows)
+            next_ctx = [seg.zh for seg in rows[next_start:next_start + LLM_LOOKAHEAD]]
+            if total <= LLM_BATCH_SIZE:
+                self.stage(f'{label} · Dịch toàn bài ({total} câu)')
+            else:
+                self.stage(f'{label} · Dịch ngữ cảnh đoạn {offset + 1}–{offset + len(batch_rows)}/{total}')
+            translated_map = translate_chunk(indexed, next_context=next_ctx)
             for seg_id, seg in indexed:
                 cleaned = translated_map.get(seg_id, '').strip()
                 if not cleaned:
@@ -2480,11 +3128,54 @@ class Pipeline:
                 else:
                     prev_context.append((seg.zh, cleaned))
                 seg.vi = cleaned
-            prev_context = prev_context[-6:]
-            self.progress(40 + 15 * (offset + len(batch_rows)) / max(1, total))
+            prev_context = prev_context[-LLM_LOOKBEHIND:]
+            self.progress(43 + 10 * (offset + len(batch_rows)) / max(1, total))
             self.log(f'{label} ({active_model}): đã dịch {offset + len(batch_rows)}/{total} đoạn.')
         if rows and empty_count == len(rows):
             raise RuntimeError(f'{label}: Tất cả bản dịch đều rỗng; kiểm tra model dịch.')
+
+        # Stage 3: Whole-script proofread & pronoun/timing consistency polish.
+        if self.cfg.translator_proofread and total >= 4:
+            self.check()
+            self.stage(f'{label} · Rà soát & chuẩn hóa toàn bài')
+            proof_batch = max(LLM_BATCH_SIZE, 150)
+            total_fixed = 0
+            for offset in range(0, total, proof_batch):
+                self.check()
+                if provider in ('gemini', 'openai'):
+                    if self.stop.wait(0.6):
+                        raise Cancelled('Đã yêu cầu dừng.')
+                sub = [(offset + i + 1, seg) for i, seg in enumerate(rows[offset:offset + proof_batch]) if seg.vi.strip()]
+                if not sub:
+                    continue
+                valid_ids = {sid for sid, _ in sub}
+                p_sys, p_usr = _build_proofread_prompt(
+                    sub, style_key, script_bible or None, glossary, user_context=user_context,
+                )
+                try:
+                    raw_proof = invoke_llm(p_sys, p_usr)
+                    fixes = _parse_proofread_fixes(raw_proof, valid_ids)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    self.log(f'{label}: bỏ qua lượt rà soát ({exc}), giữ nguyên bản dịch đã hoàn tất.')
+                    break
+                for sid, fixed_vi in fixes.items():
+                    if rows[sid - 1].vi != fixed_vi:
+                        rows[sid - 1].vi = fixed_vi
+                        total_fixed += 1
+            self.log(f'{label}: đã rà soát toàn bài ({total_fixed}/{total} câu được tinh chỉnh tự nhiên hơn).')
+            self.progress(56)
+
+        if series_name:
+            try:
+                merge_series_memory(series_name, script_bible, glossary)
+                self.log(
+                    f'Đã lưu bộ nhớ bộ phim "{series_name}" '
+                    f'({len(script_bible.get("characters") or [])} nhân vật, {len(glossary)} thuật ngữ).'
+                )
+            except OSError as exc:
+                self.log(f'Cảnh báo: không lưu được bộ nhớ bộ phim "{series_name}" ({exc}).')
 
     def _translate_marian(self, rows: list[Segment]):
         self.stage('MarianMT · Nạp thư viện dịch')
@@ -2756,8 +3447,7 @@ class Pipeline:
             rows = self._read_rows(self.work / 'recognized.json')
             self.translate(rows)
             self.check()
-            write_srt(dest / 'subtitle_vi.srt', rows, 'vi')
-            self._save_rows(dest / 'transcript.json', rows)
+            self.save_translated(dest, rows)
         elif phase == 'render':
             media = json.loads((self.work / 'media.json').read_text(encoding='utf-8'))
             self._render(self._read_rows(dest / 'transcript.json'), **media)
@@ -2772,9 +3462,15 @@ class Pipeline:
     def _save_rows(path: Path, rows: list[Segment]):
         path.write_text(json.dumps([vars(s) for s in rows], ensure_ascii=False, indent=2), encoding='utf-8')
 
+    @classmethod
+    def save_translated(cls, dest: Path, rows: list[Segment]):
+        write_srt(dest / 'subtitle_vi.srt', rows, 'vi')
+        cls._save_rows(dest / 'transcript.json', rows)
+
     def _recognize(self):
         self.work.mkdir()
         source = self.acquire(); self.progress(5)
+        title = self._read_video_title(source)
         self.stage('FFprobe · Kiểm tra video và âm thanh')
         info = self.probe(source)
         streams = info.get('streams') or []
@@ -2790,11 +3486,26 @@ class Pipeline:
         self.stage('FFmpeg · Trích âm thanh')
         audio = self.work / 'original.wav'
         self.ff('-i', source, '-map', '0:a:0', '-vn', '-af', 'aresample=async=1:first_pts=0,apad', '-t', str(duration), '-ac','2','-ar','44100','-c:a','pcm_s16le',audio)
+        asr_audio = audio
+        demucs_bg: str | None = None
+        if self.cfg.keep_music and self.cfg.music_mode == 'demucs':
+            # Separate once up front when Demucs is already enabled: Whisper hears clean vocals.wav
+            # and render reuses no_vocals.wav with zero extra separation work.
+            self.progress(11)
+            bg = self.separate(audio)
+            demucs_bg = str(bg)
+            vocals = Path(bg).parent / 'vocals.wav'
+            if vocals.is_file() and vocals.stat().st_size > 0:
+                asr_audio = vocals
+                self.log('Whisper: nhận diện trên giọng nói đã tách sạch nhạc nền (vocals.wav).')
         self.progress(15)
-        rows = self.transcribe(audio, duration)
+        rows = self.transcribe(asr_audio, duration)
         write_srt(self.dest / 'subtitle_zh.srt', rows, 'zh')
         self._save_rows(self.work / 'recognized.json', rows)
-        media = dict(source=str(source), duration=duration, tw=tw, th=th, video_index=vs['index'])
+        media = dict(
+            source=str(source), duration=duration, tw=tw, th=th,
+            video_index=vs['index'], title=title, demucs_bg=demucs_bg,
+        )
         (self.work / 'media.json').write_text(json.dumps(media, ensure_ascii=False), encoding='utf-8')
 
     def _encode_mp4(self, filename: str, source_path: str, mix_path: str, video_index: int,
@@ -2812,11 +3523,15 @@ class Pipeline:
             self._render_mp4(filename, *base_pre, *cpu_args, *base_post, cwd=cwd)
             return cpu_label, cpu_args
 
-    def _render(self, rows, source, duration, tw, th, video_index):
+    def _render(self, rows, source, duration, tw, th, video_index, title='', demucs_bg=None, **_extra):
         audio = self.work / 'original.wav'
         background = None
         if self.cfg.keep_music and self.cfg.music_mode != 'off':
-            background = self.separate(audio)
+            if demucs_bg and self.cfg.music_mode == 'demucs' and Path(demucs_bg).is_file():
+                background = Path(demucs_bg)
+                self.log('Tái sử dụng nhạc nền Demucs đã tách ở bước nhận diện.')
+            else:
+                background = self.separate(audio)
             self.stage('FFmpeg · Chuẩn bị nhạc nền')
             self.ff('-i',background,'-af','apad','-t',str(duration),'-c:a','pcm_s16le',self.dest/'background.wav')
             background = self.dest / 'background.wav'

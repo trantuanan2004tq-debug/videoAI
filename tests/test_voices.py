@@ -381,6 +381,81 @@ class VoiceWindowTests(unittest.TestCase):
         self.ui._select_tts_provider('edge')
         self.assertEqual(self.ui._voice_options()['tts_pitch'], 10)
 
+    def test_big_update_ui_defaults_persistence_and_subtitle_review_dialog(self):
+        import json
+        ui = self.ui
+        self.assertFalse(ui.review_subtitles.get())
+        self.assertTrue(ui.translator_vision.get())
+        self.assertTrue(ui.translator_proofread.get())
+
+        ui._select_style('ancient')
+        ui.translator_series.set('Đấu Phá Thương Khung')
+        ui.translator_context.set('Tiêu Viêm gọi Dược Lão là sư phụ')
+        ui.translator_vision.set(False)
+        ui.review_subtitles.set(True)
+        ui._persist_settings()
+        ui.close()
+
+        self.ui = App()
+        self.ui.withdraw()
+        self.assertEqual(self.ui.translator_style.get(), 'ancient')
+        self.assertEqual(self.ui.translator_series.get(), 'Đấu Phá Thương Khung')
+        self.assertEqual(self.ui.translator_context.get(), 'Tiêu Viêm gọi Dược Lão là sư phụ')
+        self.assertFalse(self.ui.translator_vision.get())
+        self.assertTrue(self.ui.review_subtitles.get())
+
+        # Test bilingual Subtitle Review Dialog loads transcript, edits, and saves back cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            work = dest / '_work'
+            work.mkdir()
+            rows = [
+                pipeline.Segment(0.0, 2.0, '师父你好', 'Tôi chào thầy'),
+                pipeline.Segment(2.0, 4.0, '我来修炼', 'Tôi tới tu luyện'),
+            ]
+            pipeline.Pipeline.save_translated(dest, rows)
+            (work / 'script_bible.json').write_text(
+                json.dumps({'summary': 'Cổ trang', 'pronoun_rules': ['Xưng con - thầy']}, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            done_evt = Event()
+            result = {'approved': False}
+            self.ui._open_subtitle_review_dialog(dest, 1, 1, done_evt, result)
+            self.ui.update()
+            win = self.ui._review_win
+            self.assertIsNotNone(win)
+            # Find the Entry / Text / ModernButton widgets inside the review dialog
+            text_widgets = []
+            buttons = {}
+            entries = []
+
+            def walk(widget):
+                for child in widget.winfo_children():
+                    if child.winfo_class() == 'Text':
+                        text_widgets.append(child)
+                    elif child.winfo_class() == 'Entry':
+                        entries.append(child)
+                    elif hasattr(child, '_text') and hasattr(child, 'invoke'):
+                        buttons[child._text] = child
+                    walk(child)
+
+            walk(win)
+            self.assertEqual(len(entries), 2)
+            entries[0].insert(0, 'Tôi')
+            entries[1].insert(0, 'Đệ tử')
+            buttons['Thay tất cả'].invoke()
+            self.ui.update()
+            buttons['▶  Tiếp tục lồng tiếng & Xuất video'].invoke()
+            self.ui.update()
+
+            self.assertTrue(done_evt.is_set())
+            self.assertTrue(result['approved'])
+            updated = pipeline.Pipeline._read_rows(dest / 'transcript.json')
+            self.assertEqual([r.vi for r in updated], ['Đệ tử chào thầy', 'Đệ tử tới tu luyện'])
+            srt_text = (dest / 'subtitle_vi.srt').read_text(encoding='utf-8-sig')
+            self.assertIn('Đệ tử chào thầy', srt_text)
+            self.assertIn('Đệ tử tới tu luyện', srt_text)
+
 
 class OnlineTtsTests(unittest.TestCase):
     @staticmethod

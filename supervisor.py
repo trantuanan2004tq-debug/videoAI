@@ -242,11 +242,21 @@ class VideoJob:
         self.stop, self.status = stop, status
         self.dest = None
 
-    def run(self):
+    def run(self, *, review_callback=None):
         limit = self._limit()
         self.dest = new_destination(self.cfg.output)
         self.log(f'Thư mục kết quả: {self.dest}')
-        self._execute(PHASES, limit)
+        if review_callback is not None and getattr(self.cfg, 'review_subtitles', False):
+            self._execute(('recognize', 'translate'), limit)
+            self.status('Đang chờ bạn xem & sửa phụ đề…')
+            self.log('Tạm dừng trước khi lồng tiếng để bạn xem & chỉnh sửa phụ đề tiếng Việt…')
+            approved = bool(review_callback(self.dest))
+            if self.stop.is_set() or not approved:
+                raise Cancelled(f'Đã dừng sau khi xem phụ đề. Bản dịch được giữ tại: {self.dest}')
+            self.log('Đã xác nhận phụ đề. Tiếp tục lồng tiếng & xuất video…')
+            self._execute(('render',), limit)
+        else:
+            self._execute(PHASES, limit)
         return self.dest
 
     def preview_voice(self):
