@@ -456,6 +456,72 @@ class VoiceWindowTests(unittest.TestCase):
             self.assertIn('Đệ tử chào thầy', srt_text)
             self.assertIn('Đệ tử tới tu luyện', srt_text)
 
+    def test_text_to_video_tab_script_import_generation_and_persistence(self):
+        import t2v
+        ui = self.ui
+        ui._switch_tab('t2v')
+        ui.update_idletasks()
+        self.assertEqual(ui._active_tab, 't2v')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # 1. Import sample .txt prompt -> populates characters & 3 cards
+            sample_txt = tmp_dir / 'sample.txt'
+            sample_txt.write_text(t2v.SAMPLE_PROMPT_TEMPLATE, encoding='utf-8')
+            ui.t2v_import_txt(sample_txt)
+            ui.update_idletasks()
+            self.assertEqual(len(ui._t2v_scenes), 3)
+            self.assertIn('golden retriever puppy', ui._t2v_get_characters())
+
+            # 2. Save & reload project JSON
+            ui.t2v_prefix.set('Cinematic 4K')
+            ui._select_t2v_provider('pollinations')
+            proj_path = tmp_dir / 'storyboard.dora.json'
+            ui.t2v_save_project(proj_path)
+            ui._t2v_scenes = []
+            ui._t2v_render_cards()
+            ui.t2v_load_project(proj_path)
+            self.assertEqual(len(ui._t2v_scenes), 3)
+            self.assertEqual(ui.t2v_prefix.get(), 'Cinematic 4K')
+
+            # 3. YouTube link -> read script -> split storyboard via worker thread
+            ui._select_provider('gemini')
+            ui.translator_api_key.set('fake-gem-key')
+            ui.t2v_source_url.set('https://www.youtube.com/watch?v=test1234567')
+            ai_scenes = [
+                t2v.SceneCard(title='SCENE 1: Rừng trúc', prompt='Misty bamboo forest', narration='Khu rừng trúc'),
+                t2v.SceneCard(title='SCENE 2: Xuất kiếm', prompt='Glowing blue sword', narration='Ánh kiếm xanh'),
+            ]
+            with patch('app.extract_script_from_source', return_value=('Phim Tu Tiên', 'Kịch bản mẫu')), \
+                    patch('app.generate_storyboard_from_script', return_value=('Hero in white robes', ai_scenes)):
+                ui.t2v_read_script()
+                ui._t2v_worker.join(timeout=3)
+                ui._drain_t2v_events()
+                ui.update_idletasks()
+            self.assertEqual(len(ui._t2v_scenes), 2)
+            self.assertEqual(ui._t2v_get_characters(), 'Hero in white robes')
+
+            # 4. Run batch video generation + auto merge
+            ui.t2v_output.set(str(tmp_dir))
+            ui.t2v_auto_merge.set(True)
+            with patch('app.generate_scene_video', side_effect=lambda card, dst, **kw: (dst.write_bytes(b'clip'), dst)[1]), \
+                    patch('app.merge_scene_videos', side_effect=lambda clips, out, **kw: (out.write_bytes(b'merged'), out)[1]):
+                ui.t2v_run_all()
+                ui._t2v_worker.join(timeout=3)
+                ui._drain_t2v_events()
+                ui.update_idletasks()
+            self.assertTrue(all(s.status == '✓ Hoàn tất' for s in ui._t2v_scenes))
+            self.assertIsNotNone(ui._t2v_last_merged)
+            self.assertTrue(ui._t2v_last_merged.is_file())
+
+        # 5. Settings persist across restart & switching back to dub keeps layout intact
+        ui._switch_tab('dub')
+        ui.close()
+        self.ui = App()
+        self.ui.withdraw()
+        self.assertEqual(self.ui._t2v_active_provider, 'pollinations')
+        self.assertEqual(self.ui.t2v_prefix.get(), 'Cinematic 4K')
+
 
 class OnlineTtsTests(unittest.TestCase):
     @staticmethod

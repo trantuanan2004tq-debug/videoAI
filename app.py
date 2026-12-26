@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, sqlite3, subprocess, sys, threading, traceback
+import json, os, sqlite3, subprocess, sys, threading, time, traceback
 from contextlib import closing, contextmanager
 from collections import deque
 from pathlib import Path
@@ -17,6 +17,14 @@ from pipeline import (
     save_settings, select_online_voice, select_voice, test_translator_connection, tool,
 )
 from supervisor import VideoJob
+from t2v import (
+    SAMPLE_PROMPT_TEMPLATE, SceneCard, StoryboardProject,
+    T2V_ASPECT_RATIOS, T2V_DURATIONS, T2V_PROVIDERS, T2V_PROVIDER_DEFAULTS,
+    T2V_PROVIDER_LABELS, T2V_RESOLUTIONS, T2V_SCENE_COUNTS, T2V_VISUAL_STYLES,
+    export_prompt_txt, extract_script_from_source, generate_scene_video,
+    generate_storyboard_from_script, load_t2v_project, load_t2v_settings,
+    merge_scene_videos, parse_prompt_txt, save_t2v_project, save_t2v_settings,
+)
 from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
 from version import APP_VERSION
 
@@ -564,6 +572,45 @@ class App(Tk):
         self._provider_pills: dict[str, ModernButton] = {}
         self._style_pills: dict[str, ModernButton] = {}
         self._tts_pills: dict[str, ModernButton] = {}
+        self._tab_pills: dict[str, ModernButton] = {}
+        self._active_tab = 'dub'
+
+        t2v_saved = load_t2v_settings()
+        self._t2v_provider_configs: dict[str, dict[str, str]] = {
+            k: dict(v) for k, v in t2v_saved['providers'].items()
+        }
+        self._t2v_active_provider = t2v_saved['provider']
+        cur_t2v = self._t2v_provider_configs.get(self._t2v_active_provider, T2V_PROVIDER_DEFAULTS['gemini_omni'])
+        self._t2v_scenes: list[SceneCard] = []
+        self._t2v_card_widgets: list[dict] = []
+        self._t2v_worker = None
+        self._t2v_stop = threading.Event()
+        self._t2v_busy = False
+        self._t2v_queue: deque = deque()
+        self._t2v_lock = threading.Lock()
+        self._t2v_last_merged: Path | None = None
+        self._t2v_last_dir: Path | None = None
+        self._t2v_source_title = ''
+        self._t2v_show_key = False
+        self._t2v_provider_pills: dict[str, ModernButton] = {}
+
+        self.t2v_source_url = StringVar(value='')
+        self.t2v_scene_count = StringVar(value=t2v_saved['scene_count'])
+        self.t2v_visual_style = StringVar(value=t2v_saved['visual_style'])
+        self.t2v_provider = StringVar(value=self._t2v_active_provider)
+        self.t2v_model = StringVar(value=cur_t2v.get('model', ''))
+        self.t2v_api_key = StringVar(value=cur_t2v.get('api_key', ''))
+        self.t2v_ratio = StringVar(value=t2v_saved['aspect_ratio'])
+        self.t2v_duration = StringVar(value=f"{t2v_saved['duration']}s")
+        self.t2v_resolution = StringVar(value=t2v_saved['resolution'])
+        self.t2v_prefix = StringVar(value=t2v_saved['prefix'])
+        self.t2v_output = StringVar(value=t2v_saved['output'])
+        self.t2v_auto_merge = BooleanVar(value=bool(t2v_saved['auto_merge']))
+        self.t2v_add_narration = BooleanVar(value=bool(t2v_saved['add_narration']))
+        self.t2v_progress = DoubleVar(value=0.0)
+        self.t2v_status_var = StringVar(value='Sẵn sàng — Dán link YouTube để chia cảnh hoặc nạp tệp .txt')
+        self.t2v_pct_var = StringVar(value='0%')
+        self._t2v_hint_var = StringVar(value='')
 
         self._configure_ttk_styles()
         self._build_layout()
@@ -575,11 +622,14 @@ class App(Tk):
         self.music.trace_add('write', lambda *_: self._sync_slider_labels())
         self.mask.trace_add('write', lambda *_: self._sync_slider_labels())
         self.progress.trace_add('write', lambda *_: self._sync_progress_label())
+        self.t2v_progress.trace_add('write', lambda *_: self._sync_t2v_progress_label())
         self.whisper.trace_add('write', lambda *_: self._sync_whisper_pills())
         self._sync_whisper_pills()
         self._sync_music_pills()
         self._sync_slider_labels()
         self._sync_translator_ui()
+        self._sync_t2v_provider_ui()
+        self._switch_tab('dub')
 
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.poll_timer = self.after(100, self.poll)
@@ -792,57 +842,77 @@ class App(Tk):
 
     def _build_layout(self):
         # Top Header Bar
-        header = Frame(self, bg=THEME['header'], padx=20, pady=11)
+        header = Frame(self, bg=THEME['header'], padx=16, pady=10)
         header.pack(fill='x')
         Frame(self, bg=THEME['border'], height=1).pack(fill='x')
 
         brand = Frame(header, bg=THEME['header'])
         brand.pack(side='left')
-        logo = Canvas(brand, width=40, height=40, bg=THEME['header'], highlightthickness=0, bd=0)
-        logo.pack(side='left', padx=(0, 12))
-        _round_rect(logo, 2, 2, 38, 38, radius=11, fill=THEME['accent'], outline=THEME['cyan'], width=1.5)
-        logo.create_polygon(16, 12, 16, 28, 29, 20, fill='#FFFFFF', outline='')
+        logo = Canvas(brand, width=38, height=38, bg=THEME['header'], highlightthickness=0, bd=0)
+        logo.pack(side='left', padx=(0, 10))
+        _round_rect(logo, 2, 2, 36, 36, radius=10, fill=THEME['accent'], outline=THEME['cyan'], width=1.5)
+        logo.create_polygon(15, 11, 15, 27, 27, 19, fill='#FFFFFF', outline='')
 
         title_col = Frame(brand, bg=THEME['header'])
         title_col.pack(side='left')
         top_row = Frame(title_col, bg=THEME['header'])
         top_row.pack(anchor='w')
-        Label(top_row, text='DoRa Studio', bg=THEME['header'], fg=THEME['text'], font=(UI_FONT, 16, 'bold')).pack(side='left')
-        badge = Frame(top_row, bg=THEME['accent_soft'], padx=8, pady=2)
-        badge.pack(side='left', padx=(10, 0), pady=(3, 0))
+        Label(top_row, text='DoRa Studio', bg=THEME['header'], fg=THEME['text'], font=(UI_FONT, 15, 'bold')).pack(side='left')
+        badge = Frame(top_row, bg=THEME['accent_soft'], padx=7, pady=2)
+        badge.pack(side='left', padx=(8, 0), pady=(2, 0))
         Label(badge, text=f'v{APP_VERSION}', bg=THEME['accent_soft'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack()
         Label(
             title_col,
-            text='Tải Link  •  Dịch AI Ngữ Cảnh (Gemini / Groq / Ollama)  •  Lồng Tiếng & Phụ Đề Full HD',
-            bg=THEME['header'], fg=THEME['muted'], font=(UI_FONT, 9),
+            text='AI Dubbing • Text-to-Video',
+            bg=THEME['header'], fg=THEME['muted'], font=(UI_FONT, 8),
         ).pack(anchor='w', pady=(1, 0))
+
+        # 2-Tab Segmented Switcher in Header (zero extra vertical height)
+        tab_outer = Frame(header, bg=THEME['border'], padx=1, pady=1)
+        tab_outer.pack(side='left', padx=(16, 8))
+        tab_track = Frame(tab_outer, bg=THEME['input_bg'], padx=3, pady=3)
+        tab_track.pack()
+        for t_idx, (t_key, t_label, t_w) in enumerate((
+            ('dub', '🎙 Dịch & Lồng tiếng', 146),
+            ('t2v', '🎬 Text → Video AI', 142),
+        )):
+            btn = ModernButton(
+                tab_track, text=t_label, command=lambda k=t_key: self._switch_tab(k),
+                width=t_w, height=30, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['input_bg'],
+            )
+            btn.pack(side='left', padx=(0 if t_idx == 0 else 4, 0))
+            self._tab_pills[t_key] = btn
 
         toolbar = Frame(header, bg=THEME['header'])
         toolbar.pack(side='right')
         self.updatebtn = ModernButton(
             toolbar, text='↻ Cập nhật', command=lambda: self.check_updates(manual=True),
-            width=126, height=34, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['header'],
+            width=108, height=34, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['header'],
             border_color=THEME['input_border'],
         )
-        self.updatebtn.pack(side='right', padx=(6, 0))
+        self.updatebtn.pack(side='right', padx=(5, 0))
         ModernButton(
             toolbar, text='Lịch sử', command=self.history,
-            width=82, height=34, font=(UI_FONT, 9), parent_bg=THEME['header'],
+            width=68, height=34, font=(UI_FONT, 8), parent_bg=THEME['header'],
             border_color=THEME['input_border'],
-        ).pack(side='right', padx=(6, 0))
+        ).pack(side='right', padx=(5, 0))
         ModernButton(
-            toolbar, text='Mở thư mục', command=self.open_output,
-            width=102, height=34, font=(UI_FONT, 9), parent_bg=THEME['header'],
+            toolbar, text='Thư mục', command=self.open_output,
+            width=80, height=34, font=(UI_FONT, 8), parent_bg=THEME['header'],
             border_color=THEME['input_border'],
-        ).pack(side='right', padx=(6, 0))
+        ).pack(side='right', padx=(5, 0))
         ModernButton(
             toolbar, text='▶ Xem video', command=self.preview,
-            width=106, height=34, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['header'],
+            width=96, height=34, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['header'],
             bg_color='#132238', hover_color='#1E3A5F', fg_color=THEME['cyan'], border_color='#1E3A5F',
         ).pack(side='right')
 
-        # Main 2-Column Workspace
-        content = Frame(self, bg=THEME['bg'], padx=16, pady=12)
+        # Shared Tab Container
+        self._tab_container = Frame(self, bg=THEME['bg'])
+        self._tab_container.pack(fill='both', expand=True)
+
+        # Tab 1: Dubbing & Subtitles (Main 2-Column Workspace)
+        self._dub_frame = content = Frame(self._tab_container, bg=THEME['bg'], padx=16, pady=12)
         content.pack(fill='both', expand=True)
         content.columnconfigure(0, weight=3, uniform='col')
         content.columnconfigure(1, weight=2, uniform='col')
@@ -1130,12 +1200,16 @@ class App(Tk):
         )
         self.stopbtn.grid(row=0, column=1, sticky='ew')
 
+        # Tab 2: Text-to-Video Storyboard Studio
+        self._t2v_frame = Frame(self._tab_container, bg=THEME['bg'], padx=16, pady=10)
+        self._build_t2v_tab(self._t2v_frame)
+
         # Footer note
         footer = Frame(self, bg=THEME['bg'], padx=18, pady=5)
         footer.pack(fill='x')
         Label(
             footer,
-            text='Cấu hình & API key được lưu cục bộ trên máy tại %LOCALAPPDATA%\\DoRaStudio\\settings.json. Chỉ xử lý video có quyền sử dụng.',
+            text='Cấu hình & API key được lưu cục bộ trên máy tại %LOCALAPPDATA%\\DoRaStudio\\. Chỉ xử lý nội dung có quyền sử dụng.',
             bg=THEME['bg'], fg=THEME['dim'], font=(UI_FONT, 8),
         ).pack(side='left')
 
@@ -1215,6 +1289,8 @@ class App(Tk):
                 'review_subtitles': bool(self.review_subtitles.get()) if hasattr(self, 'review_subtitles') else False,
                 'providers': {k: dict(v) for k, v in configs.items()},
             })
+            if isinstance(getattr(self, '_t2v_provider_configs', None), dict):
+                self._t2v_persist_settings()
         except (OSError, TclError, ValueError, TypeError):
             pass
 
@@ -2070,7 +2146,7 @@ class App(Tk):
                 self._refresh_series_combo()
                 self.startbtn.configure(state='normal')
                 self.stopbtn.configure(state='disabled')
-                if hasattr(self, 'updatebtn'):
+                if hasattr(self, 'updatebtn') and getattr(self, '_t2v_busy', False) is not True:
                     self.updatebtn.configure(state='normal')
                 done_text = values['done']
                 self.status.set(done_text)
@@ -2099,14 +2175,26 @@ class App(Tk):
                 self._on_update_checked(*values['update_checked'])
             if 'update_applied' in values:
                 self._on_update_applied(*values['update_applied'])
+            if isinstance(getattr(self, '_t2v_queue', None), deque):
+                self._drain_t2v_events()
         except (TclError, UnicodeError):
             self.report_callback_exception(*sys.exc_info())
         finally:
             if self.winfo_exists():
                 self.poll_timer = self.after(100, self.poll)
 
+    def _any_worker_busy(self) -> bool:
+        dub_worker = getattr(self, 'worker', None)
+        t2v_worker = getattr(self, '_t2v_worker', None)
+        return bool(
+            getattr(self, '_busy', False) is True
+            or (dub_worker and dub_worker.is_alive())
+            or getattr(self, '_t2v_busy', False) is True
+            or (isinstance(t2v_worker, threading.Thread) and t2v_worker.is_alive())
+        )
+
     def check_updates(self, manual=True):
-        if self._busy or (self.worker and self.worker.is_alive()):
+        if self._any_worker_busy():
             if manual:
                 messagebox.showinfo('Cập nhật', 'Hãy đợi tiến trình hiện tại hoàn tất hoặc bấm Dừng trước khi cập nhật.')
             return
@@ -2130,7 +2218,7 @@ class App(Tk):
         self.update_check_worker.start()
 
     def _on_update_checked(self, manual, info, error):
-        if getattr(self, '_busy', False) is True or (self.worker and self.worker.is_alive()):
+        if self._any_worker_busy():
             return
         if hasattr(self, 'updatebtn'):
             self.updatebtn.configure(state='normal')
@@ -2168,7 +2256,7 @@ class App(Tk):
             self._start_update(info)
 
     def _start_update(self, info):
-        if self._busy or (self.worker and self.worker.is_alive()):
+        if self._any_worker_busy():
             return
         self._voice_busy(True)
         self.stop.clear()
@@ -2248,6 +2336,14 @@ class App(Tk):
 
     def open_output(self):
         try:
+            if getattr(self, '_active_tab', 'dub') == 't2v':
+                out_t2v = self.t2v_output.get().strip().strip('"').strip()
+                p = self._t2v_last_dir or (Path(out_t2v).expanduser() if out_t2v else None)
+                if not p:
+                    raise ValueError('Chưa chọn thư mục xuất Text-to-Video.')
+                p.mkdir(parents=True, exist_ok=True)
+                open_path(p)
+                return
             output = self.output.get().strip().strip('"').strip()
             if not self.last and not output:
                 raise ValueError('Chưa chọn thư mục kết quả.')
@@ -2258,6 +2354,21 @@ class App(Tk):
             messagebox.showerror('Lỗi', str(exc))
 
     def preview(self):
+        if getattr(self, '_active_tab', 'dub') == 't2v':
+            target = self._t2v_last_merged
+            if not (target and target.is_file()):
+                for sc in self._t2v_scenes:
+                    if sc.video_path and Path(sc.video_path).is_file():
+                        target = Path(sc.video_path)
+                        break
+            if not (target and target.is_file()):
+                messagebox.showinfo('Xem video', 'Chưa có video Text-to-Video nào hoàn thành trong phiên này.')
+                return
+            try:
+                open_path(target)
+            except Exception as exc:
+                messagebox.showerror('Lỗi', str(exc))
+            return
         if not self.last:
             messagebox.showinfo('Xem video', 'Chưa có kết quả thành công trong phiên này.')
             return
@@ -2322,7 +2433,7 @@ class App(Tk):
             folder = selected_folder()
             if not folder:
                 return
-            for name in ('video_vi_sub.mp4', 'video_vi_clean.mp4'):
+            for name in ('video_vi_sub.mp4', 'video_vi_clean.mp4', 'final_merged.mp4'):
                 if (folder / name).is_file():
                     open_path(folder / name)
                     return
@@ -2341,12 +2452,1084 @@ class App(Tk):
             width=116, height=34, radius=8, font=(UI_FONT, 9), parent_bg=THEME['bg'],
         ).pack(side='right', padx=(0, 8))
 
+    # ==================== TAB SWITCHER & TEXT-TO-VIDEO STUDIO ====================
+
+    def _switch_tab(self, tab_key: str):
+        if tab_key not in ('dub', 't2v'):
+            return
+        self._active_tab = tab_key
+        for key, btn in self._tab_pills.items():
+            if key == tab_key:
+                btn.configure(
+                    bg_color=THEME['accent'], hover_color=THEME['accent_hover'],
+                    fg_color='#FFFFFF', border_color=THEME['cyan'],
+                )
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_bg'],
+                )
+        if tab_key == 'dub':
+            self._t2v_frame.pack_forget()
+            if not self._dub_frame.winfo_ismapped():
+                self._dub_frame.pack(fill='both', expand=True)
+        else:
+            self._dub_frame.pack_forget()
+            if not self._t2v_frame.winfo_ismapped():
+                self._t2v_frame.pack(fill='both', expand=True)
+
+    def _build_t2v_tab(self, parent: Frame):
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(1, weight=1)
+
+        # Top 2-column setup row
+        top_grid = Frame(parent, bg=THEME['bg'])
+        top_grid.grid(row=0, column=0, sticky='ew', pady=(0, 8))
+        top_grid.columnconfigure(0, weight=1, uniform='t2v_top')
+        top_grid.columnconfigure(1, weight=1, uniform='t2v_top')
+
+        # Top-Left Card: YouTube/Video Script -> AI Storyboard
+        script_card, script_body = self._card(
+            top_grid,
+            'Kịch bản từ YouTube / Video → Chia cảnh AI',
+            'Dán link YouTube hoặc chọn file video để tự đọc kịch bản & sinh chuỗi prompt nhiều cảnh',
+            pady=8,
+        )
+        script_card.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
+
+        src_row = Frame(script_body, bg=THEME['card'])
+        src_row.pack(fill='x', pady=(0, 6))
+        src_wrap, _ = self._styled_entry(src_row, self.t2v_source_url)
+        src_wrap.pack(side='left', fill='x', expand=True)
+        ModernButton(
+            src_row, text='Dán', command=self._t2v_paste_url,
+            width=46, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        ).pack(side='left', padx=(5, 0))
+        ModernButton(
+            src_row, text='File', command=self._t2v_pick_source_file,
+            width=46, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        ).pack(side='left', padx=(4, 0))
+
+        opt_row = Frame(script_body, bg=THEME['card'])
+        opt_row.pack(fill='x', pady=(0, 5))
+        Label(opt_row, text='Số cảnh', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
+        self.t2v_count_combo = ttk.Combobox(
+            opt_row, textvariable=self.t2v_scene_count, values=list(T2V_SCENE_COUNTS),
+            width=8, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
+        )
+        self.t2v_count_combo.pack(side='left', padx=(0, 8))
+        self.t2v_count_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
+
+        Label(opt_row, text='Phong cách', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
+        self._t2v_style_keys = list(T2V_VISUAL_STYLES.keys())
+        self._t2v_style_labels = [T2V_VISUAL_STYLES[k][0] for k in self._t2v_style_keys]
+        self.t2v_style_combo = ttk.Combobox(
+            opt_row, values=self._t2v_style_labels,
+            width=15, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
+        )
+        cur_style_idx = self._t2v_style_keys.index(self.t2v_visual_style.get()) if self.t2v_visual_style.get() in self._t2v_style_keys else 0
+        self.t2v_style_combo.current(cur_style_idx)
+        self.t2v_style_combo.pack(side='left', padx=(0, 8))
+        self.t2v_style_combo.bind('<<ComboboxSelected>>', self._t2v_style_changed)
+
+        self.t2v_script_btn = ModernButton(
+            opt_row, text='✨ Đọc kịch bản & Chia cảnh', command=self.t2v_read_script,
+            width=170, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
+        )
+        self.t2v_script_btn.pack(side='right')
+
+        sc_hint = Label(
+            script_body,
+            text='Đọc nhanh phụ đề YouTube (~3s) hoặc Whisper tự động → AI chia cảnh + mô tả nhân vật đồng nhất.',
+            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='w', justify='left', wraplength=420,
+        )
+        sc_hint.pack(fill='x')
+        sc_hint.bind('<Configure>', lambda e, l=sc_hint: l.configure(wraplength=max(1, e.width - 4)))
+
+        # Top-Right Card: Official Video API Provider & Output Config
+        api_card, api_body = self._card(
+            top_grid,
+            'API Tạo Video & Cấu hình xuất',
+            'Hỗ trợ API chính thống (Gemini Omni, fal.ai, Nano Banana, Pollinations miễn phí)',
+            pady=8,
+        )
+        api_card.grid(row=0, column=1, sticky='nsew', padx=(6, 0))
+
+        prov_row = Frame(api_body, bg=THEME['card'])
+        prov_row.pack(fill='x', pady=(0, 5))
+        for idx, p_key in enumerate(T2V_PROVIDERS):
+            prov_row.columnconfigure(idx, weight=1)
+            btn = ModernButton(
+                prov_row, text=T2V_PROVIDER_LABELS[p_key],
+                command=lambda k=p_key: self._select_t2v_provider(k),
+                width=92, height=25, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            self._t2v_provider_pills[p_key] = btn
+
+        cred_row = Frame(api_body, bg=THEME['card'])
+        cred_row.pack(fill='x', pady=(0, 5))
+        Label(cred_row, text='Model', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
+        m_wrap, _ = self._styled_entry(cred_row, self.t2v_model)
+        m_wrap.pack(side='left', fill='x', expand=True, padx=(0, 6))
+        Label(cred_row, text='Key', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
+        k_wrap, self._t2v_key_entry = self._styled_entry(cred_row, self.t2v_api_key, show='•')
+        k_wrap.pack(side='left', fill='x', expand=True)
+        self._t2v_eye_btn = ModernButton(
+            cred_row, text='Hiện', command=self._toggle_t2v_key_visibility,
+            width=44, height=26, radius=6, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        )
+        self._t2v_eye_btn.pack(side='left', padx=(4, 0))
+
+        spec_row = Frame(api_body, bg=THEME['card'])
+        spec_row.pack(fill='x', pady=(0, 4))
+        Label(spec_row, text='Tỷ lệ', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 3))
+        self.t2v_ratio_combo = ttk.Combobox(
+            spec_row, textvariable=self.t2v_ratio, values=list(T2V_ASPECT_RATIOS),
+            width=5, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
+        )
+        self.t2v_ratio_combo.pack(side='left', padx=(0, 6))
+        self.t2v_ratio_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
+
+        Label(spec_row, text='Giây', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 3))
+        self.t2v_dur_combo = ttk.Combobox(
+            spec_row, textvariable=self.t2v_duration, values=[f'{d}s' for d in T2V_DURATIONS],
+            width=4, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
+        )
+        self.t2v_dur_combo.pack(side='left', padx=(0, 6))
+        self.t2v_dur_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
+
+        self.t2v_res_combo = ttk.Combobox(
+            spec_row, textvariable=self.t2v_resolution, values=list(T2V_RESOLUTIONS),
+            width=6, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
+        )
+        self.t2v_res_combo.pack(side='left', padx=(0, 6))
+        self.t2v_res_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
+
+        out_wrap, _ = self._styled_entry(spec_row, self.t2v_output)
+        out_wrap.pack(side='left', fill='x', expand=True)
+        ModernButton(
+            spec_row, text='Chọn', command=self._t2v_pick_output,
+            width=46, height=26, radius=6, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        ).pack(side='left', padx=(4, 0))
+
+        tog_row = Frame(api_body, bg=THEME['card'])
+        tog_row.pack(fill='x')
+        ToggleSwitch(tog_row, self.t2v_auto_merge, active_color=THEME['success'], parent_bg=THEME['card']).pack(side='left')
+        Label(tog_row, text='Tự ghép MP4', bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 8, 'bold')).pack(side='left', padx=(5, 12))
+        ToggleSwitch(tog_row, self.t2v_add_narration, active_color=THEME['cyan'], parent_bg=THEME['card']).pack(side='left')
+        Label(tog_row, text='Lồng lời dẫn Việt (TTS)', bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 8, 'bold')).pack(side='left', padx=(5, 10))
+        t2v_hint = Label(
+            tog_row, textvariable=self._t2v_hint_var,
+            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='e',
+        )
+        t2v_hint.pack(side='right', fill='x', expand=True)
+
+        # Middle Expanding Storyboard Card
+        board_card, board_body = self._card(
+            parent,
+            'Bảng kịch bản nhiều cảnh (Storyboard Cards)',
+            pady=8,
+        )
+        board_card.grid(row=1, column=0, sticky='nsew')
+
+        # Storyboard Action Toolbar
+        tb = Frame(board_body, bg=THEME['card'])
+        tb.pack(fill='x', pady=(0, 6))
+        self.t2v_run_btn = ModernButton(
+            tb, text='▶ Tạo toàn bộ (0)', command=self.t2v_run_all,
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
+            width=142, height=30, radius=8, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+        )
+        self.t2v_run_btn.pack(side='left', padx=(0, 5))
+        self.t2v_stop_btn = ModernButton(
+            tb, text='■ Dừng', command=self.t2v_cancel, state='disabled',
+            bg_color=THEME['danger'], hover_color=THEME['danger_hover'], fg_color='#FFFFFF',
+            width=70, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        )
+        self.t2v_stop_btn.pack(side='left', padx=(0, 5))
+        self.t2v_merge_btn = ModernButton(
+            tb, text='🎬 Ghép video', command=self.t2v_merge_now,
+            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color='#047857',
+            width=102, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        )
+        self.t2v_merge_btn.pack(side='left', padx=(0, 10))
+
+        for label, cmd, w in (
+            ('+ Thêm', self.t2v_add_empty_card, 64),
+            ('Nạp .txt', self.t2v_import_txt, 68),
+            ('Xuất .txt', self.t2v_export_txt, 70),
+            ('Mẫu .txt', self.t2v_download_sample, 68),
+            ('Lưu DA', self.t2v_save_project, 62),
+            ('Mở DA', self.t2v_load_project, 60),
+            ('Xóa hết', self.t2v_clear_all, 64),
+        ):
+            ModernButton(
+                tb, text=label, command=cmd,
+                width=w, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+            ).pack(side='left', padx=(0, 4))
+
+        # Consistency Row: Prefix + [CHARACTERS Description]
+        cons_row = Frame(board_body, bg=THEME['card'])
+        cons_row.pack(fill='x', pady=(0, 6))
+        cons_row.columnconfigure(0, weight=2)
+        cons_row.columnconfigure(1, weight=3)
+
+        p_col = Frame(cons_row, bg=THEME['card'])
+        p_col.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
+        Label(p_col, text='Tiền tố chung (Prefix — tự ghép vào đầu mọi cảnh)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 2))
+        pref_wrap, _ = self._styled_entry(p_col, self.t2v_prefix)
+        pref_wrap.pack(fill='x')
+
+        c_col = Frame(cons_row, bg=THEME['card'])
+        c_col.grid(row=0, column=1, sticky='nsew')
+        Label(c_col, text='Mô tả nhân vật cố định ([CHARACTERS Description])', bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack(anchor='w', pady=(0, 2))
+        c_wrap = Frame(c_col, bg=THEME['input_border'], padx=1, pady=1)
+        c_wrap.pack(fill='x')
+        self.t2v_chars_text = Text(
+            c_wrap, height=2, wrap='word', font=(UI_FONT, 8),
+            bg=THEME['input_bg'], fg=THEME['text'], insertbackground=THEME['cyan'],
+            relief='flat', bd=0, padx=7, pady=3, highlightthickness=0,
+        )
+        self.t2v_chars_text.pack(fill='x')
+
+        # Scrollable Cards Canvas
+        cards_outer = Frame(board_body, bg=THEME['border'], padx=1, pady=1)
+        cards_outer.pack(fill='both', expand=True, pady=(0, 6))
+        cards_box = Frame(cards_outer, bg=THEME['bg'])
+        cards_box.pack(fill='both', expand=True)
+        self.t2v_cards_canvas = canvas = Canvas(cards_box, bg=THEME['bg'], bd=0, highlightthickness=0, height=180)
+        c_bar = ttk.Scrollbar(cards_box, orient='vertical', command=canvas.yview, style='Dark.Vertical.TScrollbar')
+        canvas.configure(yscrollcommand=c_bar.set, yscrollincrement=20)
+        c_bar.pack(side='right', fill='y')
+        canvas.pack(side='left', fill='both', expand=True)
+
+        self.t2v_cards_inner = inner = Frame(canvas, bg=THEME['bg'], padx=8, pady=8)
+        win_id = canvas.create_window(0, 0, anchor='nw', window=inner)
+        inner.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def _t2v_scroll(event):
+            if self._active_tab != 't2v':
+                return
+            w_str = str(event.widget)
+            if event.widget in (canvas, inner) or w_str.startswith(str(inner) + '.'):
+                if canvas.yview() != (0.0, 1.0):
+                    canvas.yview_scroll(-2 if event.delta > 0 else 2, 'units')
+
+        self.bind('<MouseWheel>', _t2v_scroll, add='+')
+
+        # Bottom compact status + progress + mini log
+        bot = Frame(board_body, bg=THEME['card'])
+        bot.pack(fill='x')
+        st_row = Frame(bot, bg=THEME['card'])
+        st_row.pack(fill='x', pady=(0, 3))
+        Label(st_row, textvariable=self.t2v_status_var, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 8, 'bold')).pack(side='left')
+        Label(st_row, textvariable=self.t2v_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
+        RoundedProgressBar(bot, self.t2v_progress, height=8, parent_bg=THEME['card']).pack(fill='x', pady=(0, 5))
+
+        log_wrap = Frame(bot, bg=THEME['border'], padx=1, pady=1)
+        log_wrap.pack(fill='x')
+        log_in = Frame(log_wrap, bg=THEME['input_bg'])
+        log_in.pack(fill='x')
+        self.t2v_log = Text(
+            log_in, height=3, wrap='word', font=(MONO_FONT, 8),
+            bg=THEME['input_bg'], fg='#CBD5E1', state='disabled',
+            relief='flat', bd=0, padx=8, pady=4, highlightthickness=0,
+        )
+        t2v_lbar = ttk.Scrollbar(log_in, command=self.t2v_log.yview, style='Dark.Vertical.TScrollbar')
+        self.t2v_log.configure(yscrollcommand=t2v_lbar.set)
+        t2v_lbar.pack(side='right', fill='y')
+        self.t2v_log.pack(side='left', fill='both', expand=True)
+
+        self._t2v_render_cards()
+
+    def _emit_t2v(self, kind: str, payload):
+        with self._t2v_lock:
+            self._t2v_queue.append((kind, payload))
+
+    def _drain_t2v_events(self):
+        with self._t2v_lock:
+            if not self._t2v_queue:
+                return
+            items = list(self._t2v_queue)
+            self._t2v_queue.clear()
+        for kind, payload in items:
+            if kind == 'log':
+                self._t2v_append_log(payload)
+            elif kind == 'status':
+                self.t2v_status_var.set(str(payload))
+            elif kind == 'progress':
+                self.t2v_progress.set(float(payload))
+            elif kind == 'scene_update':
+                idx, status, video_path, error = payload
+                self._t2v_update_card_status(idx, status, video_path, error)
+            elif kind == 'script_ready':
+                title, characters, scenes = payload
+                self._t2v_source_title = title
+                self._t2v_set_characters(characters)
+                self._t2v_scenes = list(scenes)
+                self._t2v_last_merged = None
+                self._t2v_last_dir = None
+                self._t2v_render_cards()
+                self.t2v_status_var.set(f'Đã chia xong {len(scenes)} cảnh từ "{title[:60]}" — Bấm ▶ Tạo toàn bộ!')
+                self.t2v_progress.set(100.0)
+            elif kind == 'merged':
+                self._t2v_last_merged = Path(payload)
+                self._t2v_last_dir = self._t2v_last_merged.parent
+            elif kind == 'run_dir':
+                self._t2v_last_dir = Path(payload)
+            elif kind == 'done':
+                ok_msg, err_msg = payload
+                self._t2v_set_busy(False)
+                if err_msg:
+                    self.t2v_status_var.set(f'Lỗi: {err_msg[:120]}')
+                    self._t2v_append_log(f'Lỗi: {err_msg}')
+                    messagebox.showerror('Text → Video AI', err_msg)
+                elif ok_msg:
+                    self.t2v_status_var.set(ok_msg)
+                    self._t2v_append_log(ok_msg)
+
+    def _t2v_append_log(self, text: str):
+        if not hasattr(self, 't2v_log'):
+            return
+        self.t2v_log.configure(state='normal')
+        try:
+            self.t2v_log.insert(END, str(text).rstrip() + '\n')
+            self.t2v_log.delete('1.0', 'end - 400 lines')
+            self.t2v_log.see(END)
+        finally:
+            self.t2v_log.configure(state='disabled')
+
+    def _sync_t2v_progress_label(self):
+        try:
+            pct = max(0.0, min(100.0, float(self.t2v_progress.get())))
+            self.t2v_pct_var.set(f'{pct:.0f}%')
+        except (TclError, ValueError, TypeError):
+            pass
+
+    def _t2v_style_changed(self, _=None):
+        idx = self.t2v_style_combo.current()
+        if 0 <= idx < len(self._t2v_style_keys):
+            self.t2v_visual_style.set(self._t2v_style_keys[idx])
+        self._t2v_persist_settings()
+
+    def _t2v_stash_provider(self):
+        prov = getattr(self, '_t2v_active_provider', 'gemini_omni')
+        cfgs = getattr(self, '_t2v_provider_configs', None)
+        if isinstance(cfgs, dict) and prov in cfgs:
+            cfgs[prov] = {
+                'model': self.t2v_model.get().strip(),
+                'api_key': self.t2v_api_key.get().strip(),
+            }
+
+    def _t2v_duration_int(self) -> int:
+        raw = self.t2v_duration.get().strip().rstrip('sS')
+        try:
+            return max(3, min(15, int(raw)))
+        except ValueError:
+            return 6
+
+    def _t2v_persist_settings(self):
+        try:
+            self._t2v_stash_provider()
+            save_t2v_settings({
+                'provider': self._t2v_active_provider,
+                'aspect_ratio': self.t2v_ratio.get() if self.t2v_ratio.get() in T2V_ASPECT_RATIOS else '16:9',
+                'duration': self._t2v_duration_int(),
+                'resolution': self.t2v_resolution.get() if self.t2v_resolution.get() in T2V_RESOLUTIONS else '720p',
+                'visual_style': self.t2v_visual_style.get() if self.t2v_visual_style.get() in T2V_VISUAL_STYLES else 'cinematic',
+                'scene_count': self.t2v_scene_count.get() or 'Tự động',
+                'prefix': self.t2v_prefix.get().strip(),
+                'auto_merge': bool(self.t2v_auto_merge.get()),
+                'add_narration': bool(self.t2v_add_narration.get()),
+                'output': self.t2v_output.get().strip(),
+                'providers': {k: dict(v) for k, v in self._t2v_provider_configs.items()},
+            })
+        except (OSError, TclError, ValueError, TypeError):
+            pass
+
+    def _select_t2v_provider(self, provider: str):
+        if provider not in T2V_PROVIDERS or self._t2v_busy:
+            return
+        self._t2v_stash_provider()
+        self._t2v_active_provider = provider
+        self.t2v_provider.set(provider)
+        saved = self._t2v_provider_configs.get(provider, T2V_PROVIDER_DEFAULTS[provider])
+        self.t2v_model.set(saved.get('model') or T2V_PROVIDER_DEFAULTS[provider]['model'])
+        self.t2v_api_key.set(saved.get('api_key', ''))
+        self._sync_t2v_provider_ui()
+        self._t2v_persist_settings()
+
+    def _sync_t2v_provider_ui(self):
+        prov = self._t2v_active_provider
+        for key, btn in self._t2v_provider_pills.items():
+            if key == prov:
+                color = THEME['success'] if key == 'pollinations' else THEME['cyan']
+                bg = THEME['success_soft'] if key == 'pollinations' else THEME['accent_soft']
+                btn.configure(bg_color=bg, hover_color=bg, fg_color=color, border_color=color)
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_border'],
+                )
+        hints = {
+            'gemini_omni': 'Bỏ trống Key sẽ dùng chung Gemini Key ở Tab 1 (có âm thanh gốc)',
+            'fal': 'Nhập fal.ai Key (hỗ trợ Kling, Wan, Hailuo, Seedance...)',
+            'gemini_storyboard': 'Bỏ trống Key sẽ dùng chung Gemini Key ở Tab 1 (Ảnh AI → Ken Burns)',
+            'pollinations': 'Miễn phí không cần Key! (Nhập key pollinations.ai nếu chạy nhiều cảnh)',
+        }
+        self._t2v_hint_var.set(hints.get(prov, ''))
+
+    def _toggle_t2v_key_visibility(self):
+        self._t2v_show_key = not self._t2v_show_key
+        self._t2v_key_entry.configure(show='' if self._t2v_show_key else '•')
+        self._t2v_eye_btn.configure(text='Ẩn' if self._t2v_show_key else 'Hiện')
+
+    def _t2v_paste_url(self):
+        try:
+            clip = self.clipboard_get().strip()
+        except TclError:
+            return
+        if clip:
+            self.t2v_source_url.set(extract_source(clip) or clip)
+
+    def _t2v_pick_source_file(self):
+        path = filedialog.askopenfilename(filetypes=[('Video', '*.mp4 *.mkv *.mov *.avi *.webm *.m4v'), ('Tất cả', '*.*')])
+        if path:
+            self.t2v_source_url.set(path)
+
+    def _t2v_pick_output(self):
+        path = filedialog.askdirectory()
+        if path:
+            self.t2v_output.set(path)
+            self._t2v_persist_settings()
+
+    def _t2v_get_characters(self) -> str:
+        return self.t2v_chars_text.get('1.0', END).strip() if hasattr(self, 't2v_chars_text') else ''
+
+    def _t2v_set_characters(self, text: str):
+        if hasattr(self, 't2v_chars_text'):
+            self.t2v_chars_text.delete('1.0', END)
+            if text:
+                self.t2v_chars_text.insert('1.0', text.strip())
+
+    def _t2v_sync_cards_from_widgets(self):
+        for idx, info in enumerate(self._t2v_card_widgets):
+            if idx >= len(self._t2v_scenes):
+                break
+            sc = self._t2v_scenes[idx]
+            try:
+                sc.title = info['title_var'].get().strip()
+                sc.prompt = info['prompt_text'].get('1.0', END).strip()
+                sc.narration = info['narr_var'].get().strip()
+            except TclError:
+                pass
+
+    def _t2v_update_run_label(self):
+        if hasattr(self, 't2v_run_btn'):
+            self.t2v_run_btn.configure(text=f'▶ Tạo toàn bộ ({len(self._t2v_scenes)})')
+
+    def _t2v_render_cards(self):
+        if not hasattr(self, 't2v_cards_inner'):
+            return
+        for child in self.t2v_cards_inner.winfo_children():
+            child.destroy()
+        self._t2v_card_widgets = []
+        self._t2v_update_run_label()
+
+        if not self._t2v_scenes:
+            empty = Frame(self.t2v_cards_inner, bg=THEME['bg'], pady=34)
+            empty.pack(fill='x')
+            Label(
+                empty,
+                text='Chưa có cảnh nào trong kịch bản',
+                bg=THEME['bg'], fg=THEME['muted'], font=(UI_FONT, 11, 'bold'),
+            ).pack()
+            Label(
+                empty,
+                text='Dán link YouTube ở trên rồi bấm "✨ Đọc kịch bản & Chia cảnh", hoặc bấm "Nạp .txt" / "+ Thêm" / "Mẫu .txt".',
+                bg=THEME['bg'], fg=THEME['dim'], font=(UI_FONT, 9),
+            ).pack(pady=(4, 0))
+            return
+
+        for idx, card in enumerate(self._t2v_scenes):
+            border_c = THEME['success'] if card.status.startswith('✓') else (
+                THEME['danger'] if card.status.startswith('✕') else (
+                    THEME['cyan'] if 'Đang' in card.status else THEME['input_border']
+                )
+            )
+            outer = Frame(self.t2v_cards_inner, bg=border_c, padx=1, pady=1)
+            outer.pack(fill='x', pady=(0, 8))
+            inner = Frame(outer, bg=THEME['card_alt'], padx=10, pady=7)
+            inner.pack(fill='x')
+
+            # Card header row
+            hdr = Frame(inner, bg=THEME['card_alt'])
+            hdr.pack(fill='x', pady=(0, 5))
+            Label(hdr, text=f'#{idx + 1}', bg=THEME['accent_soft'], fg=THEME['cyan'],
+                  font=(UI_FONT, 8, 'bold'), padx=6, pady=2).pack(side='left', padx=(0, 6))
+
+            title_var = StringVar(value=card.title or f'SCENE {idx + 1}')
+            t_wrap = Frame(hdr, bg=THEME['input_border'], padx=1, pady=1)
+            t_wrap.pack(side='left', fill='x', expand=True, padx=(0, 8))
+            Entry(
+                t_wrap, textvariable=title_var, bg=THEME['input_bg'], fg=THEME['text'],
+                insertbackground=THEME['cyan'], relief='flat', bd=0, font=(UI_FONT, 9, 'bold'),
+                highlightthickness=0,
+            ).pack(fill='x', padx=6, pady=2)
+
+            st_fg = '#6EE7B7' if card.status.startswith('✓') else (
+                '#FCA5A5' if card.status.startswith('✕') else (
+                    THEME['cyan'] if 'Đang' in card.status else THEME['muted']
+                )
+            )
+            st_lbl = Label(hdr, text=card.status, bg=THEME['card_alt'], fg=st_fg, font=(UI_FONT, 8, 'bold'))
+            st_lbl.pack(side='left', padx=(0, 8))
+
+            has_vid = bool(card.video_path and Path(card.video_path).is_file())
+            ModernButton(
+                hdr, text='×', command=lambda i=idx: self._t2v_delete_card(i),
+                width=24, height=24, radius=6, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card_alt'],
+            ).pack(side='right', padx=(3, 0))
+            play_btn = ModernButton(
+                hdr, text='▶ Xem', command=lambda i=idx: self._t2v_play_card(i),
+                state='normal' if has_vid else 'disabled',
+                width=54, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+                bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7',
+            )
+            play_btn.pack(side='right', padx=(3, 0))
+            gen_btn = ModernButton(
+                hdr, text='▶ Tạo', command=lambda i=idx: self._t2v_run_single(i),
+                state='disabled' if self._t2v_busy else 'normal',
+                width=52, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+                bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'],
+            )
+            gen_btn.pack(side='right', padx=(3, 0))
+            ModernButton(
+                hdr, text='↓', command=lambda i=idx: self._t2v_move_card(i, 1),
+                state='normal' if idx < len(self._t2v_scenes) - 1 else 'disabled',
+                width=24, height=24, radius=6, font=(UI_FONT, 8), parent_bg=THEME['card_alt'],
+            ).pack(side='right', padx=(2, 0))
+            ModernButton(
+                hdr, text='↑', command=lambda i=idx: self._t2v_move_card(i, -1),
+                state='normal' if idx > 0 else 'disabled',
+                width=24, height=24, radius=6, font=(UI_FONT, 8), parent_bg=THEME['card_alt'],
+            ).pack(side='right')
+
+            # Prompt Text
+            p_wrap = Frame(inner, bg=THEME['input_border'], padx=1, pady=1)
+            p_wrap.pack(fill='x', pady=(0, 4))
+            prompt_box = Text(
+                p_wrap, height=3, wrap='word', font=(UI_FONT, 9),
+                bg=THEME['input_bg'], fg=THEME['text'], insertbackground=THEME['cyan'],
+                relief='flat', bd=0, padx=7, pady=4, highlightthickness=0,
+            )
+            prompt_box.insert('1.0', card.prompt)
+            prompt_box.pack(fill='x')
+
+            # Vietnamese Narration row
+            n_row = Frame(inner, bg=THEME['card_alt'])
+            n_row.pack(fill='x')
+            Label(n_row, text='Lời dẫn Việt:', bg=THEME['card_alt'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+            narr_var = StringVar(value=card.narration)
+            n_wrap = Frame(n_row, bg=THEME['input_border'], padx=1, pady=1)
+            n_wrap.pack(side='left', fill='x', expand=True)
+            Entry(
+                n_wrap, textvariable=narr_var, bg=THEME['input_bg'], fg='#E2E8F0',
+                insertbackground=THEME['cyan'], relief='flat', bd=0, font=(UI_FONT, 8),
+                highlightthickness=0,
+            ).pack(fill='x', padx=6, pady=2)
+
+            err_lbl = Label(
+                inner, text=card.error, bg=THEME['card_alt'], fg='#FCA5A5',
+                font=(UI_FONT, 8), anchor='w', justify='left', wraplength=820,
+            )
+            if card.error:
+                err_lbl.pack(fill='x', pady=(3, 0))
+
+            self._t2v_card_widgets.append({
+                'outer': outer, 'title_var': title_var, 'prompt_text': prompt_box,
+                'narr_var': narr_var, 'status_lbl': st_lbl, 'err_lbl': err_lbl,
+                'play_btn': play_btn, 'gen_btn': gen_btn,
+            })
+
+    def _t2v_update_card_status(self, idx: int, status: str, video_path: str, error: str):
+        if not (0 <= idx < len(self._t2v_scenes)):
+            return
+        card = self._t2v_scenes[idx]
+        card.status = status
+        if video_path:
+            card.video_path = video_path
+        card.error = error
+        if idx >= len(self._t2v_card_widgets):
+            return
+        w = self._t2v_card_widgets[idx]
+        border_c = THEME['success'] if status.startswith('✓') else (
+            THEME['danger'] if status.startswith('✕') else (
+                THEME['cyan'] if 'Đang' in status else THEME['input_border']
+            )
+        )
+        st_fg = '#6EE7B7' if status.startswith('✓') else (
+            '#FCA5A5' if status.startswith('✕') else (
+                THEME['cyan'] if 'Đang' in status else THEME['muted']
+            )
+        )
+        try:
+            w['outer'].configure(bg=border_c)
+            w['status_lbl'].configure(text=status, fg=st_fg)
+            w['play_btn'].configure(state='normal' if (card.video_path and Path(card.video_path).is_file()) else 'disabled')
+            if error:
+                w['err_lbl'].configure(text=error)
+                if not w['err_lbl'].winfo_ismapped():
+                    w['err_lbl'].pack(fill='x', pady=(3, 0))
+            elif w['err_lbl'].winfo_ismapped():
+                w['err_lbl'].pack_forget()
+        except TclError:
+            pass
+
+    def _t2v_set_busy(self, busy: bool):
+        self._t2v_busy = busy
+        state = 'disabled' if busy else 'normal'
+        for name in ('t2v_run_btn', 't2v_merge_btn', 't2v_script_btn'):
+            if hasattr(self, name):
+                getattr(self, name).configure(state=state)
+        if hasattr(self, 't2v_stop_btn'):
+            self.t2v_stop_btn.configure(state='normal' if busy else 'disabled')
+        if hasattr(self, 'updatebtn') and not self._busy:
+            self.updatebtn.configure(state=state)
+        for w in self._t2v_card_widgets:
+            try:
+                w['gen_btn'].configure(state=state)
+            except TclError:
+                pass
+
+    def t2v_add_empty_card(self):
+        if self._t2v_busy:
+            return
+        self._t2v_sync_cards_from_widgets()
+        idx = len(self._t2v_scenes) + 1
+        self._t2v_scenes.append(SceneCard(title=f'SCENE {idx}', prompt='', narration='', duration=self._t2v_duration_int()))
+        self._t2v_render_cards()
+
+    def _t2v_delete_card(self, idx: int):
+        if self._t2v_busy or not (0 <= idx < len(self._t2v_scenes)):
+            return
+        self._t2v_sync_cards_from_widgets()
+        self._t2v_scenes.pop(idx)
+        self._t2v_render_cards()
+
+    def _t2v_move_card(self, idx: int, delta: int):
+        if self._t2v_busy:
+            return
+        target = idx + delta
+        if not (0 <= idx < len(self._t2v_scenes) and 0 <= target < len(self._t2v_scenes)):
+            return
+        self._t2v_sync_cards_from_widgets()
+        self._t2v_scenes[idx], self._t2v_scenes[target] = self._t2v_scenes[target], self._t2v_scenes[idx]
+        self._t2v_render_cards()
+
+    def _t2v_play_card(self, idx: int):
+        if 0 <= idx < len(self._t2v_scenes):
+            vp = self._t2v_scenes[idx].video_path
+            if vp and Path(vp).is_file():
+                try:
+                    open_path(Path(vp))
+                except Exception as exc:
+                    messagebox.showerror('Xem cảnh', str(exc))
+
+    def t2v_clear_all(self):
+        if self._t2v_busy or not self._t2v_scenes:
+            return
+        if messagebox.askyesno('Xóa bảng kịch bản', f'Xóa toàn bộ {len(self._t2v_scenes)} cảnh hiện tại?'):
+            self._t2v_scenes = []
+            self._t2v_last_merged = None
+            self._t2v_render_cards()
+
+    def t2v_import_txt(self, path: str | Path | None = None):
+        if self._t2v_busy:
+            return
+        if path is None:
+            path = filedialog.askopenfilename(filetypes=[('Prompt Text', '*.txt'), ('Tất cả', '*.*')])
+        if not path:
+            return
+        try:
+            raw = Path(path).read_text(encoding='utf-8')
+            chars, scenes = parse_prompt_txt(raw, default_duration=self._t2v_duration_int())
+        except Exception as exc:
+            messagebox.showerror('Nạp .txt', f'Không đọc được tệp prompt: {exc}')
+            return
+        if not scenes:
+            messagebox.showwarning('Nạp .txt', 'Không tìm thấy cảnh nào trong tệp .txt.')
+            return
+        if chars:
+            self._t2v_set_characters(chars)
+        self._t2v_scenes = scenes
+        self._t2v_last_merged = None
+        self._t2v_render_cards()
+        self.t2v_status_var.set(f'Đã nạp {len(scenes)} cảnh từ {Path(path).name}')
+        self._t2v_append_log(f'Đã nạp {len(scenes)} cảnh từ {path}')
+
+    def t2v_export_txt(self, path: str | Path | None = None):
+        self._t2v_sync_cards_from_widgets()
+        if not self._t2v_scenes:
+            messagebox.showinfo('Xuất .txt', 'Chưa có cảnh nào để xuất.')
+            return
+        if path is None:
+            path = filedialog.asksaveasfilename(defaultextension='.txt', filetypes=[('Prompt Text', '*.txt')])
+        if not path:
+            return
+        try:
+            content = export_prompt_txt(self._t2v_get_characters(), self._t2v_scenes)
+            Path(path).write_text(content, encoding='utf-8')
+            self._t2v_append_log(f'Đã xuất kịch bản prompt → {path}')
+        except Exception as exc:
+            messagebox.showerror('Xuất .txt', str(exc))
+
+    def t2v_download_sample(self, path: str | Path | None = None):
+        if path is None:
+            path = filedialog.asksaveasfilename(
+                initialfile='DoRa_Prompt_Mau.txt', defaultextension='.txt',
+                filetypes=[('Prompt Text', '*.txt')],
+            )
+        if not path:
+            return
+        try:
+            Path(path).write_text(SAMPLE_PROMPT_TEMPLATE, encoding='utf-8')
+            self._t2v_append_log(f'Đã lưu tệp mẫu chuẩn → {path}')
+            if messagebox.askyesno('Tệp mẫu prompt', 'Đã lưu tệp mẫu chuẩn! Bạn có muốn nạp ngay 3 cảnh mẫu lên bảng để thử không?'):
+                self.t2v_import_txt(path)
+        except Exception as exc:
+            messagebox.showerror('Mẫu .txt', str(exc))
+
+    def t2v_save_project(self, path: str | Path | None = None):
+        self._t2v_sync_cards_from_widgets()
+        if path is None:
+            path = filedialog.asksaveasfilename(defaultextension='.dora.json', filetypes=[('DoRa Storyboard', '*.json')])
+        if not path:
+            return
+        try:
+            proj = StoryboardProject(
+                characters=self._t2v_get_characters(),
+                prefix=self.t2v_prefix.get().strip(),
+                aspect_ratio=self.t2v_ratio.get(),
+                duration=self._t2v_duration_int(),
+                resolution=self.t2v_resolution.get(),
+                provider=self._t2v_active_provider,
+                visual_style=self.t2v_visual_style.get(),
+                auto_merge=bool(self.t2v_auto_merge.get()),
+                add_narration=bool(self.t2v_add_narration.get()),
+                source_url=self.t2v_source_url.get().strip(),
+                source_title=self._t2v_source_title,
+                scenes=self._t2v_scenes,
+            )
+            save_t2v_project(Path(path), proj)
+            self._t2v_append_log(f'Đã lưu dự án storyboard → {path}')
+        except Exception as exc:
+            messagebox.showerror('Lưu dự án', str(exc))
+
+    def t2v_load_project(self, path: str | Path | None = None):
+        if self._t2v_busy:
+            return
+        if path is None:
+            path = filedialog.askopenfilename(filetypes=[('DoRa Storyboard', '*.json'), ('Tất cả', '*.*')])
+        if not path:
+            return
+        try:
+            proj = load_t2v_project(Path(path))
+        except Exception as exc:
+            messagebox.showerror('Mở dự án', f'Không mở được tệp dự án: {exc}')
+            return
+        self._t2v_set_characters(proj.characters)
+        self.t2v_prefix.set(proj.prefix)
+        self.t2v_ratio.set(proj.aspect_ratio)
+        self.t2v_duration.set(f'{proj.duration}s')
+        self.t2v_resolution.set(proj.resolution)
+        self.t2v_auto_merge.set(proj.auto_merge)
+        self.t2v_add_narration.set(proj.add_narration)
+        self.t2v_source_url.set(proj.source_url)
+        self._t2v_source_title = proj.source_title
+        if proj.visual_style in self._t2v_style_keys:
+            self.t2v_visual_style.set(proj.visual_style)
+            self.t2v_style_combo.current(self._t2v_style_keys.index(proj.visual_style))
+        if proj.provider in T2V_PROVIDERS:
+            self._select_t2v_provider(proj.provider)
+        self._t2v_scenes = proj.scenes
+        self._t2v_render_cards()
+        self.t2v_status_var.set(f'Đã mở dự án ({len(proj.scenes)} cảnh) từ {Path(path).name}')
+
+    def _t2v_resolve_script_llm(self) -> tuple[str, str, str, str]:
+        self._stash_current_provider()
+        self._t2v_stash_provider()
+        prov = self._active_provider
+        cfgs = self._provider_configs
+        if prov == 'ollama':
+            c = cfgs['ollama']
+            return 'ollama', c.get('model') or PROVIDER_DEFAULTS['ollama']['model'], c.get('base_url') or PROVIDER_DEFAULTS['ollama']['base_url'], ''
+        if prov in ('gemini', 'openai') and cfgs.get(prov, {}).get('api_key', '').strip():
+            c = cfgs[prov]
+            return prov, c.get('model') or PROVIDER_DEFAULTS[prov]['model'], c.get('base_url') or PROVIDER_DEFAULTS[prov]['base_url'], c['api_key'].strip()
+        # Smart fallback: try saved Gemini key (Tab 1 or Tab 2), then saved Groq/OpenAI key
+        gem_key = (
+            cfgs.get('gemini', {}).get('api_key', '').strip()
+            or self._t2v_provider_configs.get('gemini_omni', {}).get('api_key', '').strip()
+            or self._t2v_provider_configs.get('gemini_storyboard', {}).get('api_key', '').strip()
+        )
+        if gem_key:
+            return 'gemini', cfgs.get('gemini', {}).get('model') or PROVIDER_DEFAULTS['gemini']['model'], '', gem_key
+        oa_key = cfgs.get('openai', {}).get('api_key', '').strip()
+        if oa_key:
+            c = cfgs['openai']
+            return 'openai', c.get('model') or PROVIDER_DEFAULTS['openai']['model'], c.get('base_url') or PROVIDER_DEFAULTS['openai']['base_url'], oa_key
+        raise RuntimeError(
+            'Chưa có API Key AI để phân tích kịch bản chia cảnh.\n'
+            'Hãy nhập Gemini API Key miễn phí (ở Tab 1 hoặc ô Key bên phải), hoặc Groq / Ollama ở Tab 1.'
+        )
+
+    def _t2v_resolve_video_key(self, provider: str) -> str:
+        self._stash_current_provider()
+        self._t2v_stash_provider()
+        key = self.t2v_api_key.get().strip()
+        if not key and provider in ('gemini_omni', 'gemini_storyboard'):
+            key = self._provider_configs.get('gemini', {}).get('api_key', '').strip()
+        return key
+
+    def t2v_read_script(self):
+        if self._t2v_busy or (self._t2v_worker and self._t2v_worker.is_alive()):
+            return
+        source = self.t2v_source_url.get().strip()
+        if not source:
+            messagebox.showerror('Đọc kịch bản', 'Hãy dán link YouTube / video hoặc bấm "File" để chọn video trên máy.')
+            return
+        try:
+            llm_prov, llm_model, llm_url, llm_key = self._t2v_resolve_script_llm()
+        except Exception as exc:
+            messagebox.showerror('Thiếu API Key AI', str(exc))
+            return
+        self._t2v_persist_settings()
+        cookies_raw = self.cookies.get().strip().strip('"').strip()
+        cookies_path = Path(cookies_raw).expanduser() if cookies_raw else None
+        if cookies_path and not cookies_path.is_file():
+            cookies_path = None
+        whisper_model = self.whisper.get() or 'small'
+        scene_count = self.t2v_scene_count.get() or 'Tự động'
+        visual_style = self.t2v_visual_style.get() or 'cinematic'
+        aspect_ratio = self.t2v_ratio.get() or '16:9'
+        duration = self._t2v_duration_int()
+
+        self._t2v_stop.clear()
+        self._t2v_set_busy(True)
+        self.t2v_progress.set(10.0)
+        self.t2v_status_var.set('Đang đọc kịch bản từ nguồn video…')
+        self._t2v_append_log(f'--- Bắt đầu đọc kịch bản: {source} ---')
+
+        def job():
+            try:
+                title, transcript = extract_script_from_source(
+                    source,
+                    cookies_file=cookies_path,
+                    whisper_model=whisper_model,
+                    stop=self._t2v_stop,
+                    log=lambda m: (self._emit_t2v('log', m), self._emit_t2v('status', m)),
+                )
+                self._emit_t2v('progress', 55.0)
+                chars, scenes = generate_storyboard_from_script(
+                    transcript,
+                    title=title,
+                    scene_count=scene_count,
+                    visual_style=visual_style,
+                    aspect_ratio=aspect_ratio,
+                    target_duration=duration,
+                    llm_provider=llm_prov,
+                    llm_model=llm_model,
+                    llm_base_url=llm_url,
+                    llm_api_key=llm_key,
+                    stop=self._t2v_stop,
+                    log=lambda m: (self._emit_t2v('log', m), self._emit_t2v('status', m)),
+                )
+                self._emit_t2v('script_ready', (title, chars, scenes))
+                self._emit_t2v('done', (f'Đã tạo {len(scenes)} cảnh storyboard từ "{title[:55]}".', None))
+            except Cancelled as exc:
+                self._emit_t2v('done', (str(exc), None))
+            except Exception as exc:
+                self._emit_t2v('done', (None, str(exc)))
+
+        self._t2v_worker = threading.Thread(target=job, daemon=True)
+        self._t2v_worker.start()
+
+    def _t2v_run_single(self, idx: int):
+        self._t2v_start_generation(indices=[idx], trigger_merge=False)
+
+    def t2v_run_all(self):
+        self._t2v_start_generation(indices=None, trigger_merge=bool(self.t2v_auto_merge.get()))
+
+    def _t2v_start_generation(self, *, indices: list[int] | None, trigger_merge: bool):
+        if self._t2v_busy or (self._t2v_worker and self._t2v_worker.is_alive()):
+            return
+        self._t2v_sync_cards_from_widgets()
+        if not self._t2v_scenes:
+            messagebox.showerror('Tạo video AI', 'Chưa có cảnh nào. Hãy đọc kịch bản từ YouTube hoặc nạp tệp .txt trước.')
+            return
+        targets = list(range(len(self._t2v_scenes))) if indices is None else [i for i in indices if 0 <= i < len(self._t2v_scenes)]
+        if not targets:
+            return
+        provider = self._t2v_active_provider
+        model = self.t2v_model.get().strip() or T2V_PROVIDER_DEFAULTS[provider]['model']
+        api_key = self._t2v_resolve_video_key(provider)
+        if provider in ('gemini_omni', 'gemini_storyboard', 'fal') and not api_key:
+            messagebox.showerror(
+                'Thiếu API Key',
+                f'Chưa có API Key cho {T2V_PROVIDER_LABELS[provider]}.\n'
+                'Hãy dán key vào ô Key (hoặc chọn "Pollinations (Free)" để tạo thử miễn phí không cần key).',
+            )
+            return
+        out_root_str = self.t2v_output.get().strip().strip('"').strip()
+        if not out_root_str:
+            messagebox.showerror('Thư mục xuất', 'Hãy chọn thư mục lưu video kết quả.')
+            return
+        add_narr = bool(self.t2v_add_narration.get())
+        tts_opts = None
+        if add_narr:
+            try:
+                tts_opts = self._voice_options()
+            except Exception as exc:
+                messagebox.showerror('Giọng đọc Việt', str(exc))
+                return
+
+        self._t2v_persist_settings()
+        characters = self._t2v_get_characters()
+        prefix = self.t2v_prefix.get().strip()
+        ratio = self.t2v_ratio.get() or '16:9'
+        dur = self._t2v_duration_int()
+        res = self.t2v_resolution.get() or '720p'
+        hw_encode = bool(self.hw_encode.get())
+        run_dir = (
+            self._t2v_last_dir
+            if (indices is not None and self._t2v_last_dir and self._t2v_last_dir.is_dir())
+            else Path(out_root_str).expanduser() / f"T2V_{time.strftime('%Y%m%d_%H%M%S')}"
+        )
+        cards_snapshot = [(i, SceneCard.from_dict(self._t2v_scenes[i].to_dict())) for i in targets]
+        all_paths = [Path(s.video_path) if s.video_path else None for s in self._t2v_scenes]
+
+        self._t2v_stop.clear()
+        self._t2v_set_busy(True)
+        self.t2v_progress.set(0.0)
+        self.t2v_status_var.set(f'Đang tạo {len(cards_snapshot)} cảnh bằng {T2V_PROVIDER_LABELS[provider]}…')
+        self._t2v_append_log(f'--- Tạo {len(cards_snapshot)} cảnh ({T2V_PROVIDER_LABELS[provider]} · {ratio} · {dur}s) → {run_dir} ---')
+
+        def job():
+            ok_count = fail_count = 0
+            try:
+                run_dir.mkdir(parents=True, exist_ok=True)
+                self._emit_t2v('run_dir', str(run_dir))
+                total = len(cards_snapshot)
+                for step_i, (card_idx, card_copy) in enumerate(cards_snapshot, 1):
+                    if self._t2v_stop.is_set():
+                        raise Cancelled('Đã dừng theo yêu cầu.')
+                    self._emit_t2v('scene_update', (card_idx, 'Đang tạo…', '', ''))
+                    self._emit_t2v('status', f'Cảnh {card_idx + 1}/{len(all_paths)} ({step_i}/{total}) · Đang gọi {T2V_PROVIDER_LABELS[provider]}…')
+                    clip_dest = run_dir / f'scene_{card_idx + 1:02d}.mp4'
+                    try:
+                        out_clip = generate_scene_video(
+                            card_copy, clip_dest,
+                            provider=provider, model=model, api_key=api_key,
+                            characters=characters, prefix=prefix,
+                            aspect_ratio=ratio, duration=dur, resolution=res,
+                            motion_index=card_idx, hw_encode=hw_encode,
+                            add_narration=add_narr, tts_opts=tts_opts,
+                            stop=self._t2v_stop,
+                            log=lambda m: self._emit_t2v('log', m),
+                        )
+                    except Cancelled:
+                        self._emit_t2v('scene_update', (card_idx, 'Đã dừng', '', ''))
+                        raise
+                    except Exception as exc:
+                        fail_count += 1
+                        self._emit_t2v('scene_update', (card_idx, '✕ Lỗi', '', str(exc)))
+                        self._emit_t2v('log', f'Cảnh #{card_idx + 1} lỗi: {exc}')
+                    else:
+                        ok_count += 1
+                        all_paths[card_idx] = out_clip
+                        self._emit_t2v('scene_update', (card_idx, '✓ Hoàn tất', str(out_clip), ''))
+                        self._emit_t2v('log', f'✓ Cảnh #{card_idx + 1} xong → {out_clip.name}')
+                    pct = (step_i / total) * (88.0 if trigger_merge else 100.0)
+                    self._emit_t2v('progress', pct)
+
+                merged_note = ''
+                if trigger_merge and not self._t2v_stop.is_set():
+                    ready = [p for p in all_paths if p and p.is_file()]
+                    if ready:
+                        self._emit_t2v('status', f'Đang tự động ghép {len(ready)} cảnh thành video hoàn chỉnh…')
+                        final_mp4 = run_dir / 'final_merged.mp4'
+                        merge_scene_videos(
+                            ready, final_mp4,
+                            aspect_ratio=ratio, resolution=res, hw_encode=hw_encode,
+                            stop=self._t2v_stop, log=lambda m: self._emit_t2v('log', m),
+                        )
+                        self._emit_t2v('merged', str(final_mp4))
+                        merged_note = f' · Đã ghép: {final_mp4.name}'
+                self._emit_t2v('progress', 100.0)
+                self._emit_t2v('done', (f'Hoàn tất: {ok_count} cảnh thành công, {fail_count} lỗi{merged_note}', None))
+            except Cancelled as exc:
+                self._emit_t2v('done', (str(exc), None))
+            except Exception as exc:
+                self._emit_t2v('done', (None, str(exc)))
+
+        self._t2v_worker = threading.Thread(target=job, daemon=True)
+        self._t2v_worker.start()
+
+    def t2v_merge_now(self):
+        if self._t2v_busy or (self._t2v_worker and self._t2v_worker.is_alive()):
+            return
+        clips = [Path(sc.video_path) for sc in self._t2v_scenes if sc.video_path and Path(sc.video_path).is_file()]
+        if not clips:
+            messagebox.showinfo('Ghép video', 'Chưa có cảnh nào đã tạo xong để ghép.')
+            return
+        ratio = self.t2v_ratio.get() or '16:9'
+        res = self.t2v_resolution.get() or '720p'
+        hw_encode = bool(self.hw_encode.get())
+        out_dir = self._t2v_last_dir or clips[0].parent
+        final_mp4 = out_dir / 'final_merged.mp4'
+
+        self._t2v_stop.clear()
+        self._t2v_set_busy(True)
+        self.t2v_progress.set(20.0)
+        self.t2v_status_var.set(f'Đang ghép {len(clips)} cảnh bằng FFmpeg…')
+
+        def job():
+            try:
+                merge_scene_videos(
+                    clips, final_mp4,
+                    aspect_ratio=ratio, resolution=res, hw_encode=hw_encode,
+                    stop=self._t2v_stop, log=lambda m: self._emit_t2v('log', m),
+                )
+                self._emit_t2v('merged', str(final_mp4))
+                self._emit_t2v('progress', 100.0)
+                self._emit_t2v('done', (f'Đã ghép xong {len(clips)} cảnh → {final_mp4}', None))
+            except Cancelled as exc:
+                self._emit_t2v('done', (str(exc), None))
+            except Exception as exc:
+                self._emit_t2v('done', (None, str(exc)))
+
+        self._t2v_worker = threading.Thread(target=job, daemon=True)
+        self._t2v_worker.start()
+
+    def t2v_cancel(self):
+        self._t2v_stop.set()
+        if hasattr(self, 't2v_stop_btn'):
+            self.t2v_stop_btn.configure(state='disabled')
+        self.t2v_status_var.set('Đang dừng tác vụ Text-to-Video…')
+
     def close(self):
-        if self.worker and self.worker.is_alive():
+        t2v_worker = getattr(self, '_t2v_worker', None)
+        if (self.worker and self.worker.is_alive()) or (isinstance(t2v_worker, threading.Thread) and t2v_worker.is_alive()):
             messagebox.showinfo('Đang xử lý', 'Bấm Dừng để kết thúc tiến trình xử lý trước khi đóng.')
             return
         if isinstance(getattr(self, '_provider_configs', None), dict):
             self._persist_settings()
+        if isinstance(getattr(self, '_t2v_provider_configs', None), dict):
+            self._t2v_persist_settings()
         self.after_cancel(self.poll_timer)
         self.after_cancel(self.update_timer)
         self.destroy()
