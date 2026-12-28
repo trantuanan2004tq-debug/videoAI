@@ -11,3 +11,9 @@ demucs==4.0.1
 
 soundfile>=0.12,<1
 edge-tts>=7.0,<8
+# Core ONNX CPU dependencies for offline VieNeu-TTS v3 Turbo/Nano voice cloning (vieneu installed --no-deps in build_windows.ps1)
+onnxruntime>=1.20.0,<2
+sea-g2p>=0.13.0,<1
+soxr>=0.5,<2
+kaldi-native-fbank>=1.20,<2
+PyYAML>=6,<7

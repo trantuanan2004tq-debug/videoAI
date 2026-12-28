@@ -40,7 +40,6 @@ jobs:
         shell: pwsh
         run: ./build_windows.ps1 -Python (Get-Command python).Source
       - name: Install on the runner and check the packaged voice picker
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == false
         shell: pwsh
         timeout-minutes: 8
         env:

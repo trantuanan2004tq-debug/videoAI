@@ -1,7 +1,7 @@
-# Hướng dẫn sử dụng Tab **🎬 Text → Video AI** (DoRa Studio v2.3.1)
+# Hướng dẫn sử dụng Tab **🎬 Text → Video AI** (DoRa Studio v2.4.0)
 
 > **Quy trình 0đ phát sinh & 100% an toàn tài khoản:**  
-> **YouTube / Video gốc** → **DoRa đọc kịch bản & chia cảnh** → **Copy prompt sạch dán sang `muse.ai` / Google Flow đang đăng nhập sẵn trên trình duyệt của bạn** → **Tải clip về nạp lại DoRa tự lồng tiếng Việt + gắn phụ đề + xuất MP4 hoàn chỉnh.**
+> **YouTube / Video gốc** → **DoRa đọc kịch bản & chia cảnh** → **Copy prompt sạch dán sang `muse.ai` / Google Flow đang đăng nhập sẵn trên trình duyệt của bạn** → **Tải clip về nạp lại DoRa tự lồng tiếng Việt (kể cả giọng Clone của chính bạn!) + gắn phụ đề + xuất MP4 hoàn chỉnh.**
 
 DoRa Studio **KHÔNG** yêu cầu mật khẩu, **KHÔNG** đọc cookie và **KHÔNG** tự động bấm hộ trên tài khoản `muse.ai` hay Google Flow của bạn — tránh hoàn toàn nguy cơ khóa tài khoản và không phát sinh bất kỳ đồng phí API nào ngoài gói bạn đang có.
 
@@ -13,7 +13,8 @@ DoRa Studio **KHÔNG** yêu cầu mật khẩu, **KHÔNG** đọc cookie và **K
    - Khuyên dùng **Gemini Free** (lấy miễn phí tại [aistudio.google.com/apikey](https://aistudio.google.com/apikey)) hoặc **Groq Free** ([console.groq.com/keys](https://console.groq.com/keys)) hoặc **Ollama** chạy offline trên máy.
    - DoRa tự động lưu key cục bộ tại `%LOCALAPPDATA%\DoRaStudio\` và dùng chung luôn cho Tab 2.
 2. **Chọn giọng đọc tiếng Việt** (ở cột phải của **Tab 1**):
-   - **Edge Neural (Khuyên dùng — Miễn phí):** Giọng **Hoài My (Nữ)** hoặc **Nam Minh (Nam)** tự nhiên như người thật. Nếu Microsoft tạm quá tải, DoRa **tự động chuyển dự phòng sang Piper Offline** để không bao giờ bị gián đoạn giữa chừng.
+   - **Clone giọng — VieNeu-TTS Offline 0đ (Mới!):** Nạp 1 đoạn thu âm **5–10 giây** giọng của chính bạn (`📂 Nạp thu âm` hỗ trợ `.wav/.mp3/.m4a/.mp4`) hoặc bấm `🎙 Thu mic` trực tiếp trên Windows → AI nhân bản giọng bạn 100% offline trên CPU (chọn `Turbo 48k` cho chất lượng phòng thu hoặc `Nano Nhanh` nếu CPU yếu).
+   - **Edge Neural (Miễn phí):** Giọng **Hoài My (Nữ)** hoặc **Nam Minh (Nam)** tự nhiên như người thật. Nếu Microsoft tạm quá tải, DoRa **tự động chuyển dự phòng sang Piper Offline** để không bao giờ bị gián đoạn giữa chừng.
    - **Piper Offline (67 giọng VIVOS / VAIS / 25h):** Không cần mạng, chạy siêu nhanh.
    - **FPT.AI / Viettel AI:** Hỗ trợ đầy đủ nếu bạn đã có key.
 3. **Tài khoản `muse.ai` (hoặc Google Flow / PixVerse / Vidu)** đã đăng nhập sẵn trên trình duyệt mặc định (Chrome / Edge / Cốc Cốc) trên máy tính của bạn.

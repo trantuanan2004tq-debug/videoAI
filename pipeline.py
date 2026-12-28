@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import wave
 from dataclasses import dataclass
 from http.client import HTTPException
@@ -34,13 +35,46 @@ DEFAULT_VOICE_SPEED = 1.0
 VOICE_PITCHES = (-10, -5, 0, 5, 10, 15)
 DEFAULT_VOICE_PITCH = 0
 
-TTS_PROVIDERS = ('piper', 'edge', 'fpt', 'viettel')
+TTS_PROVIDERS = ('piper', 'edge', 'vieneu', 'fpt', 'viettel')
 TTS_PROVIDER_LABELS = {
-    'piper': 'Piper (Offline)',
-    'edge': 'Edge Neural',
+    'piper': 'Piper',
+    'edge': 'Edge',
+    'vieneu': 'Clone giọng',
     'fpt': 'FPT.AI',
-    'viettel': 'Viettel AI',
+    'viettel': 'Viettel',
 }
+VIENEU_MODES = (
+    ('v3turbo', 'Turbo 48k'),
+    ('v3nano', 'Nano Nhanh'),
+)
+DEFAULT_VIENEU_MODE = 'v3turbo'
+CUSTOM_VOICE_PREFIX = 'clone:'
+VIENEU_PRESET_PREFIX = 'preset:'
+VIENEU_PRESET_VOICES = (
+    ('preset:Hải Đăng', 'Hải Đăng · Nam Bắc (48kHz)'),
+    ('preset:Mai Anh', 'Mai Anh · Nữ Bắc (Tin tức)'),
+    ('preset:Trúc Ly', 'Trúc Ly · Nữ Bắc (Tự nhiên)'),
+    ('preset:Thùy Dung', 'Thùy Dung · Nữ Nam (48kHz)'),
+    ('preset:Quang Sơn', 'Quang Sơn · Nam Trung (48kHz)'),
+    ('preset:Ngọc Trân', 'Ngọc Trân · Nữ Trung (48kHz)'),
+    ('preset:Anh Khôi', 'Anh Khôi · Nam Bắc (Kể chuyện)'),
+    ('preset:Ngọc Huyền', 'Ngọc Huyền · Nữ Bắc (48kHz)'),
+    ('preset:Adam bựa', 'Adam bựa · Nam Bắc (Hoạt hình)'),
+    ('preset:Mỹ Duyên', 'Mỹ Duyên · Nữ (Đọc truyện)'),
+    ('preset:Đức Trí', 'Đức Trí · Nam (Đọc truyện)'),
+)
+VIENEU_NANO_FALLBACK_MAP = {
+    'Hải Đăng': 'Minh Quân',
+    'Thùy Dung': 'Ái Hân',
+    'Quang Sơn': 'Hữu Quân',
+    'Ngọc Trân': 'Xuân Tiên',
+    'Ngọc Huyền': 'Trúc Ly',
+    'Adam bựa': 'Adam',
+}
+AUDIO_IMPORT_EXTS = (
+    '.wav', '.mp3', '.m4a', '.aac', '.ogg', '.flac', '.opus', '.wma',
+    '.mp4', '.mkv', '.mov', '.webm',
+)
 EDGE_VOICES = (
     ('vi-VN-HoaiMyNeural', 'Hoài My · Nữ Việt'),
     ('vi-VN-NamMinhNeural', 'Nam Minh · Nam Việt'),
@@ -88,14 +122,419 @@ VIETTEL_VOICES = (
 )
 TTS_VOICES_BY_PROVIDER = {
     'edge': EDGE_VOICES,
+    'vieneu': VIENEU_PRESET_VOICES,
     'fpt': FPT_VOICES,
     'viettel': VIETTEL_VOICES,
 }
 TTS_PROVIDER_DEFAULTS = {
     'edge': {'voice': EDGE_VOICES[0][0], 'api_key': ''},
+    'vieneu': {'voice': VIENEU_PRESET_VOICES[0][0], 'api_key': ''},
     'fpt': {'voice': FPT_VOICES[0][0], 'api_key': ''},
     'viettel': {'voice': VIETTEL_VOICES[0][0], 'api_key': ''},
 }
+
+
+def normalize_vieneu_mode(mode: str | None) -> str:
+    cleaned = str(mode or '').strip().lower()
+    return 'v3nano' if cleaned == 'v3nano' else DEFAULT_VIENEU_MODE
+
+
+def custom_voices_dir() -> Path:
+    return DATA / 'custom_voices'
+
+
+def _custom_voices_index() -> Path:
+    return custom_voices_dir() / 'profiles.json'
+
+
+def list_custom_voices() -> list[dict]:
+    """Return enrolled custom voice cloning profiles whose cleaned WAV files exist on disk."""
+    index = _custom_voices_index()
+    if not index.is_file():
+        return []
+    try:
+        raw = json.loads(index.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    items = raw.get('profiles') if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return []
+    base = custom_voices_dir()
+    out: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get('id') or '').strip()
+        name = str(item.get('name') or '').strip()
+        fname = str(item.get('file') or '').strip()
+        if not pid or not name or not fname:
+            continue
+        wav_path = base / Path(fname).name
+        try:
+            if not wav_path.is_file() or wav_path.stat().st_size == 0:
+                continue
+        except OSError:
+            continue
+        try:
+            dur = max(0.0, float(item.get('duration') or 0.0))
+        except (TypeError, ValueError):
+            dur = 0.0
+        out.append({
+            'id': pid,
+            'name': name,
+            'file': wav_path.name,
+            'wav_path': str(wav_path),
+            'duration': round(dur, 2),
+            'denoise': bool(item.get('denoise', True)),
+        })
+    return out
+
+
+def _save_custom_voices(profiles: list[dict]) -> None:
+    folder = custom_voices_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    serializable = [
+        {
+            'id': p['id'],
+            'name': p['name'],
+            'file': Path(p['file']).name,
+            'duration': round(float(p.get('duration') or 0.0), 2),
+            'denoise': bool(p.get('denoise', True)),
+        }
+        for p in profiles
+    ]
+    index = _custom_voices_index()
+    staged = index.with_suffix('.tmp')
+    staged.write_text(json.dumps({'version': 1, 'profiles': serializable}, ensure_ascii=False, indent=2), encoding='utf-8')
+    staged.replace(index)
+
+
+def get_vieneu_voice_choices() -> list[tuple[str, str]]:
+    """Return all selectable VieNeu voices: enrolled cloned voices first, then built-in presets."""
+    cloned = [
+        (f'{CUSTOM_VOICE_PREFIX}{p["id"]}', f'🎙 {p["name"]} ({p["duration"]:.1f}s)')
+        for p in list_custom_voices()
+    ]
+    return cloned + list(VIENEU_PRESET_VOICES)
+
+
+def resolve_custom_voice(voice_id: str) -> dict:
+    """Resolve a 'clone:<id>' voice identifier into its profile dict with verified WAV path."""
+    cleaned = str(voice_id or '').strip()
+    if not cleaned.startswith(CUSTOM_VOICE_PREFIX):
+        raise ValueError(f'Mã giọng mẫu không hợp lệ: {cleaned}')
+    pid = cleaned[len(CUSTOM_VOICE_PREFIX):].strip()
+    for p in list_custom_voices():
+        if p['id'] == pid:
+            return p
+    raise RuntimeError('Không tìm thấy tệp thu âm của giọng mẫu đã chọn (có thể đã bị xóa). Hãy nạp lại giọng mẫu.')
+
+
+def enroll_custom_voice(
+    name: str,
+    source_path: Path | str,
+    *,
+    max_seconds: float = 12.0,
+    denoise: bool = True,
+) -> dict:
+    """Convert any audio/video recording into a clean 44.1 kHz mono WAV profile for offline VieNeu cloning."""
+    clean_name = re.sub(r'\s+', ' ', str(name or '')).strip()[:60]
+    if not clean_name:
+        raise ValueError('Hãy nhập tên cho hồ sơ giọng nói (ví dụ: Giọng của tôi).')
+    src = Path(source_path)
+    if not src.is_file() or src.stat().st_size == 0:
+        raise ValueError(f'Tệp thu âm không tồn tại hoặc bị rỗng: {src.name}')
+
+    folder = custom_voices_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r'[^a-z0-9]+', '_', clean_name.lower()).strip('_')[:24] or 'voice'
+    pid = f'{slug}_{uuid.uuid4().hex[:8]}'
+    dest = folder / f'{pid}.wav'
+    ffmpeg = tool('ffmpeg')
+    no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    cap_sec = max(3.0, min(30.0, float(max_seconds)))
+
+    def _run_ff(af_expr: str) -> None:
+        cmd = [
+            ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+            '-i', str(src), '-vn', '-af', af_expr,
+            '-t', f'{cap_sec:.2f}', '-ac', '1', '-ar', '44100', '-c:a', 'pcm_s16le', str(dest),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, creationflags=no_win)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or '').strip()[-300:]
+            raise RuntimeError(f'FFmpeg không đọc được tệp thu âm "{src.name}": {detail or "lỗi định dạng"}')
+
+    try:
+        # First trim leading silence gently; fall back to raw highpass if recording is quiet.
+        _run_ff('highpass=f=70,silenceremove=start_periods=1:start_duration=0.1:start_threshold=-42dB')
+        dur = _wav_duration(dest) or 0.0
+        if dur < 1.5:
+            _run_ff('highpass=f=70')
+            dur = _wav_duration(dest) or 0.0
+        if dur < 1.5:
+            dest.unlink(missing_ok=True)
+            raise ValueError(
+                f'Đoạn thu âm quá ngắn ({dur:.1f} giây). '
+                'Hãy chọn hoặc thu đoạn giọng nói rõ dài từ 3 đến 10 giây.'
+            )
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+
+    profiles = list_custom_voices()
+    profile = {
+        'id': pid,
+        'name': clean_name,
+        'file': dest.name,
+        'wav_path': str(dest),
+        'duration': round(dur, 2),
+        'denoise': bool(denoise),
+    }
+    profiles.insert(0, profile)
+    _save_custom_voices(profiles)
+    return profile
+
+
+def delete_custom_voice(profile_id: str) -> bool:
+    """Delete an enrolled custom voice profile and its stored WAV file."""
+    cleaned = str(profile_id or '').strip()
+    if cleaned.startswith(CUSTOM_VOICE_PREFIX):
+        cleaned = cleaned[len(CUSTOM_VOICE_PREFIX):].strip()
+    profiles = list_custom_voices()
+    kept = []
+    removed = None
+    for p in profiles:
+        if p['id'] == cleaned:
+            removed = p
+        else:
+            kept.append(p)
+    if removed is None:
+        return False
+    _save_custom_voices(kept)
+    try:
+        Path(removed['wav_path']).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+class WindowsMicRecorder:
+    """Zero-dependency Windows microphone recorder using built-in winmm.dll MCI waveaudio."""
+
+    def __init__(self, alias: str = 'dora_mic_rec'):
+        self.alias = alias
+        self._active = False
+
+    def _mci(self, command: str) -> None:
+        if sys.platform != 'win32':
+            raise RuntimeError('Thu âm trực tiếp từ micro chỉ hỗ trợ trên Windows. Hãy bấm "📂 Nạp thu âm" để chọn file.')
+        import ctypes
+        winmm = ctypes.windll.winmm
+        err = winmm.mciSendStringW(command, None, 0, None)
+        if err:
+            buf = ctypes.create_unicode_buffer(256)
+            winmm.mciGetErrorStringW(err, buf, len(buf))
+            detail = buf.value.strip() or f'MCI error {err}'
+            raise RuntimeError(f'Không mở được micro Windows ({detail}). Kiểm tra micro hoặc quyền truy cập Micro trong Windows Settings.')
+
+    def start(self) -> None:
+        self.abort()
+        self._mci(f'open new Type waveaudio Alias {self.alias}')
+        try:
+            self._mci(
+                f'set {self.alias} time format ms bitspersample 16 channels 1 '
+                'samplespersec 44100 bytespersec 88200 alignment 2'
+            )
+            self._mci(f'record {self.alias}')
+            self._active = True
+        except Exception:
+            self.abort()
+            raise
+
+    def stop_and_save(self, dest_wav: Path) -> Path:
+        if not self._active:
+            raise RuntimeError('Chưa bắt đầu thu âm.')
+        dest = Path(dest_wav).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._mci(f'stop {self.alias}')
+            self._mci(f'save {self.alias} "{dest}"')
+        finally:
+            self.abort()
+        if not dest.is_file() or dest.stat().st_size < 1000:
+            raise RuntimeError('Không ghi được âm thanh từ micro. Hãy kiểm tra lại micro và thử nói gần hơn.')
+        return dest
+
+    def abort(self) -> None:
+        self._active = False
+        if sys.platform != 'win32':
+            return
+        try:
+            import ctypes
+            ctypes.windll.winmm.mciSendStringW(f'close {self.alias}', None, 0, None)
+        except Exception:
+            pass
+
+
+def _write_float_pcm_wav(samples, sample_rate: int, path: Path) -> int:
+    """Write float32 [-1, 1] mono audio array to 16-bit PCM WAV and return frame count."""
+    try:
+        import numpy as np
+    except ImportError:
+        from array import array
+        vals = list(samples)
+        if not vals:
+            return _write_empty_wav(path, int(sample_rate or RATE))
+        pcm = array('h', (int(max(-1.0, min(1.0, float(v))) * 32767.0) for v in vals))
+        if sys.byteorder != 'little':
+            pcm.byteswap()
+        raw_bytes, count = pcm.tobytes(), len(vals)
+    else:
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return _write_empty_wav(path, int(sample_rate or RATE))
+        pcm_np = (np.clip(arr, -1.0, 1.0) * 32767.0).astype('<i2')
+        raw_bytes, count = pcm_np.tobytes(), int(arr.size)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(raw_bytes)
+    return count
+
+
+def load_vieneu_voice(
+    voice_id: str,
+    mode: str = DEFAULT_VIENEU_MODE,
+    stage: Callable[[str], None] | None = None,
+) -> dict:
+    """Load offline VieNeu-TTS ONNX CPU engine and enroll cloned reference ONCE per session."""
+    model_environment()
+    try:
+        from vieneu import Vieneu
+    except ImportError as exc:
+        raise RuntimeError(
+            'Chưa cài đặt thư viện VieNeu-TTS trong môi trường hiện tại. '
+            'Hãy cài bản DoRa Studio v2.4.0 trở lên (hoặc chạy: pip install --no-deps vieneu).'
+        ) from exc
+
+    norm_mode = normalize_vieneu_mode(mode)
+    mode_label = 'v3 Nano' if norm_mode == 'v3nano' else 'v3 Turbo 48kHz'
+    if stage:
+        stage(f'VieNeu ({mode_label}) · Tải & nạp mô hình offline (lần đầu ~400–600 MB)…')
+
+    threads = _whisper_cpu_threads()
+    if norm_mode == 'v3nano':
+        tts = Vieneu(mode='v3nano', threads=threads)
+    else:
+        # Always use torch-free ONNX fp32 on CPU to avoid int8 VNNI distortion on older CPUs.
+        tts = Vieneu(mode='v3turbo', backend='onnx', precision='fp32', threads=threads)
+
+    cleaned = str(voice_id or '').strip()
+    if cleaned.startswith(CUSTOM_VOICE_PREFIX):
+        try:
+            profile = resolve_custom_voice(cleaned)
+            if stage:
+                stage(f'VieNeu · Phân tích & nhân bản giọng "{profile["name"]}"…')
+            spk, ref_codes = tts.encode_reference(
+                str(profile['wav_path']),
+                denoise=bool(profile.get('denoise', True)),
+            )
+        except Exception:
+            try:
+                tts.close()
+            except Exception:
+                pass
+            raise
+        return {
+            'tts': tts,
+            'mode': norm_mode,
+            'voice': {'speaker_emb': spk, 'codes': ref_codes, 'style': ref_codes},
+            'label': profile['name'],
+            'is_clone': True,
+        }
+
+    preset_name = cleaned[len(VIENEU_PRESET_PREFIX):].strip() if cleaned.startswith(VIENEU_PRESET_PREFIX) else cleaned
+    if norm_mode == 'v3nano':
+        preset_name = VIENEU_NANO_FALLBACK_MAP.get(preset_name, preset_name)
+    avail = [vid for _, vid in (tts.list_preset_voices() or [])]
+    if preset_name not in avail:
+        if avail:
+            preset_name = avail[0]
+        else:
+            preset_name = 'Minh Quân' if norm_mode == 'v3nano' else 'Hải Đăng'
+    if stage:
+        stage(f'VieNeu ({mode_label}) · Sẵn sàng giọng {preset_name}')
+    return {
+        'tts': tts,
+        'mode': norm_mode,
+        'voice': preset_name,
+        'label': preset_name,
+        'is_clone': False,
+    }
+
+
+def close_vieneu_voice(handle: dict | None) -> None:
+    if isinstance(handle, dict):
+        tts = handle.get('tts')
+        if tts is not None and hasattr(tts, 'close'):
+            try:
+                tts.close()
+            except Exception:
+                pass
+
+
+def synthesize_vieneu_voice(
+    handle: dict,
+    text: str,
+    path: Path,
+    *,
+    speed: float = DEFAULT_VOICE_SPEED,
+) -> int:
+    """Synthesize Vietnamese speech with a loaded VieNeu-TTS handle to 16-bit mono WAV."""
+    cleaned = _sanitize_online_tts_text(text)
+    if not _has_spoken_text(cleaned):
+        return _write_empty_wav(path, RATE)
+
+    tts = handle['tts']
+    mode = handle.get('mode', DEFAULT_VIENEU_MODE)
+    voice_arg = handle['voice']
+    rate = normalize_voice_speed(speed)
+
+    if mode == 'v3nano':
+        wav = tts.infer(cleaned, voice=voice_arg, speed=rate, apply_watermark=False)
+    else:
+        wav = tts.infer(cleaned, voice=voice_arg, apply_watermark=False)
+
+    sr = int(getattr(tts, 'sample_rate', 48000 if mode == 'v3turbo' else 24000))
+    if wav is None or len(wav) == 0:
+        return _write_empty_wav(path, RATE)
+
+    # Apply requested playback speed via FFmpeg atempo for v3turbo (which ignores speed kwarg).
+    if mode != 'v3nano' and abs(rate - 1.0) > 0.01:
+        raw_tmp = path.with_suffix('.vieneu_raw.wav')
+        try:
+            _write_float_pcm_wav(wav, sr, raw_tmp)
+            ffmpeg = tool('ffmpeg')
+            no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            res = subprocess.run(
+                [
+                    ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                    '-i', str(raw_tmp), '-af', atempo_filters(rate),
+                    '-ar', str(RATE), '-ac', '1', '-c:a', 'pcm_s16le', str(path),
+                ],
+                capture_output=True, text=True, timeout=60, creationflags=no_win,
+            )
+            if res.returncode != 0 or not path.is_file():
+                raise RuntimeError(f'FFmpeg không chỉnh được tốc độ giọng VieNeu: {(res.stderr or "")[-250:]}')
+            with wave.open(str(path), 'rb') as wf:
+                return wf.getnframes()
+        finally:
+            raw_tmp.unlink(missing_ok=True)
+
+    return _write_float_pcm_wav(wav, sr, path)
 
 
 @dataclass(frozen=True)
@@ -138,6 +577,17 @@ def select_voice(key: str, speaker_id: int) -> Voice:
 
 
 def select_online_voice(provider: str, voice_id: str) -> tuple[str, str]:
+    if provider == 'vieneu':
+        choices = get_vieneu_voice_choices()
+        cleaned = (voice_id or '').strip()
+        if not cleaned:
+            return choices[0]
+        match = next((pair for pair in choices if pair[0] == cleaned), None)
+        if match is not None:
+            return match
+        if cleaned.startswith(CUSTOM_VOICE_PREFIX):
+            raise ValueError('Giọng mẫu đã chọn không còn tồn tại. Hãy nạp lại giọng mẫu hoặc chọn giọng khác.')
+        raise ValueError(f'Giọng "{cleaned}" không có trong danh sách VieNeu.')
     voices = TTS_VOICES_BY_PROVIDER.get(provider)
     if not voices:
         raise ValueError(f'Bộ tạo giọng đọc trực tuyến không hợp lệ: {provider}')
@@ -675,6 +1125,7 @@ def preview_voice(
     tts_voice: str = '',
     tts_pitch: int = DEFAULT_VOICE_PITCH,
     tts_api_key: str = '',
+    vieneu_mode: str = DEFAULT_VIENEU_MODE,
     stop: Event | None = None,
 ):
     rate = normalize_voice_speed(speed)
@@ -685,6 +1136,16 @@ def preview_voice(
         if not synthesize_voice(voice, speaker_id, PREVIEW_TEXT, sample, speed=rate):
             raise RuntimeError('Piper không tạo được âm thanh nghe thử.')
         stage('Piper · Đang phát mẫu')
+    elif tts_provider == 'vieneu':
+        voice_code, voice_label = select_online_voice('vieneu', tts_voice)
+        handle = load_vieneu_voice(voice_code, mode=vieneu_mode, stage=stage)
+        try:
+            stage(f'VieNeu · Tạo câu nghe thử ({voice_label})')
+            if not synthesize_vieneu_voice(handle, PREVIEW_TEXT, sample, speed=rate):
+                raise RuntimeError('VieNeu-TTS không tạo được âm thanh nghe thử.')
+        finally:
+            close_vieneu_voice(handle)
+        stage('VieNeu · Đang phát mẫu')
     else:
         label = TTS_PROVIDER_LABELS.get(tts_provider, tts_provider)
         _, voice_label = select_online_voice(tts_provider, tts_voice)
@@ -795,6 +1256,7 @@ def default_settings() -> dict:
         'voice_speed': DEFAULT_VOICE_SPEED,
         'tts_provider': 'piper',
         'tts_pitch': DEFAULT_VOICE_PITCH,
+        'vieneu_mode': DEFAULT_VIENEU_MODE,
         'tts_providers': {k: dict(v) for k, v in TTS_PROVIDER_DEFAULTS.items()},
         'keep': True,
         'music_mode': 'demucs',
@@ -850,6 +1312,8 @@ def load_settings() -> dict:
             cfg['tts_pitch'] = normalize_voice_pitch(raw.get('tts_pitch'))
     except ValueError:
         pass
+    if isinstance(raw.get('vieneu_mode'), str):
+        cfg['vieneu_mode'] = normalize_vieneu_mode(raw.get('vieneu_mode'))
     saved_tts_providers = raw.get('tts_providers')
     if isinstance(saved_tts_providers, dict):
         for name, defaults in TTS_PROVIDER_DEFAULTS.items():
@@ -1087,6 +1551,7 @@ class Config:
     tts_voice: str = ''
     tts_pitch: int = DEFAULT_VOICE_PITCH
     tts_api_key: str = ''
+    vieneu_mode: str = DEFAULT_VIENEU_MODE
 
     def __post_init__(self):
         select_voice(self.voice, self.speaker_id)
@@ -1094,6 +1559,7 @@ class Config:
         if self.tts_provider not in TTS_PROVIDERS:
             raise ValueError(f'Bộ tạo giọng đọc không hợp lệ: {self.tts_provider}')
         self.tts_pitch = normalize_voice_pitch(self.tts_pitch)
+        self.vieneu_mode = normalize_vieneu_mode(self.vieneu_mode)
         if self.tts_provider != 'piper':
             self.tts_voice = select_online_voice(self.tts_provider, self.tts_voice)[0]
         if self.music_mode not in MUSIC_MODES:
@@ -3240,6 +3706,9 @@ class Pipeline:
     def voice_model(self):
         if self.cfg.tts_provider == 'piper':
             return load_voice(self.cfg.voice, self.cfg.speaker_id, self.stage)
+        if self.cfg.tts_provider == 'vieneu':
+            voice_code, _ = select_online_voice('vieneu', self.cfg.tts_voice)
+            return load_vieneu_voice(voice_code, mode=self.cfg.vieneu_mode, stage=self.stage)
         label = TTS_PROVIDER_LABELS.get(self.cfg.tts_provider, self.cfg.tts_provider)
         voice_code, voice_label = select_online_voice(self.cfg.tts_provider, self.cfg.tts_voice)
         if self.cfg.tts_provider in ('fpt', 'viettel') and not (self.cfg.tts_api_key or '').strip():
@@ -3253,6 +3722,9 @@ class Pipeline:
         self.check()
         if self.cfg.tts_provider == 'piper':
             synthesize_voice(voice, self.cfg.speaker_id, text, path, speed=self.cfg.voice_speed)
+            return
+        if self.cfg.tts_provider == 'vieneu':
+            synthesize_vieneu_voice(voice, text, path, speed=self.cfg.voice_speed)
             return
         if self.cfg.tts_provider == 'edge':
             state = voice if isinstance(voice, dict) else {'provider': 'edge', 'voice': self.cfg.tts_voice, 'dead_voices': set(), 'piper': None}
@@ -3339,77 +3811,81 @@ class Pipeline:
 
     def dub(self, rows: list[Segment], duration: float, outpath: Path):
         voice = self.voice_model()
-        engine_label = 'Piper' if self.cfg.tts_provider == 'piper' else TTS_PROVIDER_LABELS.get(self.cfg.tts_provider, self.cfg.tts_provider)
-        self.stage(f'{engine_label} · Lồng tiếng và căn thời gian')
-        total = round(duration * RATE)
-        gap_pad = round(0.04 * RATE)
-        cursor = 0
-        online_calls = 0
-        with wave.open(str(outpath), 'wb') as out:
-            out.setnchannels(1); out.setsampwidth(2); out.setframerate(RATE)
-            for i, s in enumerate(rows, 1):
-                self.check()
-                start = max(cursor, round(s.start * RATE))
-                natural_end = min(total, round(s.end * RATE))
-                next_start = round(rows[i].start * RATE) if i < len(rows) else total
-                max_end = max(natural_end, min(total, next_start - gap_pad if i < len(rows) else total))
-                if max_end <= start:
-                    continue
-                if not s.vi.strip():
-                    if natural_end > cursor:
-                        silence(out, natural_end - cursor)
-                        cursor = natural_end
+        try:
+            engine_label = 'Piper' if self.cfg.tts_provider == 'piper' else TTS_PROVIDER_LABELS.get(self.cfg.tts_provider, self.cfg.tts_provider)
+            self.stage(f'{engine_label} · Lồng tiếng và căn thời gian')
+            total = round(duration * RATE)
+            gap_pad = round(0.04 * RATE)
+            cursor = 0
+            online_calls = 0
+            with wave.open(str(outpath), 'wb') as out:
+                out.setnchannels(1); out.setsampwidth(2); out.setframerate(RATE)
+                for i, s in enumerate(rows, 1):
+                    self.check()
+                    start = max(cursor, round(s.start * RATE))
+                    natural_end = min(total, round(s.end * RATE))
+                    next_start = round(rows[i].start * RATE) if i < len(rows) else total
+                    max_end = max(natural_end, min(total, next_start - gap_pad if i < len(rows) else total))
+                    if max_end <= start:
+                        continue
+                    if not s.vi.strip():
+                        if natural_end > cursor:
+                            silence(out, natural_end - cursor)
+                            cursor = natural_end
+                        self.progress(65 + 23 * i / len(rows))
+                        continue
+                    edge_still_online = (
+                        self.cfg.tts_provider == 'edge'
+                        and not (isinstance(voice, dict) and voice.get('piper') is not None)
+                    )
+                    if edge_still_online and online_calls > 0:
+                        if self.stop.wait(0.35):
+                            raise Cancelled('Đã yêu cầu dừng.')
+                    online_calls += 1
+                    mp3, pcm = self.work / 'tts_source.wav', self.work / 'tts.wav'
+                    self.synthesize(voice, s.vi, mp3)
+                    self.check()
+                    actual = _wav_duration(mp3)
+                    if actual is None:
+                        try:
+                            data = self.probe(mp3)
+                            actual = float((data.get('format') or {}).get('duration', 0))
+                        except (RuntimeError, ValueError, TypeError):
+                            actual = 0.0
+                    if not math.isfinite(actual) or actual <= 0:
+                        self.log(f'Cảnh báo đoạn {i}: không tạo được giọng đọc (có thể chỉ có dấu câu), giữ im lặng đoạn này.')
+                        if natural_end > cursor:
+                            silence(out, natural_end - cursor)
+                            cursor = natural_end
+                        self.progress(65 + 23 * i / len(rows))
+                        continue
+                    natural_slot = max(0.0, (natural_end - start) / RATE)
+                    if actual <= natural_slot and natural_end > start:
+                        end = natural_end
+                    else:
+                        end = max(natural_end, min(max_end, start + math.ceil(actual * RATE)))
+                    slot = (end - start) / RATE
+                    factor = max(1.0, actual / slot * 1.03) if actual > slot else 1.0
+                    if factor > 1.6:
+                        self.log(f'Cảnh báo đoạn {i}: lời Việt dài, cần tăng tốc {factor:.2f}x; nên kiểm tra lại.')
+                    needed_frames = end - start
+                    frames = _read_pcm_at_rate(mp3, RATE, needed_frames) if factor == 1.0 else None
+                    if frames is None:
+                        af = f'{atempo_filters(factor)},apad' if factor > 1.0 else 'apad'
+                        self.ff('-i', mp3, '-af', af, '-t', f'{slot:.8f}', '-ar', RATE, '-ac', '1', '-c:a', 'pcm_s16le', pcm)
+                        with wave.open(str(pcm), 'rb') as part:
+                            frames = part.readframes(needed_frames)
+                    silence(out, start - cursor)
+                    out.writeframesraw(frames)
+                    silence(out, needed_frames - len(frames) // 2)
+                    cursor = end
                     self.progress(65 + 23 * i / len(rows))
-                    continue
-                edge_still_online = (
-                    self.cfg.tts_provider == 'edge'
-                    and not (isinstance(voice, dict) and voice.get('piper') is not None)
-                )
-                if edge_still_online and online_calls > 0:
-                    if self.stop.wait(0.35):
-                        raise Cancelled('Đã yêu cầu dừng.')
-                online_calls += 1
-                mp3, pcm = self.work / 'tts_source.wav', self.work / 'tts.wav'
-                self.synthesize(voice, s.vi, mp3)
-                self.check()
-                actual = _wav_duration(mp3)
-                if actual is None:
-                    try:
-                        data = self.probe(mp3)
-                        actual = float((data.get('format') or {}).get('duration', 0))
-                    except (RuntimeError, ValueError, TypeError):
-                        actual = 0.0
-                if not math.isfinite(actual) or actual <= 0:
-                    self.log(f'Cảnh báo đoạn {i}: không tạo được giọng đọc (có thể chỉ có dấu câu), giữ im lặng đoạn này.')
-                    if natural_end > cursor:
-                        silence(out, natural_end - cursor)
-                        cursor = natural_end
-                    self.progress(65 + 23 * i / len(rows))
-                    continue
-                natural_slot = max(0.0, (natural_end - start) / RATE)
-                if actual <= natural_slot and natural_end > start:
-                    end = natural_end
-                else:
-                    end = max(natural_end, min(max_end, start + math.ceil(actual * RATE)))
-                slot = (end - start) / RATE
-                factor = max(1.0, actual / slot * 1.03) if actual > slot else 1.0
-                if factor > 1.6:
-                    self.log(f'Cảnh báo đoạn {i}: lời Việt dài, cần tăng tốc {factor:.2f}x; nên kiểm tra lại.')
-                needed_frames = end - start
-                frames = _read_pcm_at_rate(mp3, RATE, needed_frames) if factor == 1.0 else None
-                if frames is None:
-                    af = f'{atempo_filters(factor)},apad' if factor > 1.0 else 'apad'
-                    self.ff('-i', mp3, '-af', af, '-t', f'{slot:.8f}', '-ar', RATE, '-ac', '1', '-c:a', 'pcm_s16le', pcm)
-                    with wave.open(str(pcm), 'rb') as part:
-                        frames = part.readframes(needed_frames)
-                silence(out, start - cursor)
-                out.writeframesraw(frames)
-                silence(out, needed_frames - len(frames) // 2)
-                cursor = end
-                self.progress(65 + 23 * i / len(rows))
-                if i == len(rows) or i % 5 == 0:
-                    self.log(f'Lồng tiếng {i}/{len(rows)} đoạn.')
-            silence(out, total - cursor)
+                    if i == len(rows) or i % 5 == 0:
+                        self.log(f'Lồng tiếng {i}/{len(rows)} đoạn.')
+                silence(out, total - cursor)
+        finally:
+            if self.cfg.tts_provider == 'vieneu':
+                close_vieneu_voice(voice)
 
     def _render_mp4(self, filename: str, *args, cwd=None):
         staged = self.work / filename

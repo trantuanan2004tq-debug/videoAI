@@ -635,6 +635,37 @@ class MuseBridgeAndEdgeCaseTests(unittest.TestCase):
                 self.assertTrue(any('Piper Offline' in m for m in logs))
                 load_m.assert_called_once()
 
+    def test_synthesize_narration_wav_caches_vieneu_across_scenes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_handle = {'tts': Mock(), 'mode': 'v3turbo', 'voice': {'speaker_emb': [0.1], 'codes': [1]}, 'label': 'MyVoice', 'is_clone': True}
+            def fake_synth(handle, text, wav_path, speed=1.0):
+                self.assertIs(handle, fake_handle)
+                with wave.open(str(wav_path), 'wb') as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(24000)
+                    wf.writeframes(b'\x00\x00' * 24000)
+                return 24000
+
+            v_cache = {}
+            with patch('t2v.load_vieneu_voice', return_value=fake_handle) as load_v, \
+                    patch('t2v.synthesize_vieneu_voice', side_effect=fake_synth):
+                d1 = t2v._synthesize_narration_wav(
+                    'Cảnh một', root / 'v1.wav',
+                    tts_opts={'tts_provider': 'vieneu', 'tts_voice': 'clone:abc', 'vieneu_mode': 'v3turbo', 'voice_speed': 1.0},
+                    stop=Event(), log=None, piper_cache={}, edge_state={}, vieneu_cache=v_cache,
+                )
+                d2 = t2v._synthesize_narration_wav(
+                    'Cảnh hai', root / 'v2.wav',
+                    tts_opts={'tts_provider': 'vieneu', 'tts_voice': 'clone:abc', 'vieneu_mode': 'v3turbo', 'voice_speed': 1.0},
+                    stop=Event(), log=None, piper_cache={}, edge_state={}, vieneu_cache=v_cache,
+                )
+            self.assertAlmostEqual(d1, 1.0, places=2)
+            self.assertAlmostEqual(d2, 1.0, places=2)
+            # Cloned voice model & speaker embedding loaded ONCE across all scenes!
+            load_v.assert_called_once_with('clone:abc', mode='v3turbo', stage=unittest.mock.ANY)
+
     def test_burn_subtitles_and_orig_audio_vol_persistence_and_clamping(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, 'DATA', Path(tmp)):
             t2v.save_t2v_settings({

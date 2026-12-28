@@ -33,7 +33,9 @@ Write-Host '[2/5] Installing CPU AI libraries'
 Run $Runtime @('-m','pip','install','torch==2.6.0','torchaudio==2.6.0','--index-url','https://download.pytorch.org/whl/cpu')
 Run $Runtime @('-m','pip','install','-r',"$Root\requirements.txt")
 Run $Runtime @('-m','pip','check')
-Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,demucs,yt_dlp,edge_tts; print(torch.__version__)')
+# Install vieneu SDK without optional Gradio/Librosa web-UI bloat (~620 MB saved); all ONNX CPU cloning deps are in requirements.txt.
+Run $Runtime @('-m','pip','install','--no-deps','vieneu>=3.9,<4')
+Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,demucs,yt_dlp,edge_tts,onnxruntime,sea_g2p,soxr,kaldi_native_fbank; from vieneu import Vieneu; print(torch.__version__, Vieneu)')
 # Record resolved dependencies for debugging/attribution.
 & $Runtime -m pip freeze | Set-Content -Encoding UTF8 "$Stage\dependencies.lock.txt"
 if ($LASTEXITCODE -ne 0) { throw 'pip freeze failed' }

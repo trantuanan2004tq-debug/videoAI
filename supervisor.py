@@ -54,6 +54,7 @@ def _worker():
                     tts_voice=config.tts_voice,
                     tts_pitch=config.tts_pitch,
                     tts_api_key=config.tts_api_key,
+                    vieneu_mode=config.vieneu_mode,
                 )
             else:
                 pipe = Pipeline(config, lambda s: send('log', s), lambda p: send('progress', p),

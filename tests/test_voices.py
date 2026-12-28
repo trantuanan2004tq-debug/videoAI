@@ -1,5 +1,6 @@
 import hashlib
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -648,6 +649,77 @@ class VoiceWindowTests(unittest.TestCase):
             for g in guides:
                 g.destroy()
 
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'Needs system ffmpeg')
+    def test_clone_voice_ui_import_mode_persistence_delete_and_small_window_fit(self):
+        import subprocess
+        ffmpeg = shutil.which('ffmpeg')
+        ui = self.ui
+        ui.deiconify()
+        ui.geometry('960x700+0+0')
+        ui._select_tts_provider('vieneu')
+        ui.update()
+        try:
+            win_right = ui.winfo_rootx() + ui.winfo_width()
+            for pill in ui._tts_pills.values():
+                self.assertGreater(pill.winfo_width(), 20)
+                self.assertLessEqual(pill.winfo_rootx() + pill.winfo_width(), win_right + 2)
+            for btn in (ui._import_clone_btn, ui._rec_clone_btn, ui._del_clone_btn):
+                self.assertGreater(btn.winfo_width(), 20)
+                self.assertLessEqual(btn.winfo_rootx() + btn.winfo_width(), win_right + 2)
+            # Preset selected initially -> Delete button disabled
+            self.assertEqual(ui._del_clone_btn._state, 'disabled')
+        finally:
+            ui.withdraw()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample_wav = Path(tmp) / 'giong_mau.wav'
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                 '-f', 'lavfi', '-i', 'sine=frequency=320:duration=3.5',
+                 '-ac', '1', '-ar', '44100', '-c:a', 'pcm_s16le', str(sample_wav)],
+                check=True,
+            )
+            with patch('pipeline.tool', return_value=ffmpeg), \
+                    patch('app.messagebox.showerror', side_effect=lambda title, msg, **kw: self.fail(f'{title}: {msg}')):
+                ui._import_custom_voice(sample_wav, name='Giọng Anh An')
+            ui.update_idletasks()
+            opts = ui._voice_options()
+            self.assertEqual(opts['tts_provider'], 'vieneu')
+            self.assertTrue(opts['tts_voice'].startswith('clone:'))
+            self.assertEqual(opts['vieneu_mode'], 'v3turbo')
+            self.assertEqual(ui._del_clone_btn._state, 'normal')
+            saved_voice_id = opts['tts_voice']
+
+            # Switch mode to v3nano, persist across restart
+            ui.speaker_menu.current(1)
+            ui._speaker_or_pitch_changed()
+            self.assertEqual(ui._voice_options()['vieneu_mode'], 'v3nano')
+
+            ui.close()
+            self.ui = App()
+            self.ui.withdraw()
+            self.assertEqual(self.ui._active_tts_provider, 'vieneu')
+            reloaded = self.ui._voice_options()
+            self.assertEqual(reloaded['tts_voice'], saved_voice_id)
+            self.assertEqual(reloaded['vieneu_mode'], 'v3nano')
+            self.assertEqual(self.ui._del_clone_btn._state, 'normal')
+
+            # Mic recording modal opens & closes cleanly without leaking resources
+            self.ui._record_custom_voice_dialog()
+            self.ui.update_idletasks()
+            dialogs = [w for w in self.ui.winfo_children() if w.winfo_class() == 'Toplevel']
+            self.assertTrue(dialogs)
+            for dlg in dialogs:
+                dlg.destroy()
+
+            # Deleting selected cloned voice falls back cleanly to built-in preset
+            with patch('app.messagebox.askyesno', return_value=True):
+                self.ui._delete_selected_custom_voice()
+            self.ui.update_idletasks()
+            after_del = self.ui._voice_options()
+            self.assertTrue(after_del['tts_voice'].startswith('preset:'))
+            self.assertEqual(self.ui._del_clone_btn._state, 'disabled')
+
 
 class OnlineTtsTests(unittest.TestCase):
     @staticmethod
@@ -987,6 +1059,157 @@ class OnlineTtsTests(unittest.TestCase):
             # Edge should only have been attempted on segment 1; segment 2 goes straight to Piper.
             self.assertTrue(all(txt == 'Xin chào' for _, txt in edge_calls))
             self.assertTrue(any('Piper Offline' in msg for msg in logs))
+
+
+class VieNeuCloneTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'Needs system ffmpeg')
+    def test_enroll_custom_voice_real_ffmpeg_mp3_mp4_and_reject_short(self):
+        import subprocess
+        ffmpeg = shutil.which('ffmpeg')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, 'DATA', Path(tmp)):
+            root = Path(tmp)
+            # 1. Stereo MP3 with 0.4s leading silence + 3.5s speech tone
+            mp3 = root / 'phone_recording.mp3'
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                 '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=0.4',
+                 '-f', 'lavfi', '-i', 'sine=frequency=260:sample_rate=48000:duration=3.5',
+                 '-filter_complex', '[0:a][1:a]concat=n=2:v=0:a=1[a]',
+                 '-map', '[a]', '-c:a', 'libmp3lame', str(mp3)],
+                check=True,
+            )
+            # 2. MP4 video containing audio (user drops their own video clip!)
+            mp4 = root / 'self_intro.mp4'
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                 '-f', 'lavfi', '-i', 'color=c=black:s=160x120:d=3',
+                 '-f', 'lavfi', '-i', 'sine=frequency=340:duration=3',
+                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(mp4)],
+                check=True,
+            )
+            # 3. Too-short 0.6s WAV clip
+            short = root / 'too_short.wav'
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                 '-f', 'lavfi', '-i', 'sine=frequency=300:duration=0.6',
+                 '-ac', '1', '-ar', '44100', str(short)],
+                check=True,
+            )
+
+            with patch('pipeline.tool', return_value=ffmpeg):
+                p1 = pipeline.enroll_custom_voice('Giọng của tôi', mp3)
+                p2 = pipeline.enroll_custom_voice('Từ video', mp4)
+                with self.assertRaisesRegex(ValueError, 'quá ngắn'):
+                    pipeline.enroll_custom_voice('Ngắn quá', short)
+
+            # Verify cleaned 44.1 kHz mono WAV format & profile persistence
+            self.assertTrue(Path(p1['wav_path']).is_file())
+            self.assertGreaterEqual(p1['duration'], 2.5)
+            with wave.open(p1['wav_path'], 'rb') as wf:
+                self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate()), (1, 2, 44100))
+
+            self.assertTrue(Path(p2['wav_path']).is_file())
+            self.assertGreaterEqual(p2['duration'], 2.0)
+
+            choices = pipeline.get_vieneu_voice_choices()
+            self.assertEqual(choices[0][0], f"clone:{p2['id']}")
+            self.assertEqual(choices[1][0], f"clone:{p1['id']}")
+            self.assertEqual(len(pipeline.list_custom_voices()), 2)
+
+            # Delete removes both metadata and WAV file
+            self.assertTrue(pipeline.delete_custom_voice(f"clone:{p1['id']}"))
+            self.assertFalse(Path(p1['wav_path']).exists())
+            self.assertEqual(len(pipeline.list_custom_voices()), 1)
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'Needs system ffmpeg')
+    def test_load_synthesize_dub_and_preview_vieneu_clone_and_preset(self):
+        import subprocess
+        import sys
+        import types
+
+        ffmpeg = shutil.which('ffmpeg')
+        created_engines = []
+
+        class FakeVieneuEngine:
+            def __init__(self, mode='v3turbo', **kw):
+                self.mode = mode
+                self.kw = kw
+                self.sample_rate = 24000 if mode == 'v3nano' else 48000
+                self.encode_calls = []
+                self.infer_calls = []
+                self.closed = False
+                created_engines.append(self)
+
+            def list_preset_voices(self):
+                if self.mode == 'v3nano':
+                    return [('Minh Quân', 'Minh Quân'), ('Ái Hân', 'Ái Hân')]
+                return [('Hải Đăng', 'Hải Đăng'), ('Mai Anh', 'Mai Anh')]
+
+            def encode_reference(self, ref_audio, denoise=True):
+                self.encode_calls.append((ref_audio, denoise))
+                return [1.0] * 192, [[0.0] * 16] * 10
+
+            def infer(self, text, voice=None, speed=1.0, apply_watermark=True, **kw):
+                self.infer_calls.append((text, voice, speed, apply_watermark))
+                return [0.25] * self.sample_rate
+
+            def close(self):
+                self.closed = True
+
+        fake_mod = types.SimpleNamespace(Vieneu=lambda mode='v3turbo', **kw: FakeVieneuEngine(mode=mode, **kw))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, 'DATA', Path(tmp)), \
+                patch.dict(sys.modules, {'vieneu': fake_mod}):
+            root = Path(tmp)
+            ref_wav = root / 'ref.wav'
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                 '-f', 'lavfi', '-i', 'sine=frequency=280:duration=3.0',
+                 '-ac', '1', '-ar', '44100', str(ref_wav)],
+                check=True,
+            )
+            with patch('pipeline.tool', return_value=ffmpeg):
+                prof = pipeline.enroll_custom_voice('Giọng An', ref_wav)
+                voice_id = f"clone:{prof['id']}"
+
+                # 1. Pipeline.dub encodes reference ONCE across 2 segments and closes engine in finally
+                cfg = Config(
+                    'src', root,
+                    tts_provider='vieneu', tts_voice=voice_id, vieneu_mode='v3turbo', voice_speed=1.25,
+                )
+                pipe = pipeline.Pipeline(cfg, lambda *_: None, lambda *_: None, Event())
+                pipe.dest = root
+                pipe.work = root / '_work'
+                pipe.work.mkdir()
+                rows = [
+                    pipeline.Segment(0.0, 1.5, '你好', 'Xin chào mọi người'),
+                    pipeline.Segment(1.6, 3.0, '谢谢', 'Cảm ơn đã xem video'),
+                ]
+                out_wav = root / 'dub_cloned.wav'
+                pipe.dub(rows, 3.5, out_wav)
+                self.assertTrue(out_wav.is_file() and out_wav.stat().st_size > 1000)
+
+                eng = created_engines[0]
+                self.assertEqual(eng.mode, 'v3turbo')
+                self.assertEqual(eng.kw.get('backend'), 'onnx')
+                self.assertEqual(eng.kw.get('precision'), 'fp32')
+                self.assertEqual(len(eng.encode_calls), 1)
+                self.assertEqual(len(eng.infer_calls), 2)
+                self.assertTrue(all(isinstance(v, dict) and 'speaker_emb' in v and not wm for _, v, _, wm in eng.infer_calls))
+                self.assertTrue(eng.closed)
+
+                # 2. v3nano maps Turbo-only preset 'preset:Hải Đăng' -> 'Minh Quân' cleanly & passes speed natively
+                fake_winsound = types.SimpleNamespace(SND_FILENAME=1, SND_NODEFAULT=2, PlaySound=lambda *a: None)
+                with patch.dict(sys.modules, {'winsound': fake_winsound}):
+                    pipeline.preview_voice(
+                        pipeline.DEFAULT_VOICE, 0, root, lambda *_: None,
+                        speed=1.15, tts_provider='vieneu', tts_voice='preset:Hải Đăng', vieneu_mode='v3nano',
+                    )
+                nano_eng = created_engines[1]
+                self.assertEqual(nano_eng.mode, 'v3nano')
+                self.assertEqual(nano_eng.infer_calls[0][1], 'Minh Quân')
+                self.assertAlmostEqual(nano_eng.infer_calls[0][2], 1.15, places=2)
+                self.assertTrue(nano_eng.closed)
 
 
 if __name__ == '__main__':

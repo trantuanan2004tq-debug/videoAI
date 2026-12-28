@@ -39,10 +39,14 @@ from pipeline import (
     _whisper_model_dir,
     _ct2_model_path,
     extract_source,
+    close_vieneu_voice,
+    load_vieneu_voice,
     load_voice,
+    normalize_vieneu_mode,
     optional_tool,
     python_cli,
     synthesize_online_voice,
+    synthesize_vieneu_voice,
     synthesize_voice,
     tool,
     write_srt,
@@ -1408,6 +1412,16 @@ def _overlay_narration_on_clip(
         if prov == 'piper':
             voice_obj = load_voice(tts_opts.get('voice', ''), int(tts_opts.get('speaker_id', 0)), log or (lambda *_: None))
             frames = synthesize_voice(voice_obj, int(tts_opts.get('speaker_id', 0)), text, wav_path, speed=speed)
+        elif prov == 'vieneu':
+            handle = load_vieneu_voice(
+                tts_opts.get('tts_voice', ''),
+                mode=normalize_vieneu_mode(tts_opts.get('vieneu_mode')),
+                stage=log or (lambda *_: None),
+            )
+            try:
+                frames = synthesize_vieneu_voice(handle, text, wav_path, speed=speed)
+            finally:
+                close_vieneu_voice(handle)
         else:
             frames = synthesize_online_voice(
                 prov,
@@ -1745,8 +1759,9 @@ def _synthesize_narration_wav(
     log: Callable[[str], None] | None,
     piper_cache: dict,
     edge_state: dict,
+    vieneu_cache: dict | None = None,
 ) -> float:
-    """Synthesize Vietnamese narration WAV with Piper model caching and automatic Edge -> Piper failover."""
+    """Synthesize Vietnamese narration WAV with Piper/VieNeu caching and automatic Edge -> Piper failover."""
     cleaned = (text or '').strip()
     if not cleaned or not tts_opts:
         return 0.0
@@ -1764,6 +1779,22 @@ def _synthesize_narration_wav(
 
     if prov == 'piper':
         return _run_piper()
+
+    if prov == 'vieneu':
+        v_id = str(tts_opts.get('tts_voice') or '')
+        v_mode = normalize_vieneu_mode(tts_opts.get('vieneu_mode'))
+        cache_key = (v_id, v_mode)
+        if vieneu_cache is not None:
+            if cache_key not in vieneu_cache:
+                vieneu_cache[cache_key] = load_vieneu_voice(v_id, mode=v_mode, stage=log or (lambda *_: None))
+            frames = synthesize_vieneu_voice(vieneu_cache[cache_key], cleaned, wav_path, speed=speed)
+            return _wav_duration_seconds(wav_path) if frames and wav_path.is_file() else 0.0
+        handle = load_vieneu_voice(v_id, mode=v_mode, stage=log or (lambda *_: None))
+        try:
+            frames = synthesize_vieneu_voice(handle, cleaned, wav_path, speed=speed)
+            return _wav_duration_seconds(wav_path) if frames and wav_path.is_file() else 0.0
+        finally:
+            close_vieneu_voice(handle)
 
     try:
         frames = synthesize_online_voice(
@@ -1812,7 +1843,7 @@ def merge_storyboard_video(
 
     Never modifies original source video files.
     - Probes and validates every clip before encoding (clear scene-level error on corrupt downloads).
-    - Synthesizes Vietnamese TTS voiceover (with automatic Edge -> Piper failover).
+    - Synthesizes Vietnamese TTS voiceover (with automatic Edge -> Piper failover and cached VieNeu cloning).
     - Smartly fits clip duration (up to 1.18x gentle speech speedup, or tpad last-frame hold) so NO word is cut off.
     - Ducks original clip audio cleanly (preserving muse.ai/Flow ambience behind Vietnamese narration).
     - Burns crisp Vietnamese subtitles using relative ASCII paths (Windows libass-safe) and saves subtitle_vi.srt.
@@ -1856,175 +1887,181 @@ def merge_storyboard_video(
 
     piper_cache: dict = {}
     edge_state: dict = {}
+    vieneu_cache: dict = {}
     all_srt_rows: list[Segment] = []
     timeline_offset = 0.0
 
-    with tempfile.TemporaryDirectory(prefix='DoRa-post-') as tmp:
-        tmp_dir = Path(tmp)
-        norm_files: list[Path] = []
-        total = len(ready)
+    try:
+        with tempfile.TemporaryDirectory(prefix='DoRa-post-') as tmp:
+            tmp_dir = Path(tmp)
+            norm_files: list[Path] = []
+            total = len(ready)
 
-        for step_i, (scene_num, card, clip_path) in enumerate(ready, 1):
-            if ev.is_set():
-                raise Cancelled('Đã dừng theo yêu cầu.')
-            try:
-                meta = probe_video_clip(ffprobe, clip_path, env)
-            except Exception as exc:
-                raise RuntimeError(f'Cảnh #{scene_num}: {exc}') from exc
+            for step_i, (scene_num, card, clip_path) in enumerate(ready, 1):
+                if ev.is_set():
+                    raise Cancelled('Đã dừng theo yêu cầu.')
+                try:
+                    meta = probe_video_clip(ffprobe, clip_path, env)
+                except Exception as exc:
+                    raise RuntimeError(f'Cảnh #{scene_num}: {exc}') from exc
 
-            clip_dur = meta['duration']
-            has_audio = meta['has_audio']
-            narr_text = (card.narration or '').strip()
+                clip_dur = meta['duration']
+                has_audio = meta['has_audio']
+                narr_text = (card.narration or '').strip()
 
-            wav_path = tmp_dir / f'vo_{step_i:03d}.wav'
-            voice_dur = 0.0
-            if add_narration and narr_text and tts_opts:
-                if log:
-                    log(f'Cảnh #{scene_num}/{len(scenes)} · Tạo giọng đọc Việt…')
-                voice_dur = _synthesize_narration_wav(
-                    narr_text, wav_path,
-                    tts_opts=tts_opts, stop=ev, log=log,
-                    piper_cache=piper_cache, edge_state=edge_state,
-                )
-
-            # Smart Auto-Fit: keep video natural and NEVER chop off Vietnamese narration!
-            atempo = 1.0
-            pad_sec = 0.0
-            target_dur = clip_dur
-            if voice_dur > 0.05:
-                if voice_dur <= clip_dur:
-                    target_dur = clip_dur
-                elif clip_dur >= 1.0 and voice_dur <= clip_dur * 1.18:
-                    atempo = max(1.0, min(1.18, voice_dur / max(0.5, clip_dur - 0.08)))
-                    eff_voice = voice_dur / atempo
-                    if eff_voice > clip_dur:
-                        pad_sec = eff_voice - clip_dur + 0.15
-                        target_dur = clip_dur + pad_sec
-                    else:
-                        target_dur = clip_dur
-                else:
-                    atempo = 1.15
-                    eff_voice = voice_dur / atempo
-                    pad_sec = max(0.0, eff_voice - clip_dur + 0.35)
-                    target_dur = clip_dur + pad_sec
+                wav_path = tmp_dir / f'vo_{step_i:03d}.wav'
+                voice_dur = 0.0
+                if add_narration and narr_text and tts_opts:
                     if log:
-                        log(f'Cảnh #{scene_num}: lời đọc ({voice_dur:.1f}s) dài hơn clip ({clip_dur:.1f}s) → tự kéo êm khung cuối thêm {pad_sec:.1f}s để không bị cắt lời.')
+                        log(f'Cảnh #{scene_num}/{len(scenes)} · Tạo giọng đọc Việt…')
+                    voice_dur = _synthesize_narration_wav(
+                        narr_text, wav_path,
+                        tts_opts=tts_opts, stop=ev, log=log,
+                        piper_cache=piper_cache, edge_state=edge_state,
+                        vieneu_cache=vieneu_cache,
+                    )
 
-            # Video filter chain
-            vf_parts = [
-                f'scale={tw}:{th}:force_original_aspect_ratio=decrease:force_divisible_by=2',
-                f'pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2',
-                'setsar=1',
-                'fps=24',
-            ]
-            if pad_sec > 0.02:
-                vf_parts.append(f'tpad=stop_mode=clone:stop_duration={pad_sec:.3f}')
-
-            local_cues: list[Segment] = []
-            if narr_text:
-                sub_span = (voice_dur / atempo) if voice_dur > 0.05 else target_dur
-                sub_start = 0.08 if sub_span > 0.4 else 0.0
-                sub_end = max(sub_start + 0.2, min(target_dur - 0.05, sub_start + sub_span))
-                local_cues = _split_narration_for_subtitles(narr_text, sub_start, sub_end, max_chars=max_sub_chars)
-
-            if burn_subtitles and local_cues:
-                clip_srt_name = f'sub_{step_i:03d}.srt'
-                write_srt(tmp_dir / clip_srt_name, local_cues, 'vi')
-                vf_parts.append(f"subtitles={clip_srt_name}:force_style='{sub_style}'")
-
-            vf_parts.append('format=yuv420p')
-            vf_str = ','.join(vf_parts)
-            norm_path = tmp_dir / f'clip_{step_i:03d}.mp4'
-
-            def _build_scene_cmd(v_enc: list[str]) -> list[str]:
-                base = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', str(clip_path)]
-                vo_filter = f'atempo={atempo:.4f},' if atempo > 1.005 else ''
-                if voice_dur > 0.05 and wav_path.is_file():
-                    base.extend(['-i', str(wav_path)])
-                    if has_audio and orig_vol > 0.01:
-                        # Trim BOTH streams to finite target_dur before amix to prevent infinite apad hangs.
-                        fc = (
-                            f'[0:v]{vf_str}[v];'
-                            f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={orig_vol:.2f},'
-                            f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[bg];'
-                            f'[1:a]{vo_filter}aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0,'
-                            f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[vo];'
-                            f'[bg][vo]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[a]'
-                        )
+                # Smart Auto-Fit: keep video natural and NEVER chop off Vietnamese narration!
+                atempo = 1.0
+                pad_sec = 0.0
+                target_dur = clip_dur
+                if voice_dur > 0.05:
+                    if voice_dur <= clip_dur:
+                        target_dur = clip_dur
+                    elif clip_dur >= 1.0 and voice_dur <= clip_dur * 1.18:
+                        atempo = max(1.0, min(1.18, voice_dur / max(0.5, clip_dur - 0.08)))
+                        eff_voice = voice_dur / atempo
+                        if eff_voice > clip_dur:
+                            pad_sec = eff_voice - clip_dur + 0.15
+                            target_dur = clip_dur + pad_sec
+                        else:
+                            target_dur = clip_dur
                     else:
+                        atempo = 1.15
+                        eff_voice = voice_dur / atempo
+                        pad_sec = max(0.0, eff_voice - clip_dur + 0.35)
+                        target_dur = clip_dur + pad_sec
+                        if log:
+                            log(f'Cảnh #{scene_num}: lời đọc ({voice_dur:.1f}s) dài hơn clip ({clip_dur:.1f}s) → tự kéo êm khung cuối thêm {pad_sec:.1f}s để không bị cắt lời.')
+
+                # Video filter chain
+                vf_parts = [
+                    f'scale={tw}:{th}:force_original_aspect_ratio=decrease:force_divisible_by=2',
+                    f'pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2',
+                    'setsar=1',
+                    'fps=24',
+                ]
+                if pad_sec > 0.02:
+                    vf_parts.append(f'tpad=stop_mode=clone:stop_duration={pad_sec:.3f}')
+
+                local_cues: list[Segment] = []
+                if narr_text:
+                    sub_span = (voice_dur / atempo) if voice_dur > 0.05 else target_dur
+                    sub_start = 0.08 if sub_span > 0.4 else 0.0
+                    sub_end = max(sub_start + 0.2, min(target_dur - 0.05, sub_start + sub_span))
+                    local_cues = _split_narration_for_subtitles(narr_text, sub_start, sub_end, max_chars=max_sub_chars)
+
+                if burn_subtitles and local_cues:
+                    clip_srt_name = f'sub_{step_i:03d}.srt'
+                    write_srt(tmp_dir / clip_srt_name, local_cues, 'vi')
+                    vf_parts.append(f"subtitles={clip_srt_name}:force_style='{sub_style}'")
+
+                vf_parts.append('format=yuv420p')
+                vf_str = ','.join(vf_parts)
+                norm_path = tmp_dir / f'clip_{step_i:03d}.mp4'
+
+                def _build_scene_cmd(v_enc: list[str]) -> list[str]:
+                    base = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', str(clip_path)]
+                    vo_filter = f'atempo={atempo:.4f},' if atempo > 1.005 else ''
+                    if voice_dur > 0.05 and wav_path.is_file():
+                        base.extend(['-i', str(wav_path)])
+                        if has_audio and orig_vol > 0.01:
+                            # Trim BOTH streams to finite target_dur before amix to prevent infinite apad hangs.
+                            fc = (
+                                f'[0:v]{vf_str}[v];'
+                                f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={orig_vol:.2f},'
+                                f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[bg];'
+                                f'[1:a]{vo_filter}aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0,'
+                                f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[vo];'
+                                f'[bg][vo]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[a]'
+                            )
+                        else:
+                            fc = (
+                                f'[0:v]{vf_str}[v];'
+                                f'[1:a]{vo_filter}aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0,'
+                                f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[a]'
+                            )
+                        return [
+                            *base, '-filter_complex', fc, '-map', '[v]', '-map', '[a]',
+                            '-t', f'{target_dur:.3f}', *v_enc,
+                            '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
+                            '-movflags', '+faststart', str(norm_path),
+                        ]
+                    if has_audio and orig_vol > 0.01:
                         fc = (
                             f'[0:v]{vf_str}[v];'
-                            f'[1:a]{vo_filter}aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0,'
+                            f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,'
                             f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[a]'
                         )
+                        return [
+                            *base, '-filter_complex', fc, '-map', '[v]', '-map', '[a]',
+                            '-t', f'{target_dur:.3f}', *v_enc,
+                            '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
+                            '-movflags', '+faststart', str(norm_path),
+                        ]
                     return [
-                        *base, '-filter_complex', fc, '-map', '[v]', '-map', '[a]',
+                        *base,
+                        '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
+                        '-vf', vf_str, '-map', '0:v:0', '-map', '1:a:0',
                         '-t', f'{target_dur:.3f}', *v_enc,
                         '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
                         '-movflags', '+faststart', str(norm_path),
                     ]
-                if has_audio and orig_vol > 0.01:
-                    fc = (
-                        f'[0:v]{vf_str}[v];'
-                        f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,'
-                        f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[a]'
-                    )
-                    return [
-                        *base, '-filter_complex', fc, '-map', '[v]', '-map', '[a]',
-                        '-t', f'{target_dur:.3f}', *v_enc,
-                        '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
-                        '-movflags', '+faststart', str(norm_path),
-                    ]
-                return [
-                    *base,
-                    '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
-                    '-vf', vf_str, '-map', '0:v:0', '-map', '1:a:0',
-                    '-t', f'{target_dur:.3f}', *v_enc,
-                    '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
-                    '-movflags', '+faststart', str(norm_path),
-                ]
 
-            rc, out = _run_subprocess_checked(_build_scene_cmd(enc_args), env=env, stop=ev, timeout=240, cwd=tmp_dir)
-            if rc != 0 and enc_label != _CPU_VIDEO_ENCODER[0]:
-                enc_label, enc_args = _CPU_VIDEO_ENCODER[0], list(_CPU_VIDEO_ENCODER[1])
                 rc, out = _run_subprocess_checked(_build_scene_cmd(enc_args), env=env, stop=ev, timeout=240, cwd=tmp_dir)
-            if rc != 0 or not norm_path.is_file() or norm_path.stat().st_size == 0:
-                raise RuntimeError(f'Không xử lý được cảnh #{scene_num} ({clip_path.name}): {out[-500:]}')
+                if rc != 0 and enc_label != _CPU_VIDEO_ENCODER[0]:
+                    enc_label, enc_args = _CPU_VIDEO_ENCODER[0], list(_CPU_VIDEO_ENCODER[1])
+                    rc, out = _run_subprocess_checked(_build_scene_cmd(enc_args), env=env, stop=ev, timeout=240, cwd=tmp_dir)
+                if rc != 0 or not norm_path.is_file() or norm_path.stat().st_size == 0:
+                    raise RuntimeError(f'Không xử lý được cảnh #{scene_num} ({clip_path.name}): {out[-500:]}')
 
-            norm_meta = probe_video_clip(ffprobe, norm_path, env)
-            actual_dur = norm_meta['duration']
-            for cue in local_cues:
-                all_srt_rows.append(Segment(
-                    start=round(timeline_offset + cue.start, 3),
-                    end=round(timeline_offset + min(actual_dur, cue.end), 3),
-                    zh='',
-                    vi=cue.vi,
-                ))
-            timeline_offset += actual_dur
-            norm_files.append(norm_path)
-            if progress:
-                progress(10.0 + 78.0 * (step_i / total))
+                norm_meta = probe_video_clip(ffprobe, norm_path, env)
+                actual_dur = norm_meta['duration']
+                for cue in local_cues:
+                    all_srt_rows.append(Segment(
+                        start=round(timeline_offset + cue.start, 3),
+                        end=round(timeline_offset + min(actual_dur, cue.end), 3),
+                        zh='',
+                        vi=cue.vi,
+                    ))
+                timeline_offset += actual_dur
+                norm_files.append(norm_path)
+                if progress:
+                    progress(10.0 + 78.0 * (step_i / total))
 
-        staged = output_mp4.with_suffix('.merging.mp4')
-        try:
-            if len(norm_files) == 1:
-                shutil.copy2(norm_files[0], staged)
-            else:
-                concat_list = tmp_dir / 'concat.txt'
-                concat_list.write_text('\n'.join(f"file '{p.name}'" for p in norm_files), encoding='utf-8')
-                rc, out = _run_subprocess_checked(
-                    [
-                        ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-                        '-f', 'concat', '-safe', '0', '-i', concat_list.name,
-                        '-c', 'copy', '-movflags', '+faststart', str(staged.resolve()),
-                    ],
-                    env=env, stop=ev, timeout=240, cwd=tmp_dir,
-                )
-                if rc != 0 or not staged.is_file() or staged.stat().st_size == 0:
-                    raise RuntimeError(f'FFmpeg không ghép được video hoàn chỉnh: {out[-500:]}')
-            staged.replace(output_mp4)
-        finally:
-            staged.unlink(missing_ok=True)
+            staged = output_mp4.with_suffix('.merging.mp4')
+            try:
+                if len(norm_files) == 1:
+                    shutil.copy2(norm_files[0], staged)
+                else:
+                    concat_list = tmp_dir / 'concat.txt'
+                    concat_list.write_text('\n'.join(f"file '{p.name}'" for p in norm_files), encoding='utf-8')
+                    rc, out = _run_subprocess_checked(
+                        [
+                            ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                            '-f', 'concat', '-safe', '0', '-i', concat_list.name,
+                            '-c', 'copy', '-movflags', '+faststart', str(staged.resolve()),
+                        ],
+                        env=env, stop=ev, timeout=240, cwd=tmp_dir,
+                    )
+                    if rc != 0 or not staged.is_file() or staged.stat().st_size == 0:
+                        raise RuntimeError(f'FFmpeg không ghép được video hoàn chỉnh: {out[-500:]}')
+                staged.replace(output_mp4)
+            finally:
+                staged.unlink(missing_ok=True)
+    finally:
+        for h in vieneu_cache.values():
+            close_vieneu_voice(h)
 
     srt_path: Path | None = None
     if all_srt_rows:

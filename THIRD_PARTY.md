@@ -18,4 +18,5 @@ DoRa gọi các thư viện/mô hình sau. Gói mã nguồn này không chứa t
   - Các ghi chú trên mô tả dữ liệu huấn luyện. Cần kiểm tra quyền sử dụng mô hình và âm thanh đầu ra cho mục đích cụ thể.
 - Demucs — https://github.com/facebookresearch/demucs (MIT; check model terms)
 - PyTorch / torchaudio — https://pytorch.org/
+- VieNeu-TTS (v3 Turbo / v3 Nano offline Vietnamese TTS & instant voice cloning) — https://github.com/pnnbao97/VieNeu-TTS (Apache-2.0); along with ONNX Runtime (MIT), sea-g2p, soxr (LGPL-2.1), and kaldi-native-fbank (Apache-2.0)
 - yt-dlp — https://github.com/yt-dlp/yt-dlp (Unlicense for source; packaged components may differ)

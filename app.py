@@ -1,19 +1,21 @@
 from __future__ import annotations
-import json, os, sqlite3, subprocess, sys, threading, time, traceback, webbrowser
+import json, os, sqlite3, subprocess, sys, tempfile, threading, time, traceback, webbrowser
 from contextlib import closing, contextmanager
 from collections import deque
 from pathlib import Path
 from tkinter import (
     Tk, Toplevel, TclError, StringVar, BooleanVar, DoubleVar, IntVar,
-    Text, Frame, Label, Entry, Canvas, END, messagebox, filedialog, ttk,
+    Text, Frame, Label, Entry, Canvas, END, messagebox, filedialog, simpledialog, ttk,
 )
 from pipeline import (
-    Config, Cancelled, DATA, DEFAULT_VOICE_PITCH, MUSIC_MODES, MUSIC_MODE_LABELS, PROVIDER_DEFAULTS,
+    AUDIO_IMPORT_EXTS, CUSTOM_VOICE_PREFIX, Config, Cancelled, DATA,
+    DEFAULT_VIENEU_MODE, DEFAULT_VOICE_PITCH, MUSIC_MODES, MUSIC_MODE_LABELS, PROVIDER_DEFAULTS,
     Pipeline, Segment, TRANSLATION_STYLES, TRANSLATOR_LABELS, TRANSLATOR_PROVIDERS,
     TTS_PROVIDERS, TTS_PROVIDER_DEFAULTS, TTS_PROVIDER_LABELS, TTS_VOICES_BY_PROVIDER,
-    VOICES, VOICE_PITCHES, VOICE_SPEEDS,
-    delete_series_memory, extract_source, list_series_names, load_settings,
-    normalize_voice_pitch, normalize_voice_speed,
+    VIENEU_MODES, VOICES, VOICE_PITCHES, VOICE_SPEEDS, WindowsMicRecorder,
+    delete_custom_voice, delete_series_memory, enroll_custom_voice, extract_source,
+    get_vieneu_voice_choices, list_series_names, load_settings,
+    normalize_vieneu_mode, normalize_voice_pitch, normalize_voice_speed,
     save_settings, select_online_voice, select_voice, test_translator_connection, tool,
 )
 from supervisor import VideoJob
@@ -527,6 +529,8 @@ class App(Tk):
         self._piper_voice = saved['voice']
         self._piper_speaker = saved['speaker_id']
         self._tts_pitch = saved['tts_pitch']
+        self._vieneu_mode = normalize_vieneu_mode(saved.get('vieneu_mode', DEFAULT_VIENEU_MODE))
+        self._vieneu_choices: list[tuple[str, str]] = get_vieneu_voice_choices()
         cur_tts = self._tts_provider_configs.get(self._active_tts_provider, {})
 
         self.output = StringVar(value=saved['output'])
@@ -784,9 +788,9 @@ class App(Tk):
             btn = ModernButton(
                 tts_row, text=TTS_PROVIDER_LABELS[prov_key],
                 command=lambda k=prov_key: self._select_tts_provider(k),
-                width=58, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=50, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 3, 0))
             self._tts_pills[prov_key] = btn
 
         row = Frame(parent, bg=THEME['card'])
@@ -802,7 +806,7 @@ class App(Tk):
         self.voice_menu = ttk.Combobox(row, values=[v.label for v in VOICES], state='readonly',
                                        width=7, font=(UI_FONT, 9), style='Voice.TCombobox')
         self.voice_menu.grid(row=1, column=0, sticky='ew', padx=(0, 4))
-        self.speaker_menu = ttk.Combobox(row, width=4, height=12, state='readonly',
+        self.speaker_menu = ttk.Combobox(row, width=7, height=12, state='readonly',
                                          font=(UI_FONT, 9), style='Voice.TCombobox')
         self.speaker_menu.grid(row=1, column=1, sticky='ew', padx=(0, 4))
         self.speed_menu = ttk.Combobox(row, values=[f'{s:g}x' for s in VOICE_SPEEDS], width=4, state='readonly',
@@ -834,6 +838,28 @@ class App(Tk):
             width=48, height=26, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
         )
         self._tts_eye_btn.pack(side='right', padx=(6, 0))
+
+        self._clone_voice_row = Frame(parent, bg=THEME['card'])
+        self._clone_voice_row.columnconfigure(0, weight=2)
+        self._clone_voice_row.columnconfigure(1, weight=2)
+        self._clone_voice_row.columnconfigure(2, weight=1)
+        self._import_clone_btn = ModernButton(
+            self._clone_voice_row, text='📂 Nạp thu âm (5–10s)', command=self._import_custom_voice,
+            width=118, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
+        )
+        self._import_clone_btn.grid(row=0, column=0, sticky='ew', padx=(0, 4))
+        self._rec_clone_btn = ModernButton(
+            self._clone_voice_row, text='🎙 Thu mic', command=self._record_custom_voice_dialog,
+            width=82, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color='#047857',
+        )
+        self._rec_clone_btn.grid(row=0, column=1, sticky='ew', padx=(0, 4))
+        self._del_clone_btn = ModernButton(
+            self._clone_voice_row, text='× Xóa', command=self._delete_selected_custom_voice,
+            width=52, height=26, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        )
+        self._del_clone_btn.grid(row=0, column=2, sticky='ew')
 
         self.voice_note = Label(parent, bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8),
                                 anchor='w', justify='left', wraplength=270)
@@ -1240,7 +1266,7 @@ class App(Tk):
                 if 0 <= spk < VOICES[idx].speakers:
                     self._piper_speaker = spk
             return
-        voices = TTS_VOICES_BY_PROVIDER.get(prov)
+        voices = getattr(self, '_vieneu_choices', None) if prov == 'vieneu' else TTS_VOICES_BY_PROVIDER.get(prov)
         if not voices:
             return
         entry = dict(tts_cfgs.get(prov, TTS_PROVIDER_DEFAULTS[prov]))
@@ -1254,6 +1280,10 @@ class App(Tk):
             p_idx = self.speaker_menu.current()
             if 0 <= p_idx < len(VOICE_PITCHES):
                 self._tts_pitch = VOICE_PITCHES[p_idx]
+        elif prov == 'vieneu' and hasattr(self, 'speaker_menu'):
+            m_idx = self.speaker_menu.current()
+            if 0 <= m_idx < len(VIENEU_MODES):
+                self._vieneu_mode = VIENEU_MODES[m_idx][0]
 
     def _persist_settings(self):
         configs = getattr(self, '_provider_configs', None)
@@ -1273,6 +1303,7 @@ class App(Tk):
                 'voice_speed': normalize_voice_speed(speed),
                 'tts_provider': getattr(self, '_active_tts_provider', 'piper'),
                 'tts_pitch': normalize_voice_pitch(getattr(self, '_tts_pitch', DEFAULT_VOICE_PITCH)),
+                'vieneu_mode': normalize_vieneu_mode(getattr(self, '_vieneu_mode', DEFAULT_VIENEU_MODE)),
                 'tts_providers': {k: dict(v) for k, v in tts_cfgs.items()},
                 'keep': bool(self.keep.get()),
                 'music_mode': self.music_mode.get(),
@@ -1583,8 +1614,12 @@ class App(Tk):
         current = self._active_tts_provider
         for val, btn in self._tts_pills.items():
             if val == current:
-                color = THEME['success'] if val == 'edge' else THEME['cyan']
-                bg = THEME['success_soft'] if val == 'edge' else THEME['accent_soft']
+                if val == 'edge':
+                    color, bg = THEME['success'], THEME['success_soft']
+                elif val == 'vieneu':
+                    color, bg = '#C4B5FD', '#2E1065'
+                else:
+                    color, bg = THEME['cyan'], THEME['accent_soft']
                 btn.configure(bg_color=bg, hover_color=bg, fg_color=color, border_color=color)
             else:
                 btn.configure(
@@ -1592,15 +1627,32 @@ class App(Tk):
                     fg_color=THEME['muted'], border_color=THEME['input_border'],
                 )
 
-    def _select_tts_provider(self, provider: str, *, persist: bool = True, initial: bool = False):
+    def _sync_clone_buttons(self):
+        if not hasattr(self, '_del_clone_btn'):
+            return
+        busy = bool(getattr(self, '_busy', False))
+        prov = getattr(self, '_active_tts_provider', 'piper')
+        self._import_clone_btn.configure(state='disabled' if busy else 'normal')
+        self._rec_clone_btn.configure(state='disabled' if busy else 'normal')
+        is_custom = False
+        if prov == 'vieneu' and not busy:
+            choices = getattr(self, '_vieneu_choices', [])
+            idx = self.voice_menu.current()
+            if 0 <= idx < len(choices) and choices[idx][0].startswith(CUSTOM_VOICE_PREFIX):
+                is_custom = True
+        self._del_clone_btn.configure(state='normal' if is_custom else 'disabled')
+
+    def _select_tts_provider(self, provider: str, *, persist: bool = True, initial: bool = False, stash: bool = True):
         if provider not in TTS_PROVIDERS:
             return
-        if not initial:
+        if not initial and stash:
             self._stash_current_tts()
         self._active_tts_provider = provider
         self.tts_provider.set(provider)
         self._sync_tts_pills()
         self._tts_apikey_row.pack_forget()
+        if hasattr(self, '_clone_voice_row'):
+            self._clone_voice_row.pack_forget()
 
         if provider == 'piper':
             saved_spk = self._piper_speaker
@@ -1612,6 +1664,23 @@ class App(Tk):
             spk = saved_spk if 0 <= saved_spk < VOICES[v_idx].speakers else 0
             self._piper_speaker = spk
             self.speaker_menu.current(spk)
+        elif provider == 'vieneu':
+            choices = get_vieneu_voice_choices()
+            self._vieneu_choices = choices
+            saved = self._tts_provider_configs.get('vieneu', TTS_PROVIDER_DEFAULTS['vieneu'])
+            self.voice_menu.configure(values=[label for _, label in choices], state='readonly')
+            v_idx = next((i for i, (code, _) in enumerate(choices) if code == saved.get('voice')), 0)
+            self.voice_menu.current(v_idx)
+            self._speaker_hdr_var.set('Chế độ')
+            self.speaker_menu.configure(
+                values=[label for _, label in VIENEU_MODES],
+                state='readonly',
+            )
+            m_idx = next((i for i, (code, _) in enumerate(VIENEU_MODES) if code == self._vieneu_mode), 0)
+            self.speaker_menu.current(m_idx)
+            self._clone_voice_row.pack(fill='x', pady=(3, 3), before=self.voice_note)
+            self._sync_clone_buttons()
+            self._update_online_voice_note()
         else:
             voices = TTS_VOICES_BY_PROVIDER[provider]
             saved = self._tts_provider_configs.get(provider, TTS_PROVIDER_DEFAULTS[provider])
@@ -1642,10 +1711,204 @@ class App(Tk):
         prov = self._active_tts_provider
         notes = {
             'edge': 'Microsoft Edge Neural · 6 giọng miễn phí (không cần key) · Tự dự phòng giọng khác / Piper nếu Microsoft quá tải.',
+            'vieneu': 'VieNeu-TTS Offline 0đ · Nạp 5–10s giọng của bạn (WAV/MP3/M4A) hoặc thu mic · Chọn Nano Nhanh nếu CPU yếu · Chỉ clone giọng có sự đồng ý.',
             'fpt': 'FPT.AI Voice Maker · 7 giọng Bắc/Trung/Nam (key miễn phí tại console.fpt.ai) · Tự lưu cục bộ.',
             'viettel': 'Viettel AI TTS · 16 giọng Bắc/Trung/Nam (token tại viettelai.vn/dashboard/token) · Tự lưu cục bộ.',
         }
         self.voice_note.configure(text=notes.get(prov, ''))
+
+    def _import_custom_voice(self, source_path: str | Path | None = None, name: str | None = None):
+        if getattr(self, '_busy', False):
+            return
+        if source_path is None:
+            ext_pat = ' '.join(f'*{e}' for e in AUDIO_IMPORT_EXTS)
+            source_path = filedialog.askopenfilename(
+                title='Chọn file thu âm giọng mẫu (5–10 giây, phòng yên tĩnh)',
+                filetypes=[('Âm thanh / Video', ext_pat), ('Tất cả', '*.*')],
+            )
+        if not source_path:
+            return
+        src = Path(source_path)
+        if name is None:
+            default_name = src.stem.replace('_', ' ').strip()[:40] or 'Giọng của tôi'
+            name = simpledialog.askstring(
+                'Đặt tên giọng mẫu',
+                'Nhập tên cho hồ sơ giọng nói của bạn (ví dụ: Giọng của tôi, MC Review):\n'
+                '(Lưu ý: chỉ nhân bản giọng của chính bạn hoặc người đã đồng ý.)',
+                initialvalue=default_name,
+                parent=self,
+            )
+        if not name or not str(name).strip():
+            return
+        try:
+            profile = enroll_custom_voice(name, src)
+        except Exception as exc:
+            messagebox.showerror('Nạp giọng mẫu', str(exc), parent=self)
+            return
+        voice_id = f'{CUSTOM_VOICE_PREFIX}{profile["id"]}'
+        self._tts_provider_configs['vieneu'] = {'voice': voice_id, 'api_key': ''}
+        self._select_tts_provider('vieneu', persist=True, stash=False)
+        tip = ' (nên dùng đoạn 4–8s để giống nhất)' if profile['duration'] < 3.0 else ''
+        msg = f'✓ Đã nạp giọng mẫu "{profile["name"]}" ({profile["duration"]:.1f}s){tip} — bấm ▶ Nghe thử để kiểm tra!'
+        self.status.set(msg)
+        self.append(msg)
+
+    def _record_custom_voice_dialog(self):
+        if getattr(self, '_busy', False):
+            return
+        win = Toplevel(self)
+        win.title('Thu âm giọng mẫu — Clone giọng Offline (VieNeu-TTS)')
+        win.geometry('480x320')
+        win.resizable(False, False)
+        win.configure(bg=THEME['bg'])
+        _enable_windows_polish(win)
+
+        outer = Frame(win, bg=THEME['bg'], padx=16, pady=14)
+        outer.pack(fill='both', expand=True)
+        Label(
+            outer, text='🎙 Thu âm 5–8 giây giọng của bạn',
+            bg=THEME['bg'], fg=THEME['cyan'], font=(UI_FONT, 11, 'bold'),
+        ).pack(anchor='w', pady=(0, 6))
+        Label(
+            outer,
+            text='Đọc tự nhiên, rõ chữ câu mẫu dưới đây trong phòng yên tĩnh (không ồn quạt/nhạc nền):',
+            bg=THEME['bg'], fg=THEME['muted'], font=(UI_FONT, 8), wraplength=440, justify='left',
+        ).pack(anchor='w', pady=(0, 6))
+        sample_box = Frame(outer, bg=THEME['card'], padx=10, pady=8, highlightbackground=THEME['border'], highlightthickness=1)
+        sample_box.pack(fill='x', pady=(0, 8))
+        Label(
+            sample_box,
+            text='“Xin chào mọi người, hôm nay trời thật đẹp và tôi đang thu âm giọng nói tiếng Việt tự nhiên của chính mình để lồng tiếng trên DoRa Studio.”',
+            bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'italic'), wraplength=420, justify='left',
+        ).pack(anchor='w')
+
+        name_row = Frame(outer, bg=THEME['bg'])
+        name_row.pack(fill='x', pady=(0, 8))
+        Label(name_row, text='Tên giọng:', bg=THEME['bg'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+        name_var = StringVar(value='Giọng của tôi')
+        n_wrap, _ = self._styled_entry(name_row, name_var)
+        n_wrap.pack(side='left', fill='x', expand=True)
+
+        timer_var = StringVar(value='Sẵn sàng · Bấm "Bắt đầu thu" rồi đọc (tự dừng sau 10 giây)')
+        Label(outer, textvariable=timer_var, bg=THEME['bg'], fg='#FCD34D', font=(UI_FONT, 9, 'bold')).pack(anchor='w', pady=(0, 10))
+
+        recorder = WindowsMicRecorder()
+        state = {'recording': False, 'start_ts': 0.0, 'after_id': None}
+        tmp_dir = Path(tempfile.mkdtemp(prefix='DoRa-mic-'))
+        raw_wav = tmp_dir / 'mic_capture.wav'
+
+        def _cleanup():
+            if state['after_id']:
+                try:
+                    win.after_cancel(state['after_id'])
+                except TclError:
+                    pass
+                state['after_id'] = None
+            recorder.abort()
+            try:
+                raw_wav.unlink(missing_ok=True)
+                tmp_dir.rmdir()
+            except OSError:
+                pass
+
+        def _on_close():
+            _cleanup()
+            win.destroy()
+
+        def _finish_save():
+            if not state['recording']:
+                return
+            state['recording'] = False
+            if state['after_id']:
+                try:
+                    win.after_cancel(state['after_id'])
+                except TclError:
+                    pass
+                state['after_id'] = None
+            try:
+                saved = recorder.stop_and_save(raw_wav)
+                profile = enroll_custom_voice(name_var.get().strip() or 'Giọng của tôi', saved)
+            except Exception as exc:
+                messagebox.showerror('Thu âm giọng mẫu', str(exc), parent=win)
+                rec_btn.configure(state='normal')
+                stop_btn.configure(state='disabled')
+                timer_var.set('Thu âm chưa thành công — thử lại hoặc dùng nút "📂 Nạp thu âm".')
+                return
+            _cleanup()
+            win.destroy()
+            voice_id = f'{CUSTOM_VOICE_PREFIX}{profile["id"]}'
+            self._tts_provider_configs['vieneu'] = {'voice': voice_id, 'api_key': ''}
+            self._select_tts_provider('vieneu', persist=True, stash=False)
+            msg = f'✓ Đã thu & lưu giọng "{profile["name"]}" ({profile["duration"]:.1f}s) — bấm ▶ Nghe thử!'
+            self.status.set(msg)
+            self.append(msg)
+
+        def _tick():
+            if not state['recording']:
+                return
+            elapsed = time.monotonic() - state['start_ts']
+            timer_var.set(f'🔴 Đang thu âm… {elapsed:.1f}s / 10.0s (nên đọc 5–8 giây rồi bấm Dừng & Lưu)')
+            if elapsed >= 10.0:
+                _finish_save()
+                return
+            state['after_id'] = win.after(100, _tick)
+
+        def _start_rec():
+            try:
+                recorder.start()
+            except Exception as exc:
+                messagebox.showerror('Thu âm micro', str(exc), parent=win)
+                return
+            state['recording'] = True
+            state['start_ts'] = time.monotonic()
+            rec_btn.configure(state='disabled')
+            stop_btn.configure(state='normal')
+            _tick()
+
+        btn_row = Frame(outer, bg=THEME['bg'])
+        btn_row.pack(fill='x')
+        rec_btn = ModernButton(
+            btn_row, text='🎙 Bắt đầu thu', command=_start_rec,
+            width=126, height=34, radius=8, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['bg'],
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
+        )
+        rec_btn.pack(side='left', padx=(0, 8))
+        stop_btn = ModernButton(
+            btn_row, text='⏹ Dừng & Lưu', command=_finish_save, state='disabled',
+            width=126, height=34, radius=8, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['bg'],
+            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color='#047857',
+        )
+        stop_btn.pack(side='left')
+        ModernButton(
+            btn_row, text='Đóng', command=_on_close,
+            width=78, height=34, radius=8, font=(UI_FONT, 9), parent_bg=THEME['bg'],
+        ).pack(side='right')
+
+        win.protocol('WM_DELETE_WINDOW', _on_close)
+        win.transient(self)
+        win.lift()
+
+    def _delete_selected_custom_voice(self):
+        if getattr(self, '_busy', False) or self._active_tts_provider != 'vieneu':
+            return
+        choices = getattr(self, '_vieneu_choices', [])
+        idx = self.voice_menu.current()
+        if not (0 <= idx < len(choices)):
+            return
+        code, label = choices[idx]
+        if not code.startswith(CUSTOM_VOICE_PREFIX):
+            return
+        if not messagebox.askyesno(
+            'Xóa giọng mẫu',
+            f'Xóa hồ sơ giọng mẫu "{label}" khỏi máy?',
+            parent=self,
+        ):
+            return
+        if delete_custom_voice(code):
+            next_choices = get_vieneu_voice_choices()
+            self._tts_provider_configs['vieneu'] = {'voice': next_choices[0][0], 'api_key': ''}
+            self._select_tts_provider('vieneu', persist=True, stash=False)
+            self.append(f'Đã xóa hồ sơ giọng mẫu {label}.')
 
     def _speaker_or_pitch_changed(self, event=None):
         self._stash_current_tts()
@@ -1663,6 +1926,8 @@ class App(Tk):
             self.voice_note.configure(text=f'{spec.speakers} người đọc · {spec.note}')
         else:
             self._stash_current_tts()
+            if prov == 'vieneu':
+                self._sync_clone_buttons()
             self._update_online_voice_note()
         if persist:
             self._persist_settings()
@@ -1678,6 +1943,24 @@ class App(Tk):
             speaker = self.speaker_menu.current()
             spec = select_voice(VOICES[index].key, speaker)
             return dict(voice=spec.key, speaker_id=speaker, voice_speed=speed)
+        if prov == 'vieneu':
+            choices = getattr(self, '_vieneu_choices', None) or get_vieneu_voice_choices()
+            index = self.voice_menu.current()
+            if not 0 <= index < len(choices):
+                raise ValueError('Hãy chọn một giọng mẫu hoặc giọng dựng sẵn VieNeu.')
+            voice_code = choices[index][0]
+            m_idx = self.speaker_menu.current()
+            v_mode = VIENEU_MODES[m_idx][0] if 0 <= m_idx < len(VIENEU_MODES) else self._vieneu_mode
+            return dict(
+                voice=getattr(self, '_piper_voice', VOICES[0].key),
+                speaker_id=getattr(self, '_piper_speaker', 0),
+                voice_speed=speed,
+                tts_provider='vieneu',
+                tts_voice=voice_code,
+                tts_pitch=DEFAULT_VOICE_PITCH,
+                tts_api_key='',
+                vieneu_mode=normalize_vieneu_mode(v_mode),
+            )
         voices = TTS_VOICES_BY_PROVIDER[prov]
         index = self.voice_menu.current()
         if not 0 <= index < len(voices):
@@ -1718,11 +2001,12 @@ class App(Tk):
             btn.configure(state='disabled' if busy else 'normal')
         if hasattr(self, '_tts_apikey_entry'):
             self._tts_apikey_entry.configure(state='disabled' if busy else 'normal')
+        self._sync_clone_buttons()
         prov = getattr(self, '_active_tts_provider', 'piper')
         if prov == 'piper':
             multiple = VOICES[self.voice_menu.current()].speakers > 1
             self.speaker_menu.configure(state='readonly' if multiple and not busy else 'disabled')
-        elif prov == 'edge':
+        elif prov in ('edge', 'vieneu'):
             self.speaker_menu.configure(state='readonly' if not busy else 'disabled')
         else:
             self.speaker_menu.configure(state='disabled')
