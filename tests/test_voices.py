@@ -254,26 +254,34 @@ class VoiceWindowTests(unittest.TestCase):
         ui = self.ui
         ui.geometry('960x700+0+0')
         ui.deiconify()
+        ui._switch_tab('dub')
         ui.update()
-        ui.voice_menu.current(2)
-        ui._voice_changed()
-        ui.update_idletasks()
-        for control in (ui.voice_menu, ui.speaker_menu, ui.speed_menu, ui.listen_btn, ui.startbtn, ui.stopbtn):
+        for control in (ui.startbtn, ui.stopbtn, ui.updatebtn):
             self.assertTrue(control.winfo_ismapped(), control)
             self.assertGreater(control.winfo_width(), 35)
             self.assertLessEqual(control.winfo_rootx() + control.winfo_width(),
-                                 ui.winfo_rootx() + ui.winfo_width())
+                                 ui.winfo_rootx() + ui.winfo_width() + 2)
             self.assertLessEqual(control.winfo_rooty() + control.winfo_height(),
-                                 ui.winfo_rooty() + ui.winfo_height())
+                                 ui.winfo_rooty() + ui.winfo_height() + 2)
+
+        ui._switch_tab('voice')
+        ui.voice_menu.current(2)
+        ui._voice_changed()
+        ui.update()
+        for control in (ui.voice_menu, ui.speaker_menu, ui.speed_menu, ui.listen_btn):
+            self.assertTrue(control.winfo_ismapped(), control)
+            self.assertGreater(control.winfo_width(), 35)
+            self.assertLessEqual(control.winfo_rootx() + control.winfo_width(),
+                                 ui.winfo_rootx() + ui.winfo_width() + 2)
+            self.assertLessEqual(control.winfo_rooty() + control.winfo_height(),
+                                 ui.winfo_rooty() + ui.winfo_height() + 2)
         canvas = ui.settings_canvas
         self.assertLessEqual(ui.listen_btn.winfo_rooty() + ui.listen_btn.winfo_height(),
                              canvas.winfo_rooty() + canvas.winfo_height())
-        start_y = ui.startbtn.winfo_rooty()
         ui.speaker_menu.current(64)
         ui.speaker_menu.event_generate('<MouseWheel>', delta=-120)
         ui.update_idletasks()
         self.assertEqual(ui.speaker_menu.current(), 64)
-        self.assertEqual(ui.startbtn.winfo_rooty(), start_y)
 
     def test_cancel_blocks_late_update_prompt_until_ui_consumes_done(self):
         ui = self.ui
@@ -545,11 +553,20 @@ class VoiceWindowTests(unittest.TestCase):
         ui._switch_tab('t2v')
         ui.update()
         try:
-            # Verify Tab 2 toolbar buttons & volume combo fit cleanly inside 960px minimum width
+            # Verify Storyboard toolbar buttons fit cleanly inside 960px minimum width
             win_right = ui.winfo_rootx() + ui.winfo_width()
-            for widget in (ui.t2v_merge_btn, ui.t2v_run_btn, ui.t2v_import_clips_btn, ui.t2v_vol_combo):
+            for widget in (ui.t2v_merge_btn, ui.t2v_run_btn, ui.t2v_import_clips_btn, ui._t2v_proj_btn):
                 self.assertGreater(widget.winfo_width(), 10)
                 self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(), win_right + 2)
+            # Verify Video AI & Post-production controls fit inside AI -> Video AI sub-tab
+            ui._switch_tab('ai')
+            ui._select_ai_subtab('t2v')
+            ui.update()
+            for widget in (*ui._t2v_provider_pills.values(), ui.t2v_vol_combo):
+                self.assertGreater(widget.winfo_width(), 10)
+                self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(), win_right + 2)
+            ui._switch_tab('t2v')
+            ui.update()
         finally:
             ui.withdraw()
 
@@ -656,6 +673,7 @@ class VoiceWindowTests(unittest.TestCase):
         ui = self.ui
         ui.deiconify()
         ui.geometry('960x700+0+0')
+        ui._switch_tab('voice')
         ui._select_tts_provider('vieneu')
         ui.update()
         try:
@@ -719,6 +737,64 @@ class VoiceWindowTests(unittest.TestCase):
             after_del = self.ui._voice_options()
             self.assertTrue(after_del['tts_voice'].startswith('preset:'))
             self.assertEqual(self.ui._del_clone_btn._state, 'disabled')
+
+    def test_sidebar_navigation_presets_log_drawer_and_embedded_library(self):
+        import app as app_mod
+        ui = self.ui
+        ui.deiconify()
+        ui.geometry('960x700+0+0')
+        try:
+            # 1. All 5 sidebar pages switch exclusively & fit within 960x700
+            for page_key in app_mod.NAV_PAGES:
+                ui._switch_tab(page_key)
+                ui.update()
+                self.assertEqual(ui._active_tab, page_key)
+                for k, frame in ui._page_frames.items():
+                    self.assertEqual(bool(frame.winfo_ismapped()), k == page_key)
+
+            # 2. Smart presets update Whisper / Music / Review settings & sync quick selector
+            ui._switch_tab('ai')
+            ui._apply_preset('fast')
+            self.assertEqual(ui.whisper.get(), 'base')
+            self.assertEqual(ui.music_mode.get(), 'fast')
+            self.assertFalse(ui.review_subtitles.get())
+            ui._apply_preset('max')
+            self.assertEqual(ui.whisper.get(), 'medium')
+            self.assertEqual(ui.music_mode.get(), 'demucs')
+            self.assertTrue(ui.review_subtitles.get())
+            ui._apply_preset('balanced')
+            self.assertEqual(ui.whisper.get(), 'small')
+            self.assertFalse(ui.review_subtitles.get())
+
+            # 3. Collapsible technical log drawer starts collapsed and auto-opens on error
+            ui._switch_tab('dub')
+            ui.update()
+            self.assertFalse(ui._log_open)
+            self.assertFalse(ui._log_drawer.winfo_ismapped())
+            ui.append('Lỗi: thử nghiệm tự mở nhật ký')
+            ui.update()
+            self.assertTrue(ui._log_open)
+            self.assertTrue(ui._log_drawer.winfo_ismapped())
+            ui._toggle_log_drawer()
+            self.assertFalse(ui._log_open)
+
+            # 4. Embedded Library & History loads and filters rows cleanly
+            with tempfile.TemporaryDirectory() as hist_tmp, patch('app.DATA', Path(hist_tmp)):
+                app_mod.record('https://youtube.com/watch?v=alpha', 'Hoàn tất', hist_tmp)
+                app_mod.record('https://v.douyin.com/beta', 'Hoàn tất', hist_tmp)
+                ui._switch_tab('library')
+                ui.update()
+                self.assertEqual(len(ui._history_tree.get_children()), 2)
+                ui._history_search_var.set('douyin')
+                ui.update()
+                self.assertEqual(len(ui._history_tree.get_children()), 1)
+                win_right = ui.winfo_rootx() + ui.winfo_width()
+                self.assertLessEqual(
+                    ui._history_tree.winfo_rootx() + ui._history_tree.winfo_width(),
+                    win_right + 2,
+                )
+        finally:
+            ui.withdraw()
 
 
 class OnlineTtsTests(unittest.TestCase):

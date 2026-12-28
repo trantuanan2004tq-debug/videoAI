@@ -1,11 +1,11 @@
 from __future__ import annotations
-import json, os, sqlite3, subprocess, sys, tempfile, threading, time, traceback, webbrowser
+import json, math, os, sqlite3, subprocess, sys, tempfile, threading, time, traceback, webbrowser
 from contextlib import closing, contextmanager
 from collections import deque
 from pathlib import Path
 from tkinter import (
     Tk, Toplevel, TclError, StringVar, BooleanVar, DoubleVar, IntVar,
-    Text, Frame, Label, Entry, Canvas, END, messagebox, filedialog, simpledialog, ttk,
+    Text, Frame, Label, Entry, Canvas, Menu, END, messagebox, filedialog, simpledialog, ttk,
 )
 from pipeline import (
     AUDIO_IMPORT_EXTS, CUSTOM_VOICE_PREFIX, Config, Cancelled, DATA,
@@ -29,34 +29,42 @@ from t2v import (
     merge_storyboard_video, parse_prompt_txt, save_t2v_project, save_t2v_settings,
 )
 from updater import apply_code_patch, check_for_update, download_installer, launch_installer, relaunch_app
-from version import APP_VERSION
+from version import APP_VERSION, RUNTIME_VERSION
 
 
 THEME = {
-    'bg': '#0B1120',
-    'header': '#0F172A',
-    'card': '#111827',
-    'card_alt': '#162033',
-    'border': '#1F2937',
+    'bg': '#070B14',
+    'sidebar': '#0B1120',
+    'header': '#0B1120',
+    'card': '#101828',
+    'card_alt': '#141F35',
+    'card_hover': '#192640',
+    'border': '#1D293D',
+    'border_strong': '#2A3B56',
     'border_focus': '#38BDF8',
-    'input_bg': '#090E1A',
-    'input_border': '#263248',
+    'input_bg': '#080D18',
+    'input_border': '#22314A',
     'text': '#F1F5F9',
     'muted': '#94A3B8',
     'dim': '#64748B',
     'accent': '#2563EB',
     'accent_hover': '#3B82F6',
-    'accent_soft': '#172554',
+    'accent_glow': '#60A5FA',
+    'accent_soft': '#13254B',
+    'violet': '#C4B5FD',
+    'violet_soft': '#24144B',
     'cyan': '#38BDF8',
+    'cyan_soft': '#0C2B42',
     'success': '#10B981',
-    'success_soft': '#064E3B',
+    'success_soft': '#063B2C',
     'warning': '#F59E0B',
     'warning_hover': '#FBBF24',
-    'danger': '#DC2626',
-    'danger_hover': '#EF4444',
-    'btn': '#1E293B',
-    'btn_hover': '#2B3B55',
-    'btn_disabled_bg': '#151E2E',
+    'warning_soft': '#3B2506',
+    'danger': '#EF4444',
+    'danger_hover': '#F87171',
+    'btn': '#162033',
+    'btn_hover': '#22314C',
+    'btn_disabled_bg': '#101726',
     'btn_disabled_fg': '#475569',
 }
 
@@ -66,7 +74,34 @@ PLACEHOLDER_TEXT = (
     'Dán link YouTube, Douyin, TikTok... (mỗi dòng 1 link)\n'
     'hoặc bấm "+ Thêm file" để chọn video có sẵn trên máy.'
 )
-PIPELINE_STEPS = ('Tải video', 'Nhận diện', 'Dịch Việt', 'Lồng tiếng', 'Xuất MP4')
+PIPELINE_STEPS = ('Tải video', 'Nhận diện', 'Dịch AI', 'Lồng tiếng', 'Xuất MP4')
+
+NAV_PAGES = ('dub', 't2v', 'voice', 'ai', 'library')
+NAV_SECTIONS = (
+    ('STUDIO', (
+        ('dub', '◉', 'Dịch & Lồng tiếng'),
+        ('t2v', '▶', 'Text → Video AI'),
+    )),
+    ('TÙY BIẾN AI', (
+        ('voice', '∿', 'Phòng Giọng nói'),
+        ('ai', '✦', 'AI & Xuất Video'),
+    )),
+    ('QUẢN LÝ', (
+        ('library', '▤', 'Thư viện & Hệ thống'),
+    )),
+)
+NAV_META = {
+    'dub': ('Dịch & Lồng tiếng', 'Dán link hoặc chọn video → bấm Bắt đầu. Toàn bộ cấu hình AI đã sẵn sàng.'),
+    't2v': ('Text → Video AI', 'Đọc kịch bản YouTube → chia cảnh đồng nhất → tạo clip 0đ trên muse.ai / Flow & ghép MP4.'),
+    'voice': ('Phòng Giọng nói', 'Nhân bản giọng nói cá nhân Offline (VieNeu 48kHz) hoặc chọn giọng Việt tự nhiên.'),
+    'ai': ('AI & Xuất Video', 'Chọn nhanh 1 trong 3 chế độ có sẵn hoặc tùy chỉnh chi tiết Bộ dịch, Âm thanh & Video AI.'),
+    'library': ('Thư viện & Hệ thống', 'Xem lại lịch sử video đã xuất, thư mục lưu trữ, tăng tốc GPU và cập nhật phần mềm.'),
+}
+SMART_PRESETS = (
+    ('fast', 'Siêu tốc', '~2x nhanh', 'Whisper base · Tách nhạc 2s · Xuất nhanh'),
+    ('balanced', 'Cân bằng', 'Khuyên dùng', 'Whisper small · Demucs · Dịch & Rà soát'),
+    ('max', 'Chất lượng cao', 'Studio', 'Whisper medium · Xem ảnh · Duyệt sub'),
+)
 
 
 def _enable_windows_polish(window: Tk | None = None):
@@ -112,7 +147,7 @@ class ModernButton(Canvas):
         bg_color=THEME['btn'], hover_color=THEME['btn_hover'],
         fg_color=THEME['text'], border_color='',
         font=(UI_FONT, 10, 'bold'), width=120, height=36, radius=9,
-        state='normal', parent_bg=None,
+        state='normal', parent_bg=None, glow=False,
     ):
         bg = parent_bg or master.cget('bg')
         super().__init__(master, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
@@ -125,6 +160,7 @@ class ModernButton(Canvas):
         self._font = font
         self._radius = radius
         self._state = state
+        self._glow = glow
         self._hover = False
         self._pressed = False
         self.bind('<Configure>', lambda e: self._draw())
@@ -149,8 +185,13 @@ class ModernButton(Canvas):
         else:
             fill = self._hover_color if self._hover else self._bg_color
             fg = self._fg_color
-            outline = self._border_color or fill
+            outline = self._border_color or (THEME['accent_glow'] if self._glow else fill)
         _round_rect(self, 1, 1, w - 1, h - 1, radius=self._radius, fill=fill, outline=outline, width=1)
+        if self._glow and self._state == 'normal' and w > 24:
+            self.create_line(
+                self._radius + 2, 2, w - self._radius - 2, 2,
+                fill=THEME['cyan'] if self._hover else THEME['accent_glow'], width=1,
+            )
         self.create_text(w / 2, h / 2, text=self._text, fill=fg, font=self._font, justify='center')
 
     def _on_enter(self, _):
@@ -198,6 +239,9 @@ class ModernButton(Canvas):
         if 'border_color' in kw:
             self._border_color = kw.pop('border_color')
             redraw = True
+        if 'glow' in kw:
+            self._glow = bool(kw.pop('glow'))
+            redraw = True
         if kw:
             super().configure(**kw)
         if redraw:
@@ -219,11 +263,155 @@ class ModernButton(Canvas):
     config = configure
 
 
+class SidebarNavItem(Canvas):
+    """Sleek left-rail navigation item with active glowing accent indicator and optional badge."""
+    def __init__(self, master, icon: str, label: str, command=None, *, parent_bg=None):
+        bg = parent_bg or THEME['sidebar']
+        super().__init__(master, width=200, height=38, bg=bg, highlightthickness=0, bd=0, cursor='hand2')
+        self._icon = icon
+        self._label = label
+        self._command = command
+        self._active = False
+        self._hover = False
+        self._badge = ''
+        self.bind('<Configure>', lambda e: self._draw())
+        self.bind('<Enter>', self._on_enter)
+        self.bind('<Leave>', self._on_leave)
+        self.bind('<ButtonRelease-1>', self._on_click)
+        self._draw()
+
+    def set_active(self, active: bool):
+        active = bool(active)
+        if self._active != active:
+            self._active = active
+            self._draw()
+
+    def set_badge(self, badge: str):
+        text = str(badge or '')
+        if self._badge != text:
+            self._badge = text
+            self._draw()
+
+    def _on_enter(self, _):
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _):
+        self._hover = False
+        self._draw()
+
+    def _on_click(self, event):
+        if self._command and 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+            self._command()
+
+    def _draw(self):
+        self.delete('all')
+        w = max(80, self.winfo_width() if self.winfo_width() > 1 else 200)
+        h = max(32, self.winfo_height() if self.winfo_height() > 1 else 38)
+        if self._active:
+            fill = THEME['accent_soft']
+            outline = '#254C90'
+            icon_fg = THEME['cyan']
+            lbl_fg = THEME['text']
+            lbl_font = (UI_FONT, 9, 'bold')
+        elif self._hover:
+            fill = THEME['card']
+            outline = THEME['border']
+            icon_fg = THEME['cyan']
+            lbl_fg = THEME['text']
+            lbl_font = (UI_FONT, 9, 'bold')
+        else:
+            fill = THEME['sidebar']
+            outline = THEME['sidebar']
+            icon_fg = THEME['dim']
+            lbl_fg = THEME['muted']
+            lbl_font = (UI_FONT, 9)
+
+        _round_rect(self, 1, 1, w - 1, h - 1, radius=10, fill=fill, outline=outline, width=1)
+        if self._active:
+            _round_rect(self, 2, 8, 5, h - 8, radius=2, fill=THEME['cyan'], outline='')
+        cy = h / 2
+        self.create_text(21, cy, text=self._icon, fill=icon_fg, font=(UI_FONT, 10, 'bold'))
+        self.create_text(38, cy, text=self._label, fill=lbl_fg, font=lbl_font, anchor='w')
+        if self._badge:
+            bx2 = w - 8
+            bx1 = bx2 - max(22, len(self._badge) * 7 + 10)
+            _round_rect(self, bx1, cy - 9, bx2, cy + 9, radius=6, fill=THEME['input_bg'], outline=THEME['border_strong'], width=1)
+            self.create_text((bx1 + bx2) / 2, cy, text=self._badge, fill=THEME['cyan'], font=(MONO_FONT, 8, 'bold'))
+
+
+class VoiceWaveCanvas(Canvas):
+    """Animated high-tech audio spectrum visualizer for Voice Studio preview."""
+    def __init__(self, master, *, height=54, parent_bg=None):
+        bg = parent_bg or THEME['input_bg']
+        super().__init__(master, height=height, bg=bg, highlightthickness=0, bd=0)
+        self._active = False
+        self._phase = 0.0
+        self._timer = None
+        self.bind('<Configure>', lambda e: self._draw())
+        self._draw()
+
+    def set_active(self, active: bool):
+        active = bool(active)
+        if self._active == active:
+            return
+        self._active = active
+        if active:
+            self._tick()
+        else:
+            self.stop()
+            self._draw()
+
+    def stop(self):
+        self._active = False
+        if self._timer is not None:
+            try:
+                self.after_cancel(self._timer)
+            except TclError:
+                pass
+            self._timer = None
+
+    def _tick(self):
+        if not self._active:
+            return
+        try:
+            if not self.winfo_exists():
+                self._active = False
+                return
+        except TclError:
+            self._active = False
+            return
+        self._phase += 0.24
+        self._draw()
+        self._timer = self.after(60, self._tick)
+
+    def _draw(self):
+        self.delete('all')
+        w = max(120, self.winfo_width() if self.winfo_width() > 1 else 520)
+        h = max(36, self.winfo_height() if self.winfo_height() > 1 else 54)
+        bars = max(24, min(64, int(w // 10)))
+        step = w / bars
+        mid = h / 2
+        for i in range(bars):
+            norm = (i + 0.5) / bars
+            env = math.sin(norm * math.pi)
+            if self._active:
+                amp = (0.22 + 0.74 * abs(math.sin(self._phase + i * 0.44) * math.cos(self._phase * 0.55 + i * 0.21))) * env
+                color = THEME['cyan'] if i % 2 == 0 else THEME['accent_hover']
+            else:
+                amp = (0.14 + 0.24 * abs(math.sin(i * 0.58))) * env
+                color = '#1F3352' if i % 3 == 0 else '#182741'
+            bh = max(4.0, amp * (h - 10))
+            x1 = i * step + step * 0.26
+            x2 = x1 + max(3.0, step * 0.46)
+            _round_rect(self, x1, mid - bh / 2, x2, mid + bh / 2, radius=2, fill=color, outline='')
+
+
 class ToggleSwitch(Canvas):
     """Smooth modern pill toggle bound to a Tkinter BooleanVar."""
     def __init__(self, master, variable: BooleanVar, *, active_color=THEME['success'], parent_bg=None):
         bg = parent_bg or master.cget('bg')
-        super().__init__(master, width=44, height=24, bg=bg, highlightthickness=0, bd=0, cursor='hand2')
+        super().__init__(master, width=42, height=22, bg=bg, highlightthickness=0, bd=0, cursor='hand2')
         self.var = variable
         self.active_color = active_color
         self.bind('<Button-1>', lambda e: self.toggle())
@@ -236,10 +424,10 @@ class ToggleSwitch(Canvas):
     def _draw(self):
         self.delete('all')
         on = bool(self.var.get())
-        track = self.active_color if on else '#334155'
-        _round_rect(self, 1, 2, 43, 22, radius=10, fill=track, outline='')
-        cx = 32 if on else 12
-        self.create_oval(cx - 8, 4, cx + 8, 20, fill='#FFFFFF', outline='')
+        track = self.active_color if on else '#28354D'
+        _round_rect(self, 1, 2, 41, 20, radius=9, fill=track, outline='')
+        cx = 31 if on else 11
+        self.create_oval(cx - 7, 4, cx + 7, 18, fill='#FFFFFF', outline='')
 
 
 class ModernSlider(Canvas):
@@ -283,7 +471,7 @@ class ModernSlider(Canvas):
         span = max(1, w - 2 * pad)
         ratio = (self._value() - self.from_) / max(1e-9, self.to - self.from_)
         knob_x = pad + ratio * span
-        _round_rect(self, pad, cy - 3, w - pad, cy + 3, radius=3, fill='#1E293B', outline='')
+        _round_rect(self, pad, cy - 3, w - pad, cy + 3, radius=3, fill='#1D293D', outline='')
         if knob_x > pad + 2:
             _round_rect(self, pad, cy - 3, knob_x, cy + 3, radius=3, fill=self.accent, outline='')
         self.create_oval(knob_x - 8, cy - 8, knob_x + 8, cy + 8, fill='#F8FAFC', outline=THEME['accent'], width=2)
@@ -301,9 +489,9 @@ class RoundedProgressBar(Canvas):
     def _draw(self):
         self.delete('all')
         w = max(20, self.winfo_width() if self.winfo_width() > 1 else 300)
-        h = max(8, self.winfo_height() if self.winfo_height() > 1 else 10)
+        h = max(6, self.winfo_height() if self.winfo_height() > 1 else 10)
         r = h / 2
-        _round_rect(self, 0, 0, w, h, radius=r, fill='#1E293B', outline='')
+        _round_rect(self, 0, 0, w, h, radius=r, fill='#1A263B', outline='')
         try:
             pct = max(0.0, min(100.0, float(self.var.get())))
         except (TclError, ValueError, TypeError):
@@ -315,10 +503,10 @@ class RoundedProgressBar(Canvas):
 
 
 class PipelineStepper(Canvas):
-    """Visual 5-step indicator showing which stage of the video pipeline is active."""
+    """Visual 5-step glowing node indicator showing which stage of the video pipeline is active."""
     def __init__(self, master, *, parent_bg=None):
         bg = parent_bg or master.cget('bg')
-        super().__init__(master, height=54, bg=bg, highlightthickness=0, bd=0)
+        super().__init__(master, height=60, bg=bg, highlightthickness=0, bd=0)
         self._active = -1  # -1 idle, 0..4 active step, 5 all completed
         self._failed = False
         self.bind('<Configure>', lambda e: self._draw())
@@ -332,38 +520,39 @@ class PipelineStepper(Canvas):
 
     def _draw(self):
         self.delete('all')
-        w = max(320, self.winfo_width() if self.winfo_width() > 1 else 520)
+        w = max(320, self.winfo_width() if self.winfo_width() > 1 else 580)
         n = len(PIPELINE_STEPS)
-        pad = 44
+        pad = 48
         step_w = (w - 2 * pad) / max(1, n - 1)
-        cy = 18
+        cy = 20
         for i in range(n - 1):
             x1 = pad + i * step_w
             x2 = pad + (i + 1) * step_w
             done_line = self._active > i and not (self._failed and self._active == i)
-            color = THEME['success'] if done_line else '#1F2937'
-            self.create_line(x1 + 12, cy, x2 - 12, cy, fill=color, width=2)
+            color = THEME['success'] if done_line else '#1D293D'
+            self.create_line(x1 + 14, cy, x2 - 14, cy, fill=color, width=2)
         for i, label in enumerate(PIPELINE_STEPS):
             cx = pad + i * step_w
             if self._active >= n or i < self._active:
-                fill, outline, text_c, sym, lbl_c = THEME['success'], THEME['success'], '#042F2E', '✓', THEME['text']
+                fill, outline, text_c, sym, lbl_c = THEME['success_soft'], THEME['success'], '#6EE7B7', '✓', THEME['text']
             elif i == self._active:
                 if self._failed:
-                    fill, outline, text_c, sym, lbl_c = THEME['danger'], THEME['danger'], '#FFFFFF', '!', '#FCA5A5'
+                    fill, outline, text_c, sym, lbl_c = '#3F1418', THEME['danger'], '#FCA5A5', '!', '#FCA5A5'
                 else:
-                    fill, outline, text_c, sym, lbl_c = THEME['accent'], THEME['cyan'], '#FFFFFF', str(i + 1), THEME['cyan']
+                    self.create_oval(cx - 16, cy - 16, cx + 16, cy + 16, fill='', outline='#1E4B85', width=2)
+                    fill, outline, text_c, sym, lbl_c = THEME['accent_soft'], THEME['cyan'], THEME['cyan'], str(i + 1), THEME['cyan']
             else:
-                fill, outline, text_c, sym, lbl_c = '#1E293B', '#334155', THEME['muted'], str(i + 1), THEME['dim']
-            self.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, fill=fill, outline=outline, width=1.5)
-            self.create_text(cx, cy, text=sym, fill=text_c, font=(UI_FONT, 8, 'bold'))
-            self.create_text(cx, 42, text=label, fill=lbl_c, font=(UI_FONT, 8, 'bold' if i == self._active else 'normal'))
+                fill, outline, text_c, sym, lbl_c = THEME['input_bg'], '#2A3B56', THEME['dim'], str(i + 1), THEME['muted']
+            self.create_oval(cx - 12, cy - 12, cx + 12, cy + 12, fill=fill, outline=outline, width=1.5)
+            self.create_text(cx, cy, text=sym, fill=text_c, font=(MONO_FONT, 8, 'bold'))
+            self.create_text(cx, 46, text=label, fill=lbl_c, font=(UI_FONT, 8, 'bold' if i == self._active else 'normal'))
 
 
 def _step_index_from_status(text: str) -> int:
     lower = text.lower()
     if any(k in lower for k in ('xuất video', 'video_vi_')):
         return 4
-    if any(k in lower for k in ('piper', 'edge neural', 'fpt.ai', 'viettel ai', 'lồng tiếng', 'chuẩn bị nhạc nền', 'tách nhạc nền nhanh', 'ghép âm thanh', 'render')):
+    if any(k in lower for k in ('piper', 'edge neural', 'vieneu', 'giọng mẫu', 'fpt.ai', 'viettel ai', 'lồng tiếng', 'chuẩn bị nhạc nền', 'tách nhạc nền nhanh', 'ghép âm thanh', 'render')):
         return 3
     if any(k in lower for k in ('marianmt', 'gemini', 'groq', 'openai', 'ollama', 'dịch', 'khung hình', 'phân tích', 'rà soát', 'xem & sửa phụ đề', 'translate')):
         return 2
@@ -500,8 +689,8 @@ class UiEvents:
 class App(Tk):
     def __init__(self):
         super().__init__()
-        self.title(f'DoRa Studio {APP_VERSION} — AI Video Dubbing & Subtitles')
-        self.geometry('1140x790')
+        self.title(f'DoRa Studio {APP_VERSION} — AI Video Suite')
+        self.geometry('1180x780')
         self.minsize(960, 700)
         self.configure(bg=THEME['bg'])
         _enable_windows_polish(self)
@@ -572,13 +761,37 @@ class App(Tk):
         self._mask_pct_var = StringVar(value='0% (tắt)')
         self._pct_label_var = StringVar(value='0%')
         self._translator_hint_var = StringVar(value='')
+
+        # Navigation & Studio summary state
+        self._page_title_var = StringVar(value=NAV_META['dub'][0])
+        self._page_sub_var = StringVar(value=NAV_META['dub'][1])
+        self._quick_voice_var = StringVar(value='')
+        self._quick_tr_var = StringVar(value='')
+        self._voice_hero_title_var = StringVar(value='')
+        self._voice_hero_badge_var = StringVar(value='')
+        self._t2v_summary_var = StringVar(value='')
+        self._rail_title_var = StringVar(value='Hệ thống sẵn sàng')
+        self._rail_desc_var = StringVar(value='Lưu cục bộ · GPU Tự động')
+        self._rail_pct_var = StringVar(value='')
+        self._history_search_var = StringVar(value='')
+        self._history_rows_cache: list[tuple] = []
+
         self._whisper_pills: dict[str, ModernButton] = {}
         self._music_pills: dict[str, ModernButton] = {}
         self._provider_pills: dict[str, ModernButton] = {}
         self._style_pills: dict[str, ModernButton] = {}
         self._tts_pills: dict[str, ModernButton] = {}
-        self._tab_pills: dict[str, ModernButton] = {}
+        self._tab_pills: dict[str, SidebarNavItem] = {}
+        self._nav_items: dict[str, SidebarNavItem] = {}
+        self._page_frames: dict[str, Frame] = {}
+        self._page_scroll_canvases: dict[str, Canvas] = {}
+        self._ai_subtab_btns: dict[str, ModernButton] = {}
+        self._ai_subtab_frames: dict[str, Frame] = {}
+        self._preset_cards: dict[str, dict] = {}
         self._active_tab = 'dub'
+        self._active_ai_subtab = 'translate'
+        self._log_open = False
+        self._t2v_cons_open = False
 
         t2v_saved = load_t2v_settings()
         self._t2v_provider_configs: dict[str, dict[str, str]] = {
@@ -630,12 +843,23 @@ class App(Tk):
         self.mask.trace_add('write', lambda *_: self._sync_slider_labels())
         self.progress.trace_add('write', lambda *_: self._sync_progress_label())
         self.t2v_progress.trace_add('write', lambda *_: self._sync_t2v_progress_label())
-        self.whisper.trace_add('write', lambda *_: self._sync_whisper_pills())
+        self.whisper.trace_add('write', lambda *_: (self._sync_whisper_pills(), self._sync_preset_indicators(), self._sync_quick_summaries()))
+        self.music_mode.trace_add('write', lambda *_: (self._sync_preset_indicators(), self._sync_quick_summaries()))
+        self.translator_vision.trace_add('write', lambda *_: self._sync_preset_indicators())
+        self.translator_proofread.trace_add('write', lambda *_: self._sync_preset_indicators())
+        self.review_subtitles.trace_add('write', lambda *_: self._sync_preset_indicators())
+        for t2v_var in (self.t2v_ratio, self.t2v_resolution, self.t2v_orig_vol, self.t2v_add_narration, self.t2v_burn_sub):
+            t2v_var.trace_add('write', lambda *_: self._sync_quick_summaries())
+        self._history_search_var.trace_add('write', lambda *_: self._filter_embedded_history())
+
         self._sync_whisper_pills()
         self._sync_music_pills()
         self._sync_slider_labels()
         self._sync_translator_ui()
         self._sync_t2v_provider_ui()
+        self._sync_preset_indicators()
+        self._sync_quick_summaries()
+        self._sync_rail_dock()
         self._switch_tab('dub')
 
         self.protocol('WM_DELETE_WINDOW', self.close)
@@ -653,7 +877,7 @@ class App(Tk):
         style = ttk.Style(self)
         style.theme_use('clam')
         style.configure(
-            'Voice.TCombobox', padding=(6, 4), arrowcolor=THEME['cyan'],
+            'Voice.TCombobox', padding=(8, 5), arrowcolor=THEME['cyan'],
             background=THEME['btn'], bordercolor=THEME['input_border'],
             lightcolor=THEME['input_border'], darkcolor=THEME['input_border'],
             fieldbackground=THEME['input_bg'], foreground=THEME['text'],
@@ -671,15 +895,15 @@ class App(Tk):
         )
         style.configure(
             'Dark.Vertical.TScrollbar',
-            background='#1E293B', troughcolor=THEME['input_bg'],
+            background='#1D293D', troughcolor=THEME['input_bg'],
             bordercolor=THEME['input_bg'], arrowcolor=THEME['muted'], relief='flat',
         )
-        style.map('Dark.Vertical.TScrollbar', background=[('active', '#334155')])
+        style.map('Dark.Vertical.TScrollbar', background=[('active', '#2F415E')])
         style.configure(
             'Dark.Treeview',
             background=THEME['input_bg'], fieldbackground=THEME['input_bg'],
             foreground=THEME['text'], bordercolor=THEME['border'],
-            rowheight=28, font=(UI_FONT, 9),
+            rowheight=30, font=(UI_FONT, 9),
         )
         style.configure(
             'Dark.Treeview.Heading',
@@ -688,36 +912,42 @@ class App(Tk):
         )
         style.map('Dark.Treeview', background=[('selected', THEME['accent_soft'])], foreground=[('selected', THEME['cyan'])])
 
-    def _card(self, parent, title: str, subtitle: str = '', right_builder=None, *, pady=12):
-        outer = Frame(parent, bg=THEME['border'], padx=1, pady=1)
-        inner = Frame(outer, bg=THEME['card'], padx=15, pady=pady)
+    def _card(self, parent, title: str, subtitle: str = '', right_builder=None, *, pady=14, accent_border=False):
+        outer = Frame(parent, bg=THEME['border_strong'] if accent_border else THEME['border'], padx=1, pady=1)
+        inner_bg = THEME['card_alt'] if accent_border else THEME['card']
+        inner = Frame(outer, bg=inner_bg, padx=16, pady=pady)
         inner.pack(fill='both', expand=True)
-        head = Frame(inner, bg=THEME['card'])
-        head.pack(fill='x', pady=(0, 7))
-        if right_builder:
-            right = Frame(head, bg=THEME['card'])
-            right.pack(side='right', anchor='ne', padx=(8, 0))
-            right_builder(right)
-        left = Frame(head, bg=THEME['card'])
-        left.pack(side='left', fill='x', expand=True)
-        Label(left, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 11, 'bold')).pack(anchor='w')
-        if subtitle:
-            sub_lbl = Label(
-                left, text=subtitle, bg=THEME['card'], fg=THEME['muted'],
-                font=(UI_FONT, 8), anchor='w', justify='left', wraplength=320,
-            )
-            sub_lbl.pack(fill='x', pady=(1, 0))
-            sub_lbl.bind('<Configure>', lambda e, lbl=sub_lbl: lbl.configure(wraplength=max(1, e.width - 4)))
-        body = Frame(inner, bg=THEME['card'])
+        if title or subtitle or right_builder:
+            head = Frame(inner, bg=inner_bg)
+            head.pack(fill='x', pady=(0, 9))
+            if right_builder:
+                right = Frame(head, bg=inner_bg)
+                right.pack(side='right', anchor='ne', padx=(8, 0))
+                right_builder(right)
+            if title or subtitle:
+                left = Frame(head, bg=inner_bg)
+                left.pack(side='left', fill='x', expand=True)
+                if title:
+                    Label(left, text=title, bg=inner_bg, fg=THEME['text'], font=(UI_FONT, 11, 'bold')).pack(anchor='w')
+                if subtitle:
+                    sub_lbl = Label(
+                        left, text=subtitle, bg=inner_bg, fg=THEME['muted'],
+                        font=(UI_FONT, 8), anchor='w', justify='left', wraplength=480,
+                    )
+                    sub_lbl.pack(fill='x', pady=(1, 0))
+                    sub_lbl.bind('<Configure>', lambda e, lbl=sub_lbl: lbl.configure(wraplength=max(1, e.width - 4)))
+        body = Frame(inner, bg=inner_bg)
         body.pack(fill='both', expand=True)
         return outer, body
 
     def _styled_entry(self, parent, textvariable: StringVar, *, show: str = ''):
         wrap = Frame(parent, bg=THEME['input_border'], padx=1, pady=1)
-        box = Frame(wrap, bg=THEME['input_bg'], padx=9, pady=4)
+        box = Frame(wrap, bg=THEME['input_bg'], padx=9, pady=5)
         box.pack(fill='both', expand=True)
         entry = Entry(
             box, textvariable=textvariable, bg=THEME['input_bg'], fg=THEME['text'],
+            disabledbackground=THEME['card_alt'], disabledforeground=THEME['dim'],
+            readonlybackground=THEME['card_alt'],
             insertbackground=THEME['cyan'], relief='flat', bd=0, font=(UI_FONT, 9),
             highlightthickness=0, show=show,
         )
@@ -726,267 +956,265 @@ class App(Tk):
         entry.bind('<FocusOut>', lambda e: (wrap.configure(bg=THEME['input_border']), self._persist_settings()))
         return wrap, entry
 
-    def _toggle_row(self, parent, title: str, subtitle: str, variable: BooleanVar, active_color=THEME['success']):
-        row = Frame(parent, bg=THEME['card'])
-        row.pack(fill='x', pady=3)
-        switch = ToggleSwitch(row, variable, active_color=active_color, parent_bg=THEME['card'])
-        switch.pack(side='right', padx=(10, 0))
-        txt = Frame(row, bg=THEME['card'], cursor='hand2')
+    def _toggle_row(self, parent, title: str, subtitle: str, variable: BooleanVar, active_color=THEME['success'], *, parent_bg=None):
+        bg = parent_bg or parent.cget('bg')
+        row = Frame(parent, bg=bg)
+        row.pack(fill='x', pady=4)
+        switch = ToggleSwitch(row, variable, active_color=active_color, parent_bg=bg)
+        switch.pack(side='right', padx=(12, 0))
+        txt = Frame(row, bg=bg, cursor='hand2')
         txt.pack(side='left', fill='x', expand=True)
-        lbl1 = Label(txt, text=title, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'bold'), cursor='hand2')
+        lbl1 = Label(txt, text=title, bg=bg, fg=THEME['text'], font=(UI_FONT, 9, 'bold'), cursor='hand2')
         lbl1.pack(anchor='w')
-        lbl2 = Label(txt, text=subtitle, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8), cursor='hand2')
+        lbl2 = Label(txt, text=subtitle, bg=bg, fg=THEME['muted'], font=(UI_FONT, 8), cursor='hand2')
         lbl2.pack(anchor='w')
         for widget in (txt, lbl1, lbl2):
             widget.bind('<Button-1>', lambda e, sw=switch: sw.toggle())
         return row
 
-    def _settings_panel(self, parent):
-        # Keep Start / Stop outside the scroll area, including at 960 x 700.
-        parent.rowconfigure(0, weight=1)
-        area = Frame(parent, bg=THEME['bg'])
-        area.grid(row=0, column=0, sticky='nsew', pady=(0, 8))
-        self.settings_canvas = canvas = Canvas(area, width=1, height=1, bg=THEME['bg'],
-                                               bd=0, highlightthickness=0)
-        bar = ttk.Scrollbar(area, orient='vertical', command=canvas.yview, style='Dark.Vertical.TScrollbar')
-        canvas.configure(yscrollcommand=bar.set, yscrollincrement=16)
+    def _scrollable_page(self, parent, page_key: str, *, padx=20, pady=14):
+        canvas = Canvas(parent, width=1, height=1, bg=THEME['bg'], bd=0, highlightthickness=0)
+        bar = ttk.Scrollbar(parent, orient='vertical', command=canvas.yview, style='Dark.Vertical.TScrollbar')
+        canvas.configure(yscrollcommand=bar.set, yscrollincrement=18)
         canvas.pack(side='left', fill='both', expand=True)
-        panel = Frame(canvas, bg=THEME['bg'])
+        panel = Frame(canvas, bg=THEME['bg'], padx=padx, pady=pady)
         panel.columnconfigure(0, weight=1)
-        entry = canvas.create_window(0, 0, anchor='nw', window=panel)
+        win_id = canvas.create_window(0, 0, anchor='nw', window=panel)
 
         def sync_scroll(_=None):
             canvas.configure(scrollregion=canvas.bbox('all'))
             need_bar = panel.winfo_reqheight() > max(1, canvas.winfo_height()) + 2
             if need_bar and not bar.winfo_ismapped():
-                bar.pack(side='right', fill='y', padx=(4, 0))
+                bar.pack(side='right', fill='y', padx=(0, 3))
             elif not need_bar and bar.winfo_ismapped():
                 bar.pack_forget()
                 canvas.yview_moveto(0.0)
 
-        def on_canvas_configure(event):
-            canvas.itemconfigure(entry, width=event.width)
+        def on_cfg(event):
+            canvas.itemconfigure(win_id, width=event.width)
             sync_scroll()
 
-        canvas.bind('<Configure>', on_canvas_configure)
+        canvas.bind('<Configure>', on_cfg)
         panel.bind('<Configure>', sync_scroll)
+        self._page_scroll_canvases[page_key] = canvas
+        return canvas, panel
 
-        def scroll(event):
-            if event.widget not in (canvas, panel) and not str(event.widget).startswith(str(panel) + '.'):
-                return
-            if canvas.yview() != (0.0, 1.0):
-                canvas.yview_scroll(-2 if event.delta > 0 else 2, 'units')
+    def _on_global_mousewheel(self, event):
+        active = getattr(self, '_active_tab', 'dub')
+        canvas = self._page_scroll_canvases.get(active)
+        if canvas is None:
+            return
+        w_cls = ''
+        try:
+            w_cls = event.widget.winfo_class()
+        except TclError:
+            return
+        if w_cls in ('Text', 'Treeview'):
+            return
+        if canvas.yview() != (0.0, 1.0):
+            canvas.yview_scroll(-2 if event.delta > 0 else 2, 'units')
 
-        self.bind('<MouseWheel>', scroll, add='+')
-        return panel
-
-    def _voice_controls(self, parent):
-        tts_row = Frame(parent, bg=THEME['card'])
-        tts_row.pack(fill='x', pady=(0, 5))
-        for idx, prov_key in enumerate(TTS_PROVIDERS):
-            tts_row.columnconfigure(idx, weight=1)
-            btn = ModernButton(
-                tts_row, text=TTS_PROVIDER_LABELS[prov_key],
-                command=lambda k=prov_key: self._select_tts_provider(k),
-                width=50, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 3, 0))
-            self._tts_pills[prov_key] = btn
-
-        row = Frame(parent, bg=THEME['card'])
-        row.pack(fill='x', pady=(0, 3))
-        row.columnconfigure(0, weight=1)
-        Label(row, text='Giọng đọc', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
-            row=0, column=0, sticky='w', padx=(0, 4), pady=(0, 3))
-        Label(row, textvariable=self._speaker_hdr_var, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
-            row=0, column=1, sticky='w', padx=(0, 4), pady=(0, 3))
-        Label(row, text='Tốc độ', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).grid(
-            row=0, column=2, sticky='w', padx=(0, 4), pady=(0, 3))
-
-        self.voice_menu = ttk.Combobox(row, values=[v.label for v in VOICES], state='readonly',
-                                       width=7, font=(UI_FONT, 9), style='Voice.TCombobox')
-        self.voice_menu.grid(row=1, column=0, sticky='ew', padx=(0, 4))
-        self.speaker_menu = ttk.Combobox(row, width=7, height=12, state='readonly',
-                                         font=(UI_FONT, 9), style='Voice.TCombobox')
-        self.speaker_menu.grid(row=1, column=1, sticky='ew', padx=(0, 4))
-        self.speed_menu = ttk.Combobox(row, values=[f'{s:g}x' for s in VOICE_SPEEDS], width=4, state='readonly',
-                                       font=(UI_FONT, 9), style='Voice.TCombobox')
-        self.speed_menu.grid(row=1, column=2, sticky='ew', padx=(0, 4))
-
-        def scroll_settings(event):
-            # Scrolling the panel must not silently change a selected speaker or speed.
-            if self.settings_canvas.yview() != (0.0, 1.0):
-                self.settings_canvas.yview_scroll(-2 if event.delta > 0 else 2, 'units')
+    def _bind_combo_no_scroll(self, combo, canvas_getter):
+        def _scroll(event):
+            cv = canvas_getter()
+            if cv is not None and cv.yview() != (0.0, 1.0):
+                cv.yview_scroll(-2 if event.delta > 0 else 2, 'units')
             return 'break'
-
-        for menu in (self.voice_menu, self.speaker_menu, self.speed_menu):
-            menu.bind('<MouseWheel>', scroll_settings)
-        self.listen_btn = ModernButton(
-            row, text='▶ Nghe thử', command=lambda: self.start(preview=True),
-            width=78, height=27, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color='#1E3A8A',
-        )
-        self.listen_btn.grid(row=1, column=3, sticky='ns')
-
-        self._tts_apikey_row = Frame(parent, bg=THEME['card'])
-        Label(self._tts_apikey_row, textvariable=self._tts_key_label_var, bg=THEME['card'], fg=THEME['muted'],
-              font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
-        tts_key_wrap, self._tts_apikey_entry = self._styled_entry(self._tts_apikey_row, self.tts_api_key, show='•')
-        tts_key_wrap.pack(side='left', fill='x', expand=True)
-        self._tts_eye_btn = ModernButton(
-            self._tts_apikey_row, text='Hiện', command=self._toggle_tts_api_key_visibility,
-            width=48, height=26, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
-        )
-        self._tts_eye_btn.pack(side='right', padx=(6, 0))
-
-        self._clone_voice_row = Frame(parent, bg=THEME['card'])
-        self._clone_voice_row.columnconfigure(0, weight=2)
-        self._clone_voice_row.columnconfigure(1, weight=2)
-        self._clone_voice_row.columnconfigure(2, weight=1)
-        self._import_clone_btn = ModernButton(
-            self._clone_voice_row, text='📂 Nạp thu âm (5–10s)', command=self._import_custom_voice,
-            width=118, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
-        )
-        self._import_clone_btn.grid(row=0, column=0, sticky='ew', padx=(0, 4))
-        self._rec_clone_btn = ModernButton(
-            self._clone_voice_row, text='🎙 Thu mic', command=self._record_custom_voice_dialog,
-            width=82, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color='#047857',
-        )
-        self._rec_clone_btn.grid(row=0, column=1, sticky='ew', padx=(0, 4))
-        self._del_clone_btn = ModernButton(
-            self._clone_voice_row, text='× Xóa', command=self._delete_selected_custom_voice,
-            width=52, height=26, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
-        )
-        self._del_clone_btn.grid(row=0, column=2, sticky='ew')
-
-        self.voice_note = Label(parent, bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8),
-                                anchor='w', justify='left', wraplength=270)
-        self.voice_note.pack(fill='x', pady=(0, 6))
-        self.voice_note.bind('<Configure>', lambda e: self.voice_note.configure(wraplength=max(1, e.width - 4)))
-        self.voice_menu.bind('<<ComboboxSelected>>', self._voice_changed)
-        self.speaker_menu.bind('<<ComboboxSelected>>', self._speaker_or_pitch_changed)
-        self.speed_menu.bind('<<ComboboxSelected>>', lambda e: self._persist_settings())
+        combo.bind('<MouseWheel>', _scroll)
 
     def _build_layout(self):
-        # Top Header Bar
-        header = Frame(self, bg=THEME['header'], padx=16, pady=10)
-        header.pack(fill='x')
-        Frame(self, bg=THEME['border'], height=1).pack(fill='x')
+        # Root horizontal shell: Fixed Left Rail + Right Workspace
+        shell = Frame(self, bg=THEME['bg'])
+        shell.pack(fill='both', expand=True)
+        shell.columnconfigure(1, weight=1)
+        shell.rowconfigure(0, weight=1)
 
-        brand = Frame(header, bg=THEME['header'])
-        brand.pack(side='left')
-        logo = Canvas(brand, width=38, height=38, bg=THEME['header'], highlightthickness=0, bd=0)
-        logo.pack(side='left', padx=(0, 10))
-        _round_rect(logo, 2, 2, 36, 36, radius=10, fill=THEME['accent'], outline=THEME['cyan'], width=1.5)
-        logo.create_polygon(15, 11, 15, 27, 27, 19, fill='#FFFFFF', outline='')
+        # ==================== LEFT NAVIGATION RAIL ====================
+        rail_outer = Frame(shell, bg=THEME['sidebar'], width=236)
+        rail_outer.grid(row=0, column=0, sticky='ns')
+        rail_outer.pack_propagate(False)
+        Frame(shell, bg=THEME['border'], width=1).grid(row=0, column=0, sticky='nse')
 
-        title_col = Frame(brand, bg=THEME['header'])
-        title_col.pack(side='left')
-        top_row = Frame(title_col, bg=THEME['header'])
-        top_row.pack(anchor='w')
-        Label(top_row, text='DoRa Studio', bg=THEME['header'], fg=THEME['text'], font=(UI_FONT, 15, 'bold')).pack(side='left')
-        badge = Frame(top_row, bg=THEME['accent_soft'], padx=7, pady=2)
-        badge.pack(side='left', padx=(8, 0), pady=(2, 0))
-        Label(badge, text=f'v{APP_VERSION}', bg=THEME['accent_soft'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack()
+        rail = Frame(rail_outer, bg=THEME['sidebar'], padx=12, pady=14)
+        rail.pack(fill='both', expand=True)
+
+        # Brand Header
+        brand = Frame(rail, bg=THEME['sidebar'])
+        brand.pack(fill='x', pady=(0, 14))
+        logo = Canvas(brand, width=36, height=36, bg=THEME['sidebar'], highlightthickness=0, bd=0)
+        logo.pack(side='left', padx=(0, 9))
+        _round_rect(logo, 2, 2, 34, 34, radius=10, fill=THEME['accent'], outline=THEME['cyan'], width=1.5)
+        logo.create_polygon(14, 11, 14, 25, 25, 18, fill='#FFFFFF', outline='')
+
+        title_col = Frame(brand, bg=THEME['sidebar'])
+        title_col.pack(side='left', fill='x', expand=True)
+        top_brand = Frame(title_col, bg=THEME['sidebar'])
+        top_brand.pack(anchor='w')
+        Label(top_brand, text='DoRa Studio', bg=THEME['sidebar'], fg=THEME['text'], font=(UI_FONT, 11, 'bold')).pack(side='left')
+        v_badge = Frame(top_brand, bg=THEME['card'], padx=5, pady=1, highlightbackground=THEME['border_strong'], highlightthickness=1)
+        v_badge.pack(side='left', padx=(5, 0))
+        Label(v_badge, text=f'v{APP_VERSION}', bg=THEME['card'], fg=THEME['cyan'], font=(MONO_FONT, 7, 'bold')).pack()
+        Label(title_col, text='AI Video Suite', bg=THEME['sidebar'], fg=THEME['dim'], font=(UI_FONT, 8)).pack(anchor='w')
+
+        Frame(rail, bg=THEME['border'], height=1).pack(fill='x', pady=(0, 12))
+
+        # Grouped Navigation Sections (5 streamlined destinations)
+        nav_body = Frame(rail, bg=THEME['sidebar'])
+        nav_body.pack(fill='both', expand=True)
+        for sec_idx, (sec_title, items) in enumerate(NAV_SECTIONS):
+            Label(
+                nav_body, text=sec_title, bg=THEME['sidebar'], fg=THEME['dim'],
+                font=(UI_FONT, 7, 'bold'), anchor='w',
+            ).pack(fill='x', padx=(6, 0), pady=(0 if sec_idx == 0 else 12, 4))
+            for key, icon, label in items:
+                nav_btn = SidebarNavItem(
+                    nav_body, icon, label, command=lambda k=key: self._switch_tab(k),
+                    parent_bg=THEME['sidebar'],
+                )
+                nav_btn.pack(fill='x', pady=2)
+                self._nav_items[key] = nav_btn
+                self._tab_pills[key] = nav_btn
+
+        # Bottom Live Engine Dock (Always visible across all pages!)
+        Frame(rail, bg=THEME['border'], height=1).pack(fill='x', pady=(10, 10))
+        dock_outer = Frame(rail, bg=THEME['border'], padx=1, pady=1)
+        dock_outer.pack(fill='x', pady=(0, 8))
+        dock = Frame(dock_outer, bg=THEME['card'], padx=10, pady=9)
+        dock.pack(fill='x')
+
+        dock_top = Frame(dock, bg=THEME['card'])
+        dock_top.pack(fill='x')
+        self._rail_dot = Canvas(dock_top, width=10, height=10, bg=THEME['card'], highlightthickness=0, bd=0)
+        self._rail_dot.pack(side='left', padx=(0, 6), pady=(2, 0))
+        self._rail_dot.create_oval(1, 1, 9, 9, fill=THEME['success'], outline='')
         Label(
-            title_col,
-            text='AI Dubbing • Text-to-Video',
-            bg=THEME['header'], fg=THEME['muted'], font=(UI_FONT, 8),
-        ).pack(anchor='w', pady=(1, 0))
-
-        # 2-Tab Segmented Switcher in Header (zero extra vertical height)
-        tab_outer = Frame(header, bg=THEME['border'], padx=1, pady=1)
-        tab_outer.pack(side='left', padx=(16, 8))
-        tab_track = Frame(tab_outer, bg=THEME['input_bg'], padx=3, pady=3)
-        tab_track.pack()
-        for t_idx, (t_key, t_label, t_w) in enumerate((
-            ('dub', '🎙 Dịch & Lồng tiếng', 146),
-            ('t2v', '🎬 Text → Video AI', 142),
-        )):
-            btn = ModernButton(
-                tab_track, text=t_label, command=lambda k=t_key: self._switch_tab(k),
-                width=t_w, height=30, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['input_bg'],
-            )
-            btn.pack(side='left', padx=(0 if t_idx == 0 else 4, 0))
-            self._tab_pills[t_key] = btn
-
-        toolbar = Frame(header, bg=THEME['header'])
-        toolbar.pack(side='right')
-        self.updatebtn = ModernButton(
-            toolbar, text='↻ Cập nhật', command=lambda: self.check_updates(manual=True),
-            width=108, height=34, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['header'],
-            border_color=THEME['input_border'],
-        )
-        self.updatebtn.pack(side='right', padx=(5, 0))
-        ModernButton(
-            toolbar, text='Lịch sử', command=self.history,
-            width=68, height=34, font=(UI_FONT, 8), parent_bg=THEME['header'],
-            border_color=THEME['input_border'],
-        ).pack(side='right', padx=(5, 0))
-        ModernButton(
-            toolbar, text='Thư mục', command=self.open_output,
-            width=80, height=34, font=(UI_FONT, 8), parent_bg=THEME['header'],
-            border_color=THEME['input_border'],
-        ).pack(side='right', padx=(5, 0))
-        ModernButton(
-            toolbar, text='▶ Xem video', command=self.preview,
-            width=96, height=34, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['header'],
-            bg_color='#132238', hover_color='#1E3A5F', fg_color=THEME['cyan'], border_color='#1E3A5F',
+            dock_top, textvariable=self._rail_title_var, bg=THEME['card'], fg=THEME['text'],
+            font=(UI_FONT, 8, 'bold'), anchor='w',
+        ).pack(side='left', fill='x', expand=True)
+        Label(
+            dock_top, textvariable=self._rail_pct_var, bg=THEME['card'], fg=THEME['cyan'],
+            font=(MONO_FONT, 8, 'bold'),
         ).pack(side='right')
 
-        # Shared Tab Container
-        self._tab_container = Frame(self, bg=THEME['bg'])
-        self._tab_container.pack(fill='both', expand=True)
+        Label(
+            dock, textvariable=self._rail_desc_var, bg=THEME['card'], fg=THEME['muted'],
+            font=(UI_FONT, 8), anchor='w', wraplength=175, justify='left',
+        ).pack(fill='x', pady=(3, 0))
 
-        # Tab 1: Dubbing & Subtitles (Main 2-Column Workspace)
-        self._dub_frame = content = Frame(self._tab_container, bg=THEME['bg'], padx=16, pady=12)
-        content.pack(fill='both', expand=True)
-        content.columnconfigure(0, weight=3, uniform='col')
-        content.columnconfigure(1, weight=2, uniform='col')
-        content.rowconfigure(0, weight=1)
+        self._rail_prog_var = DoubleVar(value=0.0)
+        self._rail_prog_wrap = Frame(dock, bg=THEME['card'])
+        RoundedProgressBar(self._rail_prog_wrap, self._rail_prog_var, height=6, parent_bg=THEME['card']).pack(fill='x', pady=(6, 4))
+        self._rail_stop_btn = ModernButton(
+            self._rail_prog_wrap, text='■ Dừng ngay', command=self._cancel_active_job,
+            bg_color='#3F1418', hover_color=THEME['danger'], fg_color='#FCA5A5', border_color=THEME['danger'],
+            width=160, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        )
+        self._rail_stop_btn.pack(fill='x')
 
-        left_col = Frame(content, bg=THEME['bg'])
-        left_col.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
-        left_col.columnconfigure(0, weight=1)
-        left_col.rowconfigure(2, weight=1)
+        self.updatebtn = ModernButton(
+            rail, text=f'↻ Cập nhật · v{APP_VERSION}', command=lambda: self.check_updates(manual=True),
+            width=196, height=34, radius=9, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['sidebar'],
+            bg_color=THEME['card'], hover_color=THEME['btn_hover'], fg_color=THEME['muted'],
+            border_color=THEME['border_strong'],
+        )
+        self.updatebtn.pack(fill='x')
 
-        right_col = Frame(content, bg=THEME['bg'])
-        right_col.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
-        right_col.columnconfigure(0, weight=1)
+        # ==================== RIGHT WORKSPACE ====================
+        right_shell = Frame(shell, bg=THEME['bg'])
+        right_shell.grid(row=0, column=1, sticky='nsew')
+        right_shell.columnconfigure(0, weight=1)
+        right_shell.rowconfigure(1, weight=1)
 
-        # Left Card 1: Sources
-        def _source_actions(bar):
+        # Clean Context Top Bar
+        topbar = Frame(right_shell, bg=THEME['header'], padx=20, pady=11)
+        topbar.grid(row=0, column=0, sticky='ew')
+        Frame(right_shell, bg=THEME['border'], height=1).grid(row=0, column=0, sticky='sew')
+
+        tb_left = Frame(topbar, bg=THEME['header'])
+        tb_left.pack(side='left', fill='x', expand=True)
+        Label(tb_left, textvariable=self._page_title_var, bg=THEME['header'], fg=THEME['text'], font=(UI_FONT, 13, 'bold')).pack(anchor='w')
+        Label(tb_left, textvariable=self._page_sub_var, bg=THEME['header'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(1, 0))
+
+        tb_right = Frame(topbar, bg=THEME['header'])
+        tb_right.pack(side='right', padx=(12, 0))
+        ModernButton(
+            tb_right, text='Thư mục', command=self.open_output,
+            width=82, height=32, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['header'],
+            bg_color=THEME['card'], hover_color=THEME['btn_hover'], border_color=THEME['border_strong'],
+        ).pack(side='right', padx=(6, 0))
+        ModernButton(
+            tb_right, text='▶ Xem gần nhất', command=self.preview,
+            width=116, height=32, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['header'],
+            bg_color=THEME['cyan_soft'], hover_color='#133C5C', fg_color=THEME['cyan'], border_color='#1D4E78',
+        ).pack(side='right')
+
+        # Page Container
+        self._tab_container = Frame(right_shell, bg=THEME['bg'])
+        self._tab_container.grid(row=1, column=0, sticky='nsew')
+
+        # Build all 5 functional pages
+        self._dub_frame = Frame(self._tab_container, bg=THEME['bg'])
+        self._page_frames['dub'] = self._dub_frame
+        self._build_dub_page(self._dub_frame)
+
+        self._t2v_frame = Frame(self._tab_container, bg=THEME['bg'], padx=18, pady=12)
+        self._page_frames['t2v'] = self._t2v_frame
+        self._build_t2v_tab(self._t2v_frame)
+
+        self._voice_frame = Frame(self._tab_container, bg=THEME['bg'])
+        self._page_frames['voice'] = self._voice_frame
+        self._build_voice_page(self._voice_frame)
+
+        self._ai_frame = Frame(self._tab_container, bg=THEME['bg'])
+        self._page_frames['ai'] = self._ai_frame
+        self._build_ai_page(self._ai_frame)
+
+        self._library_frame = Frame(self._tab_container, bg=THEME['bg'])
+        self._page_frames['library'] = self._library_frame
+        self._build_library_page(self._library_frame)
+
+        self.bind('<MouseWheel>', self._on_global_mousewheel, add='+')
+
+    # ==================== PAGE 1: DỊCH & LỒNG TIẾNG (2-CLICK STUDIO) ====================
+    def _build_dub_page(self, parent: Frame):
+        cv, panel = self._scrollable_page(parent, 'dub', padx=20, pady=14)
+        self._dub_canvas = cv
+
+        # Card 1: Hero Input & Quick Controls
+        def _src_actions(bar):
+            bg = THEME['card_alt']
             ModernButton(
                 bar, text='Dán link', command=self.paste_clipboard,
-                width=76, height=27, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
+                width=74, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=bg,
+                bg_color=THEME['input_bg'], hover_color=THEME['btn_hover'], border_color=THEME['input_border'],
             ).pack(side='left', padx=(0, 5))
             ModernButton(
-                bar, text='+ Thêm file', command=self.pick,
-                width=92, height=27, radius=7, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
-                bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'],
+                bar, text='+ Chọn file', command=self.pick,
+                width=88, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=bg,
+                bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
             ).pack(side='left', padx=(0, 5))
             ModernButton(
                 bar, text='Xóa', command=self.clear_sources,
-                width=48, height=27, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
+                width=46, height=28, radius=7, font=(UI_FONT, 8), parent_bg=bg,
+                bg_color=THEME['input_bg'], hover_color=THEME['btn_hover'], fg_color=THEME['muted'], border_color=THEME['input_border'],
             ).pack(side='left')
 
-        src_card, src_body = self._card(
-            left_col,
-            'Nguồn Video',
-            'Dán link YouTube, Douyin, TikTok... hoặc chọn file máy',
-            right_builder=_source_actions,
-            pady=10,
+        hero_card, hero_body = self._card(
+            panel,
+            'Bước 1 · Nhập nguồn Video',
+            'Dán nhiều link YouTube, Douyin, TikTok (mỗi dòng 1 link) hoặc chọn file trên máy',
+            right_builder=_src_actions,
+            pady=14,
+            accent_border=True,
         )
-        src_card.grid(row=0, column=0, sticky='ew', pady=(0, 10))
+        hero_card.grid(row=0, column=0, sticky='ew', pady=(0, 12))
 
-        src_wrap = Frame(src_body, bg=THEME['input_border'], padx=1, pady=1)
+        src_wrap = Frame(hero_body, bg=THEME['input_border'], padx=1, pady=1)
         src_wrap.pack(fill='x')
-        src_inner = Frame(src_wrap, bg=THEME['input_bg'], padx=8, pady=5)
+        src_inner = Frame(src_wrap, bg=THEME['input_bg'], padx=10, pady=6)
         src_inner.pack(fill='both', expand=True)
         self.sources = Text(
-            src_inner, height=3, wrap='none', font=(UI_FONT, 9),
+            src_inner, height=4, wrap='none', font=(MONO_FONT, 9),
             bg=THEME['input_bg'], fg=THEME['text'], insertbackground=THEME['cyan'],
             relief='flat', bd=0, highlightthickness=0,
         )
@@ -999,61 +1227,365 @@ class App(Tk):
         self.sources.bind('<KeyRelease>', lambda e: self._update_source_count())
         self._restore_placeholder()
 
-        src_meta = Frame(src_body, bg=THEME['card'])
-        src_meta.pack(fill='x', pady=(5, 0))
-        Label(src_meta, textvariable=self._source_count_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack(side='left')
-        Label(src_meta, text='Tự động tách URL sạch khi dán đoạn text chia sẻ', bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8)).pack(side='right')
+        src_meta = Frame(hero_body, bg=THEME['card_alt'])
+        src_meta.pack(fill='x', pady=(5, 10))
+        Label(src_meta, textvariable=self._source_count_var, bg=THEME['card_alt'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack(side='left')
+        Label(src_meta, text='Tự động lọc URL sạch khi dán đoạn chia sẻ Douyin / TikTok', bg=THEME['card_alt'], fg=THEME['dim'], font=(UI_FONT, 8)).pack(side='right')
 
-        # Left Card 2: AI Translator & Context Settings
-        def _translator_actions(bar):
-            self.testapibtn = ModernButton(
-                bar, text='✓ Test kết nối', command=self.test_translator,
-                width=108, height=27, radius=7, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
-                bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color='#047857',
-            )
-            self.testapibtn.pack(side='right')
+        # 3 Inline Quick-Select Tiles
+        tiles = Frame(hero_body, bg=THEME['card_alt'])
+        tiles.pack(fill='x', pady=(0, 12))
+        for col_i in range(3):
+            tiles.columnconfigure(col_i, weight=1, uniform='qtile')
 
-        tr_card, tr_body = self._card(
-            left_col,
-            'Bộ dịch AI & Ngữ cảnh',
-            'Dịch theo mạch truyện, giữ tên riêng/xưng hô & căn nhịp thoại',
-            right_builder=_translator_actions,
-            pady=10,
+        # Tile 1: Active Voice
+        t1_out = Frame(tiles, bg=THEME['border'], padx=1, pady=1)
+        t1_out.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
+        t1 = Frame(t1_out, bg=THEME['input_bg'], padx=10, pady=8)
+        t1.pack(fill='both', expand=True)
+        t1_hd = Frame(t1, bg=THEME['input_bg'])
+        t1_hd.pack(fill='x')
+        Label(t1_hd, text='Giọng lồng tiếng', bg=THEME['input_bg'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
+        v_jump = Label(t1_hd, text='Đổi giọng →', bg=THEME['input_bg'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold'), cursor='hand2')
+        v_jump.pack(side='right')
+        v_jump.bind('<Button-1>', lambda e: self._switch_tab('voice'))
+        Label(
+            t1, textvariable=self._quick_voice_var, bg=THEME['input_bg'], fg=THEME['text'],
+            font=(UI_FONT, 9, 'bold'), anchor='w',
+        ).pack(fill='x', pady=(4, 0))
+
+        # Tile 2: Quick Translation Style
+        t2_out = Frame(tiles, bg=THEME['border'], padx=1, pady=1)
+        t2_out.grid(row=0, column=1, sticky='nsew', padx=3)
+        t2 = Frame(t2_out, bg=THEME['input_bg'], padx=10, pady=8)
+        t2.pack(fill='both', expand=True)
+        t2_hd = Frame(t2, bg=THEME['input_bg'])
+        t2_hd.pack(fill='x')
+        Label(t2_hd, textvariable=self._quick_tr_var, bg=THEME['input_bg'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
+        tr_jump = Label(t2_hd, text='Bộ dịch →', bg=THEME['input_bg'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold'), cursor='hand2')
+        tr_jump.pack(side='right')
+        tr_jump.bind('<Button-1>', lambda e: (self._switch_tab('ai'), self._select_ai_subtab('translate')))
+        self._quick_style_keys = list(TRANSLATION_STYLES.keys())
+        self._quick_style_combo = ttk.Combobox(
+            t2, values=[TRANSLATION_STYLES[k][0] for k in self._quick_style_keys],
+            state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox', width=14,
         )
-        tr_card.grid(row=1, column=0, sticky='ew', pady=(0, 10))
+        self._quick_style_combo.pack(fill='x', pady=(3, 0))
+        self._quick_style_combo.bind('<<ComboboxSelected>>', self._on_quick_style_selected)
+        self._bind_combo_no_scroll(self._quick_style_combo, lambda: self._dub_canvas)
+
+        # Tile 3: Quick Quality Preset
+        t3_out = Frame(tiles, bg=THEME['border'], padx=1, pady=1)
+        t3_out.grid(row=0, column=2, sticky='nsew', padx=(6, 0))
+        t3 = Frame(t3_out, bg=THEME['input_bg'], padx=10, pady=8)
+        t3.pack(fill='both', expand=True)
+        t3_hd = Frame(t3, bg=THEME['input_bg'])
+        t3_hd.pack(fill='x')
+        Label(t3_hd, text='Chế độ xử lý', bg=THEME['input_bg'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
+        au_jump = Label(t3_hd, text='Chi tiết →', bg=THEME['input_bg'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold'), cursor='hand2')
+        au_jump.pack(side='right')
+        au_jump.bind('<Button-1>', lambda e: (self._switch_tab('ai'), self._select_ai_subtab('audio')))
+        self._quick_preset_labels = ['Siêu tốc (~2x nhanh)', 'Cân bằng (Khuyên dùng)', 'Chất lượng cao (Studio)', 'Tùy chỉnh']
+        self._quick_preset_combo = ttk.Combobox(
+            t3, values=self._quick_preset_labels, state='readonly',
+            font=(UI_FONT, 8), style='Voice.TCombobox', width=14,
+        )
+        self._quick_preset_combo.pack(fill='x', pady=(3, 0))
+        self._quick_preset_combo.bind('<<ComboboxSelected>>', self._on_quick_preset_selected)
+        self._bind_combo_no_scroll(self._quick_preset_combo, lambda: self._dub_canvas)
+
+        # Prominent Glowing Primary CTA Row
+        cta = Frame(hero_body, bg=THEME['card_alt'])
+        cta.pack(fill='x')
+        cta.columnconfigure(0, weight=4)
+        cta.columnconfigure(1, weight=1)
+        self.startbtn = ModernButton(
+            cta, text='▶   Bắt đầu Dịch & Lồng tiếng', command=self.start,
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
+            font=(UI_FONT, 11, 'bold'), height=44, radius=10, parent_bg=THEME['card_alt'], glow=True,
+        )
+        self.startbtn.grid(row=0, column=0, sticky='ew', padx=(0, 8))
+        self.stopbtn = ModernButton(
+            cta, text='■  Dừng', command=self.cancel, state='disabled',
+            bg_color=THEME['danger'], hover_color=THEME['danger_hover'], fg_color='#FFFFFF',
+            font=(UI_FONT, 10, 'bold'), width=110, height=44, radius=10, parent_bg=THEME['card_alt'],
+        )
+        self.stopbtn.grid(row=0, column=1, sticky='ew')
+
+        # Card 2: Live Pipeline & Collapsible Technical Log
+        def _prog_right(bar):
+            self._log_toggle_btn = ModernButton(
+                bar, text='Xem nhật ký ▾', command=self._toggle_log_drawer,
+                width=106, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                bg_color=THEME['input_bg'], hover_color=THEME['btn_hover'], fg_color=THEME['muted'],
+                border_color=THEME['input_border'],
+            )
+            self._log_toggle_btn.pack(side='right')
+
+        prog_card, prog_body = self._card(panel, 'Tiến trình xử lý', right_builder=_prog_right, pady=12)
+        prog_card.grid(row=1, column=0, sticky='ew')
+
+        bar_top = Frame(prog_body, bg=THEME['card'])
+        bar_top.pack(fill='x', pady=(0, 6))
+        Label(bar_top, textvariable=self.status, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'bold')).pack(side='left')
+        Label(bar_top, textvariable=self._pct_label_var, bg=THEME['card'], fg=THEME['cyan'], font=(MONO_FONT, 10, 'bold')).pack(side='right')
+
+        self.progressbar = RoundedProgressBar(prog_body, self.progress, height=10, parent_bg=THEME['card'])
+        self.progressbar.pack(fill='x', pady=(0, 10))
+
+        self.stepper = PipelineStepper(prog_body, parent_bg=THEME['card'])
+        self.stepper.pack(fill='x')
+
+        # Collapsible Console Log Drawer (hidden by default for minimal calm, auto-opens on error!)
+        self._log_drawer = Frame(prog_body, bg=THEME['card'])
+        log_wrap = Frame(self._log_drawer, bg=THEME['border'], padx=1, pady=1)
+        log_wrap.pack(fill='both', expand=True, pady=(10, 0))
+        log_inner = Frame(log_wrap, bg=THEME['input_bg'])
+        log_inner.pack(fill='both', expand=True)
+        self.log = Text(
+            log_inner, height=8, wrap='word', font=(MONO_FONT, 8),
+            bg=THEME['input_bg'], fg='#CBD5E1', state='disabled',
+            relief='flat', bd=0, padx=10, pady=6, highlightthickness=0,
+        )
+        self.log.tag_configure('info', foreground='#CBD5E1')
+        self.log.tag_configure('video', foreground=THEME['cyan'], font=(MONO_FONT, 8, 'bold'))
+        self.log.tag_configure('ok', foreground='#6EE7B7')
+        self.log.tag_configure('warn', foreground='#FCD34D')
+        self.log.tag_configure('err', foreground='#FCA5A5')
+        log_bar = ttk.Scrollbar(log_inner, command=self.log.yview, style='Dark.Vertical.TScrollbar')
+        self.log.configure(yscrollcommand=log_bar.set)
+        log_bar.pack(side='right', fill='y')
+        self.log.pack(side='left', fill='both', expand=True)
+
+    # ==================== PAGE 3: PHÒNG GIỌNG NÓI (VOICE & CLONE STUDIO) ====================
+    def _build_voice_page(self, parent: Frame):
+        cv, panel = self._scrollable_page(parent, 'voice', padx=20, pady=14)
+        self.settings_canvas = cv
+
+        # Hero Card: Active Voice + Live Animated Audio Waveform
+        def _hero_play(bar):
+            self.listen_btn = ModernButton(
+                bar, text='▶  Nghe thử giọng', command=lambda: self.start(preview=True),
+                width=162, height=34, radius=9, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card_alt'],
+                bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF', glow=True,
+            )
+            self.listen_btn.pack(side='right')
+
+        wave_card, wave_body = self._card(
+            panel, '', '', right_builder=None, pady=14, accent_border=True,
+        )
+        wave_card.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+
+        wh_top = Frame(wave_body, bg=THEME['card_alt'])
+        wh_top.pack(fill='x', pady=(0, 10))
+        wh_left = Frame(wh_top, bg=THEME['card_alt'])
+        wh_left.pack(side='left', fill='x', expand=True)
+        wh_meta = Frame(wh_left, bg=THEME['card_alt'])
+        wh_meta.pack(anchor='w')
+        Label(wh_meta, text='GIỌNG ĐANG KÍCH HOẠT', bg=THEME['card_alt'], fg=THEME['cyan'], font=(UI_FONT, 7, 'bold')).pack(side='left')
+        Label(wh_meta, textvariable=self._voice_hero_badge_var, bg=THEME['input_bg'], fg=THEME['success'],
+              font=(MONO_FONT, 8, 'bold'), padx=7, pady=1).pack(side='left', padx=(8, 0))
+        Label(wh_left, textvariable=self._voice_hero_title_var, bg=THEME['card_alt'], fg=THEME['text'],
+              font=(UI_FONT, 13, 'bold')).pack(anchor='w', pady=(2, 0))
+        wh_right = Frame(wh_top, bg=THEME['card_alt'])
+        wh_right.pack(side='right')
+        _hero_play(wh_right)
+
+        wave_box = Frame(wave_body, bg=THEME['border'], padx=1, pady=1)
+        wave_box.pack(fill='x')
+        wave_in = Frame(wave_box, bg=THEME['input_bg'], padx=10, pady=6)
+        wave_in.pack(fill='x')
+        self._wave_canvas = VoiceWaveCanvas(wave_in, height=52, parent_bg=THEME['input_bg'])
+        self._wave_canvas.pack(fill='x')
+
+        # Card 2: TTS Engine Selector + Spacious Voice Controls + Clone Library
+        cfg_card, cfg_body = self._card(
+            panel,
+            'Công cụ Lồng tiếng & Hồ sơ Giọng mẫu',
+            'Chọn Clone giọng Offline (VieNeu 48kHz) hoặc các bộ giọng Việt có sẵn · Tự lưu cục bộ',
+            pady=14,
+        )
+        cfg_card.grid(row=1, column=0, sticky='ew')
+
+        tts_row = Frame(cfg_body, bg=THEME['card'])
+        tts_row.pack(fill='x', pady=(0, 12))
+        for idx, prov_key in enumerate(TTS_PROVIDERS):
+            tts_row.columnconfigure(idx, weight=1, uniform='ttsp')
+            btn = ModernButton(
+                tts_row, text=TTS_PROVIDER_LABELS[prov_key],
+                command=lambda k=prov_key: self._select_tts_provider(k),
+                width=92, height=34, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 6, 0))
+            self._tts_pills[prov_key] = btn
+
+        # Spacious 3-column selector row (NEVER clips Turbo 48k / Nano Nhanh!)
+        row = Frame(cfg_body, bg=THEME['card'])
+        row.pack(fill='x', pady=(0, 8))
+        row.columnconfigure(0, weight=5)
+        row.columnconfigure(1, weight=3)
+        row.columnconfigure(2, weight=2)
+        Label(row, text='Giọng đọc', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold')).grid(
+            row=0, column=0, sticky='w', padx=(0, 8), pady=(0, 4))
+        Label(row, textvariable=self._speaker_hdr_var, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold')).grid(
+            row=0, column=1, sticky='w', padx=(0, 8), pady=(0, 4))
+        Label(row, text='Tốc độ', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold')).grid(
+            row=0, column=2, sticky='w', pady=(0, 4))
+
+        self.voice_menu = ttk.Combobox(row, values=[v.label for v in VOICES], state='readonly',
+                                       width=24, font=(UI_FONT, 9), style='Voice.TCombobox')
+        self.voice_menu.grid(row=1, column=0, sticky='ew', padx=(0, 8))
+        self.speaker_menu = ttk.Combobox(row, width=14, height=12, state='readonly',
+                                         font=(UI_FONT, 9), style='Voice.TCombobox')
+        self.speaker_menu.grid(row=1, column=1, sticky='ew', padx=(0, 8))
+        self.speed_menu = ttk.Combobox(row, values=[f'{s:g}x' for s in VOICE_SPEEDS], width=8, state='readonly',
+                                       font=(UI_FONT, 9), style='Voice.TCombobox')
+        self.speed_menu.grid(row=1, column=2, sticky='ew')
+
+        for menu in (self.voice_menu, self.speaker_menu, self.speed_menu):
+            self._bind_combo_no_scroll(menu, lambda: self.settings_canvas)
+
+        # API Key Row (FPT / Viettel)
+        self._tts_apikey_row = Frame(cfg_body, bg=THEME['card'])
+        Label(self._tts_apikey_row, textvariable=self._tts_key_label_var, bg=THEME['card'], fg=THEME['muted'],
+              font=(UI_FONT, 8, 'bold')).pack(side='left', padx=(0, 8))
+        tts_key_wrap, self._tts_apikey_entry = self._styled_entry(self._tts_apikey_row, self.tts_api_key, show='•')
+        tts_key_wrap.pack(side='left', fill='x', expand=True)
+        self._tts_eye_btn = ModernButton(
+            self._tts_apikey_row, text='Hiện', command=self._toggle_tts_api_key_visibility,
+            width=54, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        )
+        self._tts_eye_btn.pack(side='right', padx=(6, 0))
+
+        # Clone Voice Action Row + Visual Profile Cards (VieNeu)
+        self._clone_voice_row = Frame(cfg_body, bg=THEME['card'])
+        clone_btns = Frame(self._clone_voice_row, bg=THEME['card'])
+        clone_btns.pack(fill='x', pady=(4, 8))
+        clone_btns.columnconfigure(0, weight=3)
+        clone_btns.columnconfigure(1, weight=3)
+        clone_btns.columnconfigure(2, weight=2)
+        self._import_clone_btn = ModernButton(
+            clone_btns, text='+ Nạp file thu âm (5–10s)', command=self._import_custom_voice,
+            width=180, height=34, radius=8, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
+        )
+        self._import_clone_btn.grid(row=0, column=0, sticky='ew', padx=(0, 8))
+        self._rec_clone_btn = ModernButton(
+            clone_btns, text='● Thu trực tiếp từ Micro', command=self._record_custom_voice_dialog,
+            width=165, height=34, radius=8, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color=THEME['success'],
+        )
+        self._rec_clone_btn.grid(row=0, column=1, sticky='ew', padx=(0, 8))
+        self._del_clone_btn = ModernButton(
+            clone_btns, text='× Xóa giọng đã chọn', command=self._delete_selected_custom_voice,
+            width=130, height=34, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        )
+        self._del_clone_btn.grid(row=0, column=2, sticky='ew')
+
+        self._voice_cards_frame = Frame(self._clone_voice_row, bg=THEME['card'])
+        self._voice_cards_frame.pack(fill='x', pady=(2, 4))
+
+        self.voice_note = Label(cfg_body, bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8),
+                                anchor='w', justify='left', wraplength=680)
+        self.voice_note.pack(fill='x', pady=(6, 0))
+        self.voice_note.bind('<Configure>', lambda e: self.voice_note.configure(wraplength=max(1, e.width - 4)))
+        self.voice_menu.bind('<<ComboboxSelected>>', self._voice_changed)
+        self.speaker_menu.bind('<<ComboboxSelected>>', self._speaker_or_pitch_changed)
+        self.speed_menu.bind('<<ComboboxSelected>>', lambda e: (self._persist_settings(), self._sync_quick_summaries()))
+
+    # ==================== PAGE 4: AI & XUẤT VIDEO (SMART PRESETS + 3 SUB-TABS) ====================
+    def _build_ai_page(self, parent: Frame):
+        cv, panel = self._scrollable_page(parent, 'ai', padx=20, pady=14)
+        self._ai_canvas = cv
+
+        # 3 One-Click Smart Preset Cards
+        preset_row = Frame(panel, bg=THEME['bg'])
+        preset_row.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+        for idx, (pkey, ptitle, pbadge, pdesc) in enumerate(SMART_PRESETS):
+            preset_row.columnconfigure(idx, weight=1, uniform='preset')
+            outer = Frame(preset_row, bg=THEME['border'], padx=1, pady=1, cursor='hand2')
+            outer.grid(row=0, column=idx, sticky='nsew', padx=(0 if idx == 0 else 8, 0))
+            inner = Frame(outer, bg=THEME['card'], padx=12, pady=10, cursor='hand2')
+            inner.pack(fill='both', expand=True)
+            hd = Frame(inner, bg=THEME['card'], cursor='hand2')
+            hd.pack(fill='x')
+            t_lbl = Label(hd, text=ptitle, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'bold'), cursor='hand2')
+            t_lbl.pack(side='left')
+            b_lbl = Label(hd, text=pbadge, bg=THEME['input_bg'], fg=THEME['cyan'], font=(MONO_FONT, 7, 'bold'), padx=6, pady=1, cursor='hand2')
+            b_lbl.pack(side='right')
+            d_lbl = Label(inner, text=pdesc, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8), anchor='w', justify='left', wraplength=240, cursor='hand2')
+            d_lbl.pack(fill='x', pady=(4, 0))
+            d_lbl.bind('<Configure>', lambda e, lbl=d_lbl: lbl.configure(wraplength=max(100, e.width - 4)))
+            for w in (outer, inner, hd, t_lbl, b_lbl, d_lbl):
+                w.bind('<Button-1>', lambda e, k=pkey: self._apply_preset(k))
+            self._preset_cards[pkey] = {'outer': outer, 'inner': inner, 'hd': hd, 'title': t_lbl, 'badge': b_lbl, 'desc': d_lbl}
+
+        # Main Card with 3 Clean Segmented Sub-Tabs
+        ai_card, ai_body = self._card(panel, '', '', pady=14)
+        ai_card.grid(row=1, column=0, sticky='ew')
+
+        sub_track = Frame(ai_body, bg=THEME['input_bg'], padx=4, pady=4, highlightbackground=THEME['border'], highlightthickness=1)
+        sub_track.pack(fill='x', pady=(0, 14))
+        for idx, (sk, slabel) in enumerate((
+            ('translate', 'Bộ dịch AI & Ngữ cảnh'),
+            ('audio', 'Âm thanh & Phụ đề MP4'),
+            ('t2v', 'Video AI & Hậu kỳ'),
+        )):
+            sub_track.columnconfigure(idx, weight=1, uniform='aisub')
+            btn = ModernButton(
+                sub_track, text=slabel, command=lambda k=sk: self._select_ai_subtab(k),
+                width=140, height=32, radius=7, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['input_bg'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            self._ai_subtab_btns[sk] = btn
+
+        self._ai_sub_container = Frame(ai_body, bg=THEME['card'])
+        self._ai_sub_container.pack(fill='both', expand=True)
+
+        # ---- SUB-TAB 1: BỘ DỊCH AI & NGỮ CẢNH ----
+        tr_body = Frame(self._ai_sub_container, bg=THEME['card'])
+        self._ai_subtab_frames['translate'] = tr_body
+
+        tr_head = Frame(tr_body, bg=THEME['card'])
+        tr_head.pack(fill='x', pady=(0, 8))
+        Label(tr_head, text='Nhà cung cấp Bộ dịch AI (tự lưu cục bộ)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold')).pack(side='left')
+        self.testapibtn = ModernButton(
+            tr_head, text='✓ Test kết nối', command=self.test_translator,
+            width=118, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color=THEME['success'],
+        )
+        self.testapibtn.pack(side='right')
 
         prov_row = Frame(tr_body, bg=THEME['card'])
-        prov_row.pack(fill='x', pady=(0, 7))
+        prov_row.pack(fill='x', pady=(0, 10))
         for idx, prov_key in enumerate(TRANSLATOR_PROVIDERS):
-            prov_row.columnconfigure(idx, weight=1)
+            prov_row.columnconfigure(idx, weight=1, uniform='trp')
             btn = ModernButton(
                 prov_row, text=TRANSLATOR_LABELS[prov_key],
                 command=lambda k=prov_key: self._select_provider(k),
-                width=120, height=30, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=120, height=34, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 5, 0))
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 6, 0))
             self._provider_pills[prov_key] = btn
 
-        style_row = Frame(tr_body, bg=THEME['card'])
-        style_row.pack(fill='x', pady=(0, 7))
-        Label(style_row, text='Phong cách:', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
-        style_pills_wrap = Frame(style_row, bg=THEME['card'])
-        style_pills_wrap.pack(side='left', fill='x', expand=True)
+        Label(tr_body, text='Phong cách dịch & Xưng hô', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold')).pack(anchor='w', pady=(0, 5))
+        style_pills_wrap = Frame(tr_body, bg=THEME['card'])
+        style_pills_wrap.pack(fill='x', pady=(0, 10))
         for idx, (s_key, (s_label, _)) in enumerate(TRANSLATION_STYLES.items()):
-            style_pills_wrap.columnconfigure(idx, weight=1)
+            style_pills_wrap.columnconfigure(idx, weight=1, uniform='trs')
             btn = ModernButton(
                 style_pills_wrap, text=s_label,
                 command=lambda k=s_key: self._select_style(k),
-                width=94, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=100, height=30, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 6, 0))
             self._style_pills[s_key] = btn
 
         self._trans_fields_frame = Frame(tr_body, bg=THEME['card'])
         self._trans_fields_frame.pack(fill='x')
 
         self._model_url_row = Frame(self._trans_fields_frame, bg=THEME['card'])
-        self._model_url_row.pack(fill='x', pady=(0, 6))
+        self._model_url_row.pack(fill='x', pady=(0, 8))
 
         self._model_box = Frame(self._model_url_row, bg=THEME['card'])
         self._model_box.pack(side='left', fill='x', expand=True)
@@ -1080,167 +1612,593 @@ class App(Tk):
         Label(self._context_row, text='Bộ phim', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
         self.series_combo = ttk.Combobox(
             self._context_row, textvariable=self.translator_series,
-            values=list_series_names(), width=14, font=(UI_FONT, 8), style='Voice.TCombobox',
+            values=list_series_names(), width=18, font=(UI_FONT, 9), style='Voice.TCombobox',
         )
         self.series_combo.pack(side='left')
         self.series_combo.bind('<<ComboboxSelected>>', lambda e: self._persist_settings())
+        self._bind_combo_no_scroll(self.series_combo, lambda: self._ai_canvas)
         self._series_del_btn = ModernButton(
             self._context_row, text='×', command=self._clear_or_delete_series,
-            width=24, height=26, radius=6, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
+            width=26, height=28, radius=6, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
         )
-        self._series_del_btn.pack(side='left', padx=(4, 8))
+        self._series_del_btn.pack(side='left', padx=(4, 10))
         Label(self._context_row, text='Ghi chú', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
         ctx_wrap, self._context_entry = self._styled_entry(self._context_row, self.translator_context)
         ctx_wrap.pack(side='left', fill='x', expand=True)
 
         self._translator_hint_label = Label(
             tr_body, textvariable=self._translator_hint_var,
-            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='w', justify='left', wraplength=420,
+            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='w', justify='left', wraplength=660,
         )
-        self._translator_hint_label.pack(fill='x', pady=(5, 0))
+        self._translator_hint_label.pack(fill='x', pady=(6, 10))
         self._translator_hint_label.bind(
             '<Configure>',
             lambda e: self._translator_hint_label.configure(wraplength=max(1, e.width - 4)),
         )
 
-        # Left Card 3: Progress & Console
-        prog_card, prog_body = self._card(left_col, 'Tiến trình & Nhật ký', pady=10)
-        prog_card.grid(row=2, column=0, sticky='nsew')
+        Frame(tr_body, bg=THEME['border'], height=1).pack(fill='x', pady=(2, 8))
+        self._toggle_row(tr_body, 'Cho AI xem hình ảnh video', 'Gemini nhìn nhân vật & chữ Trung in trên hình để xưng hô chuẩn', self.translator_vision, active_color=THEME['cyan'])
+        self._toggle_row(tr_body, 'Tự rà soát & chuẩn hóa bản dịch', 'Đọc lại toàn bài để chỉnh xưng hô & câu sượng', self.translator_proofread, active_color=THEME['success'])
+        self._toggle_row(tr_body, 'Xem & sửa phụ đề trước khi lồng tiếng', 'Tạm dừng mở bảng song ngữ trước khi đọc và xuất video', self.review_subtitles, active_color=THEME['warning'])
 
-        self.stepper = PipelineStepper(prog_body, parent_bg=THEME['card'])
-        self.stepper.pack(fill='x', pady=(0, 8))
+        # ---- SUB-TAB 2: ÂM THANH & PHỤ ĐỀ MP4 ----
+        au_body = Frame(self._ai_sub_container, bg=THEME['card'])
+        self._ai_subtab_frames['audio'] = au_body
 
-        bar_top = Frame(prog_body, bg=THEME['card'])
-        bar_top.pack(fill='x', pady=(0, 5))
-        Label(bar_top, textvariable=self.status, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 9, 'bold')).pack(side='left')
-        Label(bar_top, textvariable=self._pct_label_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 10, 'bold')).pack(side='right')
-
-        self.progressbar = RoundedProgressBar(prog_body, self.progress, height=10, parent_bg=THEME['card'])
-        self.progressbar.pack(fill='x', pady=(0, 8))
-
-        log_wrap = Frame(prog_body, bg=THEME['border'], padx=1, pady=1)
-        log_wrap.pack(fill='both', expand=True)
-        log_inner = Frame(log_wrap, bg=THEME['input_bg'])
-        log_inner.pack(fill='both', expand=True)
-        self.log = Text(
-            log_inner, height=5, wrap='word', font=(MONO_FONT, 9),
-            bg=THEME['input_bg'], fg='#CBD5E1', state='disabled',
-            relief='flat', bd=0, padx=10, pady=6, highlightthickness=0,
-        )
-        self.log.tag_configure('info', foreground='#CBD5E1')
-        self.log.tag_configure('video', foreground=THEME['cyan'], font=(MONO_FONT, 9, 'bold'))
-        self.log.tag_configure('ok', foreground='#6EE7B7')
-        self.log.tag_configure('warn', foreground='#FCD34D')
-        self.log.tag_configure('err', foreground='#FCA5A5')
-        log_bar = ttk.Scrollbar(log_inner, command=self.log.yview, style='Dark.Vertical.TScrollbar')
-        self.log.configure(yscrollcommand=log_bar.set)
-        log_bar.pack(side='right', fill='y')
-        self.log.pack(side='left', fill='both', expand=True)
-
-        settings = self._settings_panel(right_col)
-        # Right Card 1: Paths & Cookies
-        path_card, path_body = self._card(settings, 'Lưu trữ & Tải Link', pady=9)
-        path_card.grid(row=0, column=0, sticky='ew', pady=(0, 8))
-
-        Label(path_body, text='Thư mục lưu kết quả', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
-        out_row = Frame(path_body, bg=THEME['card'])
-        out_row.pack(fill='x', pady=(0, 6))
-        out_wrap, _ = self._styled_entry(out_row, self.output)
-        out_wrap.pack(side='left', fill='x', expand=True)
-        ModernButton(
-            out_row, text='Chọn', command=self.pick_out,
-            width=64, height=29, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
-        ).pack(side='right', padx=(8, 0))
-
-        Label(path_body, text='Cookies yt-dlp (tùy chọn, nếu cần đăng nhập)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
-        ck_row = Frame(path_body, bg=THEME['card'])
-        ck_row.pack(fill='x')
-        ck_wrap, _ = self._styled_entry(ck_row, self.cookies)
-        ck_wrap.pack(side='left', fill='x', expand=True)
-        ModernButton(
-            ck_row, text='Chọn', command=self.pick_cookies,
-            width=64, height=29, radius=7, font=(UI_FONT, 9), parent_bg=THEME['card'],
-        ).pack(side='right', padx=(8, 0))
-
-        # Right Card 2: AI & Export Settings
-        cfg_card, cfg_body = self._card(settings, 'Giọng đọc, Nhận diện & Xuất Video', pady=9)
-        cfg_card.grid(row=1, column=0, sticky='ew', pady=(0, 4))
-
-        self._voice_controls(cfg_body)
-        Label(cfg_body, text='Mô hình nhận diện giọng nói (Whisper CPU)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 4))
-        pill_row = Frame(cfg_body, bg=THEME['card'])
-        pill_row.pack(fill='x', pady=(0, 6))
+        Label(au_body, text='Mô hình nhận diện giọng nói (Whisper CPU)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold')).pack(anchor='w', pady=(0, 6))
+        pill_row = Frame(au_body, bg=THEME['card'])
+        pill_row.pack(fill='x', pady=(0, 12))
         for idx, (val, caption) in enumerate((('tiny', 'Nhanh'), ('base', 'Cân bằng'), ('small', 'Chuẩn'), ('medium', 'Cao'))):
-            pill_row.columnconfigure(idx, weight=1)
+            pill_row.columnconfigure(idx, weight=1, uniform='whp')
             btn = ModernButton(
                 pill_row, text=f'{caption}\n{val}', command=lambda v=val: self.whisper.set(v),
-                width=64, height=34, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=80, height=38, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 6, 0))
             self._whisper_pills[val] = btn
 
-        Label(cfg_body, text='Nhạc nền gốc', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
-        music_pill_row = Frame(cfg_body, bg=THEME['card'])
-        music_pill_row.pack(fill='x', pady=(0, 4))
+        Label(au_body, text='Tách nhạc nền gốc', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold')).pack(anchor='w', pady=(0, 5))
+        music_pill_row = Frame(au_body, bg=THEME['card'])
+        music_pill_row.pack(fill='x', pady=(0, 10))
         for idx, m_key in enumerate(MUSIC_MODES):
-            music_pill_row.columnconfigure(idx, weight=1)
+            music_pill_row.columnconfigure(idx, weight=1, uniform='mmp')
             btn = ModernButton(
                 music_pill_row, text=MUSIC_MODE_LABELS[m_key],
                 command=lambda k=m_key: self._select_music_mode(k),
-                width=72, height=26, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+                width=90, height=32, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 6, 0))
             self._music_pills[m_key] = btn
 
-        music_head = Frame(cfg_body, bg=THEME['card'])
-        music_head.pack(fill='x', pady=(2, 0))
+        sliders = Frame(au_body, bg=THEME['card'])
+        sliders.pack(fill='x', pady=(0, 10))
+        sliders.columnconfigure(0, weight=1, uniform='sld')
+        sliders.columnconfigure(1, weight=1, uniform='sld')
+
+        s1 = Frame(sliders, bg=THEME['card'])
+        s1.grid(row=0, column=0, sticky='ew', padx=(0, 10))
+        music_head = Frame(s1, bg=THEME['card'])
+        music_head.pack(fill='x')
         Label(music_head, text='Âm lượng nhạc nền', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
-        Label(music_head, textvariable=self._music_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
-        ModernSlider(cfg_body, self.music, from_=0, to=100, integer=False, height=18, parent_bg=THEME['card']).pack(fill='x', pady=(1, 3))
+        Label(music_head, textvariable=self._music_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(MONO_FONT, 9, 'bold')).pack(side='right')
+        ModernSlider(s1, self.music, from_=0, to=100, integer=False, height=22, parent_bg=THEME['card']).pack(fill='x', pady=(2, 0))
 
-        self._toggle_row(cfg_body, 'Cho AI xem hình ảnh video', 'Gemini nhìn nhân vật & chữ Trung in trên hình', self.translator_vision, active_color=THEME['cyan'])
-        self._toggle_row(cfg_body, 'Tự rà soát & chuẩn hóa bản dịch', 'Đọc lại toàn bài để chỉnh xưng hô & câu sượng', self.translator_proofread, active_color=THEME['success'])
-        self._toggle_row(cfg_body, 'Xem & sửa phụ đề trước khi lồng tiếng', 'Tạm dừng mở bảng song ngữ trước khi xuất video', self.review_subtitles, active_color=THEME['warning'])
-        self._toggle_row(cfg_body, 'Gắn phụ đề tiếng Việt cứng', 'Tự căn cỡ chữ chuẩn cho khung dọc & ngang', self.burn, active_color=THEME['accent'])
-        self._toggle_row(cfg_body, 'Giữ độ phân giải gốc (tối đa 1080p)', 'Không ép phóng to video 720p · Tự dùng GPU nếu có', self.keep_resolution, active_color=THEME['success'])
-        self._toggle_row(cfg_body, 'Xuất thêm bản sạch (không phụ đề)', 'Tắt đi để render nhanh gấp đôi và tiết kiệm đĩa', self.export_clean, active_color=THEME['accent'])
-
-        mask_head = Frame(cfg_body, bg=THEME['card'])
-        mask_head.pack(fill='x', pady=(2, 0))
+        s2 = Frame(sliders, bg=THEME['card'])
+        s2.grid(row=0, column=1, sticky='ew', padx=(10, 0))
+        mask_head = Frame(s2, bg=THEME['card'])
+        mask_head.pack(fill='x')
         Label(mask_head, text='Che dải đen phụ đề gốc phía dưới', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left')
-        Label(mask_head, textvariable=self._mask_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
-        ModernSlider(cfg_body, self.mask, from_=0, to=40, integer=True, height=18, accent=THEME['warning'], parent_bg=THEME['card']).pack(fill='x', pady=(1, 0))
+        Label(mask_head, textvariable=self._mask_pct_var, bg=THEME['card'], fg=THEME['warning'], font=(MONO_FONT, 9, 'bold')).pack(side='right')
+        ModernSlider(s2, self.mask, from_=0, to=40, integer=True, height=22, accent=THEME['warning'], parent_bg=THEME['card']).pack(fill='x', pady=(2, 0))
 
-        # Right Action Buttons
-        cta = Frame(right_col, bg=THEME['bg'])
-        cta.grid(row=1, column=0, sticky='ew')
-        cta.columnconfigure(0, weight=3)
-        cta.columnconfigure(1, weight=1)
-        self.startbtn = ModernButton(
-            cta, text='▶   Bắt đầu xử lý', command=self.start,
-            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
-            font=(UI_FONT, 11, 'bold'), height=46, radius=10, parent_bg=THEME['bg'],
-        )
-        self.startbtn.grid(row=0, column=0, sticky='ew', padx=(0, 8))
-        self.stopbtn = ModernButton(
-            cta, text='■  Dừng', command=self.cancel, state='disabled',
-            bg_color=THEME['danger'], hover_color=THEME['danger_hover'], fg_color='#FFFFFF',
-            font=(UI_FONT, 10, 'bold'), width=96, height=46, radius=10, parent_bg=THEME['bg'],
-        )
-        self.stopbtn.grid(row=0, column=1, sticky='ew')
+        Frame(au_body, bg=THEME['border'], height=1).pack(fill='x', pady=(4, 8))
+        self._toggle_row(au_body, 'Gắn phụ đề tiếng Việt cứng', 'Tự căn cỡ chữ chuẩn cho khung dọc (9:16) & ngang (16:9)', self.burn, active_color=THEME['accent'])
+        self._toggle_row(au_body, 'Giữ độ phân giải gốc (tối đa 1080p)', 'Không ép phóng to video 720p · Tự dùng GPU phần cứng nếu có', self.keep_resolution, active_color=THEME['success'])
+        self._toggle_row(au_body, 'Xuất thêm bản sạch (không phụ đề)', 'Tắt đi để render nhanh gấp đôi và tiết kiệm dung lượng ổ đĩa', self.export_clean, active_color=THEME['accent'])
 
-        # Tab 2: Text-to-Video Storyboard Studio
-        self._t2v_frame = Frame(self._tab_container, bg=THEME['bg'], padx=16, pady=10)
-        self._build_t2v_tab(self._t2v_frame)
+        # ---- SUB-TAB 3: VIDEO AI & HẬU KỲ (TEXT -> VIDEO) ----
+        t2v_cfg = Frame(self._ai_sub_container, bg=THEME['card'])
+        self._ai_subtab_frames['t2v'] = t2v_cfg
 
-        # Footer note
-        footer = Frame(self, bg=THEME['bg'], padx=18, pady=5)
-        footer.pack(fill='x')
         Label(
-            footer,
-            text='Cấu hình & API key được lưu cục bộ trên máy tại %LOCALAPPDATA%\\DoRaStudio\\. Chỉ xử lý nội dung có quyền sử dụng.',
-            bg=THEME['bg'], fg=THEME['dim'], font=(UI_FONT, 8),
-        ).pack(side='left')
+            t2v_cfg, text='Nhà cung cấp Video API (tùy chọn nếu bạn tạo clip 0đ trên muse.ai / Flow)',
+            bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8, 'bold'),
+        ).pack(anchor='w', pady=(0, 6))
+        t2v_prov_row = Frame(t2v_cfg, bg=THEME['card'])
+        t2v_prov_row.pack(fill='x', pady=(0, 10))
+        for idx, p_key in enumerate(T2V_PROVIDERS):
+            t2v_prov_row.columnconfigure(idx, weight=1, uniform='t2vp')
+            btn = ModernButton(
+                t2v_prov_row, text=T2V_PROVIDER_LABELS[p_key],
+                command=lambda k=p_key: self._select_t2v_provider(k),
+                width=160, height=34, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            )
+            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 6, 0))
+            self._t2v_provider_pills[p_key] = btn
+
+        cred_row = Frame(t2v_cfg, bg=THEME['card'])
+        cred_row.pack(fill='x', pady=(0, 10))
+        Label(cred_row, text='Model', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+        m_wrap, _ = self._styled_entry(cred_row, self.t2v_model)
+        m_wrap.pack(side='left', fill='x', expand=True, padx=(0, 10))
+        Label(cred_row, text='API Key', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+        k_wrap, self._t2v_key_entry = self._styled_entry(cred_row, self.t2v_api_key, show='•')
+        k_wrap.pack(side='left', fill='x', expand=True)
+        self._t2v_eye_btn = ModernButton(
+            cred_row, text='Hiện', command=self._toggle_t2v_key_visibility,
+            width=50, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        )
+        self._t2v_eye_btn.pack(side='left', padx=(6, 0))
+
+        spec_grid = Frame(t2v_cfg, bg=THEME['card'])
+        spec_grid.pack(fill='x', pady=(0, 10))
+        for ci in range(4):
+            spec_grid.columnconfigure(ci, weight=1, uniform='t2vsp')
+
+        for ci, (lbl, var, vals, attr) in enumerate((
+            ('Tỷ lệ khung', self.t2v_ratio, list(T2V_ASPECT_RATIOS), 't2v_ratio_combo'),
+            ('Thời lượng / cảnh', self.t2v_duration, [f'{d}s' for d in T2V_DURATIONS], 't2v_dur_combo'),
+            ('Độ phân giải', self.t2v_resolution, list(T2V_RESOLUTIONS), 't2v_res_combo'),
+            ('Âm thanh gốc clip', self.t2v_orig_vol, ['0%', '15%', '25%', '40%', '60%', '100%'], 't2v_vol_combo'),
+        )):
+            col = Frame(spec_grid, bg=THEME['card'])
+            col.grid(row=0, column=ci, sticky='ew', padx=(0 if ci == 0 else 8, 0))
+            Label(col, text=lbl, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
+            cb = ttk.Combobox(col, textvariable=var, values=vals, width=9, state='readonly', font=(UI_FONT, 9), style='Voice.TCombobox')
+            cb.pack(fill='x')
+            cb.bind('<<ComboboxSelected>>', lambda e: (self._t2v_persist_settings(), self._sync_quick_summaries()))
+            self._bind_combo_no_scroll(cb, lambda: self._ai_canvas)
+            setattr(self, attr, cb)
+
+        Frame(t2v_cfg, bg=THEME['border'], height=1).pack(fill='x', pady=(2, 8))
+        self._toggle_row(t2v_cfg, 'Tự động ghép sau khi tạo API', 'Tự ghép các cảnh thành video hoàn chỉnh ngay khi sinh xong', self.t2v_auto_merge, active_color=THEME['success'])
+        self._toggle_row(t2v_cfg, 'Lồng tiếng Việt theo lời dẫn', 'Tự động đọc lời dẫn Tiếng Việt của từng cảnh bằng giọng đã chọn', self.t2v_add_narration, active_color=THEME['cyan'])
+        self._toggle_row(t2v_cfg, 'Gắn phụ đề Tiếng Việt khi ghép MP4', 'Tự động tạo SRT và gắn phụ đề sắc nét vào video ghép', self.t2v_burn_sub, active_color=THEME['warning'])
+
+        self._select_ai_subtab('translate')
+
+    # ==================== PAGE 5: THƯ VIỆN & HỆ THỐNG ====================
+    def _build_library_page(self, parent: Frame):
+        cv, panel = self._scrollable_page(parent, 'library', padx=20, pady=14)
+        self._library_canvas = cv
+
+        # Card 1: Version & Quick Update Hero
+        def _upd_action(bar):
+            ModernButton(
+                bar, text='↻ Kiểm tra cập nhật', command=lambda: self.check_updates(manual=True),
+                width=182, height=34, radius=9, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card_alt'],
+                bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF', glow=True,
+            ).pack(side='right')
+
+        ver_card, _ = self._card(
+            panel,
+            f'DoRa Studio v{APP_VERSION}',
+            f'Lõi Runtime v{RUNTIME_VERSION} (VieNeu-TTS + Whisper + Demucs + FFmpeg) · Hỗ trợ bản vá nhanh 2 giây',
+            right_builder=_upd_action,
+            pady=13,
+            accent_border=True,
+        )
+        ver_card.grid(row=0, column=0, sticky='ew', pady=(0, 12))
+
+        # Card 2: Embedded History Table
+        def _hist_actions(bar):
+            ModernButton(
+                bar, text='↻ Làm mới', command=lambda: self._refresh_embedded_history(silent=False),
+                width=82, height=27, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            ).pack(side='right')
+
+        hist_card, hist_body = self._card(
+            panel,
+            'Lịch sử video đã xử lý',
+            'Nhấn đúp vào dòng để mở thư mục kết quả hoặc bấm Xem video bên dưới',
+            right_builder=_hist_actions,
+            pady=12,
+        )
+        hist_card.grid(row=1, column=0, sticky='ew', pady=(0, 12))
+
+        s_row = Frame(hist_body, bg=THEME['card'])
+        s_row.pack(fill='x', pady=(0, 8))
+        Label(s_row, text='Tìm nhanh:', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 6))
+        sw, _ = self._styled_entry(s_row, self._history_search_var)
+        sw.pack(side='left', fill='x', expand=True)
+
+        cols = ('date', 'status', 'source', 'out')
+        tree_wrap = Frame(hist_body, bg=THEME['border'], padx=1, pady=1)
+        tree_wrap.pack(fill='x')
+        self._history_tree = ttk.Treeview(tree_wrap, columns=cols, show='headings', height=7, style='Dark.Treeview')
+        for col, caption, width, minw in zip(
+            cols,
+            ['Thời gian UTC', 'Trạng thái', 'Nguồn', 'Thư mục kết quả'],
+            [124, 82, 194, 200],
+            [95, 70, 120, 120],
+        ):
+            self._history_tree.heading(col, text=caption)
+            self._history_tree.column(col, width=width, minwidth=minw, stretch=True)
+        h_bar = ttk.Scrollbar(tree_wrap, command=self._history_tree.yview, style='Dark.Vertical.TScrollbar')
+        self._history_tree.configure(yscrollcommand=h_bar.set)
+        h_bar.pack(side='right', fill='y')
+        self._history_tree.pack(side='left', fill='both', expand=True)
+        self._history_tree.bind('<Double-1>', lambda e: self._open_selected_history_folder())
+
+        h_btns = Frame(hist_body, bg=THEME['card'])
+        h_btns.pack(fill='x', pady=(8, 0))
+        ModernButton(
+            h_btns, text='▶ Xem video đã chọn', command=self._play_selected_history_video,
+            width=148, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
+        ).pack(side='right')
+        ModernButton(
+            h_btns, text='Mở thư mục', command=self._open_selected_history_folder,
+            width=102, height=30, radius=8, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        ).pack(side='right', padx=(0, 8))
+
+        # Card 3: Storage Paths, Cookies & Hardware Acceleration
+        path_card, path_body = self._card(
+            panel,
+            'Thư mục lưu trữ, Cookies & Hiệu năng',
+            'Cấu hình, giọng mẫu & API key lưu hoàn toàn cục bộ tại %LOCALAPPDATA%\\DoRaStudio\\',
+            pady=12,
+        )
+        path_card.grid(row=2, column=0, sticky='ew')
+
+        for lbl_txt, var, pick_cmd in (
+            ('Thư mục xuất video (Dịch & Lồng tiếng)', self.output, self.pick_out),
+            ('Thư mục xuất dự án (Text → Video AI)', self.t2v_output, self._t2v_pick_output),
+            ('Tệp Cookies yt-dlp (tùy chọn, nếu tải video cần đăng nhập)', self.cookies, self.pick_cookies),
+        ):
+            Label(path_body, text=lbl_txt, bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 3))
+            r = Frame(path_body, bg=THEME['card'])
+            r.pack(fill='x', pady=(0, 8))
+            ew, _ = self._styled_entry(r, var)
+            ew.pack(side='left', fill='x', expand=True)
+            ModernButton(
+                r, text='Chọn', command=pick_cmd,
+                width=66, height=29, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            ).pack(side='right', padx=(8, 0))
+
+        Frame(path_body, bg=THEME['border'], height=1).pack(fill='x', pady=(2, 8))
+        self._toggle_row(
+            path_body,
+            'Tự động dùng GPU phần cứng khi xuất MP4',
+            'Ưu tiên NVENC (NVIDIA) / QuickSync (Intel) / AMF (AMD), tự lùi về CPU nếu không hỗ trợ',
+            self.hw_encode, active_color=THEME['success'],
+        )
+
+        data_row = Frame(path_body, bg=THEME['card'])
+        data_row.pack(fill='x', pady=(8, 0))
+        Label(
+            data_row, text=f'Thư mục dữ liệu & mô hình: {DATA}',
+            bg=THEME['card'], fg=THEME['dim'], font=(MONO_FONT, 8), anchor='w',
+        ).pack(side='left', fill='x', expand=True)
+        ModernButton(
+            data_row, text='Mở thư mục dữ liệu', command=self._open_data_dir,
+            width=136, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
+        ).pack(side='right')
+
+    # ==================== SIDEBAR & STUDIO SYNCHRONIZATION HELPERS ====================
+    def _toggle_log_drawer(self, *, force_open: bool | None = None):
+        next_open = (not self._log_open) if force_open is None else bool(force_open)
+        if next_open == self._log_open:
+            return
+        self._log_open = next_open
+        if next_open:
+            self._log_drawer.pack(fill='both', expand=True)
+            self._log_toggle_btn.configure(text='Thu gọn nhật ký ▴')
+        else:
+            self._log_drawer.pack_forget()
+            self._log_toggle_btn.configure(text='Xem nhật ký ▾')
+
+    def _select_ai_subtab(self, sub_key: str):
+        if sub_key not in self._ai_subtab_frames:
+            return
+        self._active_ai_subtab = sub_key
+        for k, btn in self._ai_subtab_btns.items():
+            if k == sub_key:
+                btn.configure(
+                    bg_color=THEME['accent_soft'], hover_color='#1E3A8A',
+                    fg_color=THEME['cyan'], border_color=THEME['cyan'],
+                )
+            else:
+                btn.configure(
+                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
+                    fg_color=THEME['muted'], border_color=THEME['input_bg'],
+                )
+        for k, frame in self._ai_subtab_frames.items():
+            if k == sub_key:
+                if not frame.winfo_ismapped():
+                    frame.pack(fill='both', expand=True)
+            else:
+                frame.pack_forget()
+
+    def _detect_active_preset(self) -> str:
+        w = self.whisper.get()
+        m = self.music_mode.get()
+        rev = bool(self.review_subtitles.get())
+        if w in ('tiny', 'base') and m in ('fast', 'off') and not rev:
+            return 'fast'
+        if w == 'small' and m == 'demucs' and not rev:
+            return 'balanced'
+        if w == 'medium' and m == 'demucs':
+            return 'max'
+        return 'custom'
+
+    def _apply_preset(self, preset_key: str):
+        if preset_key == 'fast':
+            self.whisper.set('base')
+            self._select_music_mode('fast')
+            self.keep_resolution.set(True)
+            self.export_clean.set(False)
+            self.review_subtitles.set(False)
+            msg = 'Đã áp dụng chế độ Siêu tốc (Whisper base · Tách nhạc nhanh 2s).'
+        elif preset_key == 'balanced':
+            self.whisper.set('small')
+            self._select_music_mode('demucs')
+            self.translator_vision.set(True)
+            self.translator_proofread.set(True)
+            self.keep_resolution.set(True)
+            self.review_subtitles.set(False)
+            msg = 'Đã áp dụng chế độ Cân bằng (Whisper small · Demucs · Dịch & Rà soát).'
+        elif preset_key == 'max':
+            self.whisper.set('medium')
+            self._select_music_mode('demucs')
+            self.translator_vision.set(True)
+            self.translator_proofread.set(True)
+            self.review_subtitles.set(True)
+            msg = 'Đã áp dụng chế độ Chất lượng Studio (Whisper medium · Duyệt phụ đề).'
+        else:
+            return
+        self._persist_settings()
+        self._sync_preset_indicators()
+        self._sync_quick_summaries()
+        self.status.set(msg)
+
+    def _sync_preset_indicators(self):
+        active = self._detect_active_preset()
+        for key, widgets in getattr(self, '_preset_cards', {}).items():
+            is_on = (key == active)
+            bg = THEME['accent_soft'] if is_on else THEME['card']
+            border = THEME['cyan'] if is_on else THEME['border']
+            try:
+                widgets['outer'].configure(bg=border)
+                widgets['inner'].configure(bg=bg)
+                widgets['hd'].configure(bg=bg)
+                widgets['title'].configure(bg=bg, fg=THEME['cyan'] if is_on else THEME['text'])
+                widgets['desc'].configure(bg=bg)
+                widgets['badge'].configure(bg=THEME['accent'] if is_on else THEME['input_bg'],
+                                           fg='#FFFFFF' if is_on else THEME['cyan'])
+            except TclError:
+                pass
+        if hasattr(self, '_quick_preset_combo'):
+            idx_map = {'fast': 0, 'balanced': 1, 'max': 2, 'custom': 3}
+            try:
+                self._quick_preset_combo.current(idx_map.get(active, 3))
+            except TclError:
+                pass
+
+    def _on_quick_style_selected(self, _=None):
+        idx = self._quick_style_combo.current()
+        if 0 <= idx < len(self._quick_style_keys):
+            self._select_style(self._quick_style_keys[idx])
+
+    def _on_quick_preset_selected(self, _=None):
+        idx = self._quick_preset_combo.current()
+        keys = ('fast', 'balanced', 'max')
+        if 0 <= idx < len(keys):
+            self._apply_preset(keys[idx])
+
+    def _sync_quick_summaries(self):
+        # Sync Active Voice summary on Dub page + Voice Hero card
+        prov = getattr(self, '_active_tts_provider', 'piper')
+        prov_label = TTS_PROVIDER_LABELS.get(prov, prov)
+        voice_label = ''
+        sub_label = ''
+        try:
+            if hasattr(self, 'voice_menu'):
+                voice_label = self.voice_menu.get()
+            if hasattr(self, 'speaker_menu'):
+                sub_val = self.speaker_menu.get()
+                if sub_val and sub_val != '—':
+                    sub_label = sub_val
+        except TclError:
+            pass
+        short_v = voice_label or prov_label
+        if len(short_v) > 26:
+            short_v = short_v[:25] + '…'
+        if hasattr(self, '_quick_voice_var'):
+            self._quick_voice_var.set(f'{short_v}' + (f' · {sub_label}' if sub_label and prov == 'vieneu' else ''))
+        if hasattr(self, '_voice_hero_title_var'):
+            self._voice_hero_title_var.set(voice_label or prov_label)
+        if hasattr(self, '_voice_hero_badge_var'):
+            badge_map = {
+                'vieneu': f'Offline · {sub_label or "48kHz"}',
+                'edge': 'Online Neural · Free',
+                'piper': 'Offline CPU · 67 giọng',
+                'fpt': 'FPT.AI API',
+                'viettel': 'Viettel AI API',
+            }
+            self._voice_hero_badge_var.set(badge_map.get(prov, prov_label))
+
+        # Sync Translator summary + Quick Style Combobox
+        tr_prov = getattr(self, '_active_provider', 'gemini')
+        if hasattr(self, '_quick_tr_var'):
+            self._quick_tr_var.set(f'Dịch: {TRANSLATOR_LABELS.get(tr_prov, tr_prov)}')
+        if hasattr(self, '_quick_style_combo'):
+            cur_s = self.translator_style.get()
+            if cur_s in getattr(self, '_quick_style_keys', ()):
+                try:
+                    self._quick_style_combo.current(self._quick_style_keys.index(cur_s))
+                except TclError:
+                    pass
+
+        # Sync T2V summary chip
+        if hasattr(self, '_t2v_summary_var'):
+            nar = 'Lồng Việt' if self.t2v_add_narration.get() else 'Không lồng'
+            sub = ' + Phụ đề' if self.t2v_burn_sub.get() else ''
+            self._t2v_summary_var.set(
+                f'Hậu kỳ: {self.t2v_ratio.get()} · {self.t2v_resolution.get()} · {nar}{sub} · Âm gốc {self.t2v_orig_vol.get()} →'
+            )
+
+    def _render_voice_profile_cards(self):
+        if not hasattr(self, '_voice_cards_frame'):
+            return
+        for child in self._voice_cards_frame.winfo_children():
+            child.destroy()
+        if getattr(self, '_active_tts_provider', '') != 'vieneu':
+            return
+        choices = getattr(self, '_vieneu_choices', [])
+        cur_idx = self.voice_menu.current() if hasattr(self, 'voice_menu') else 0
+        if not choices:
+            return
+        Label(
+            self._voice_cards_frame, text='Chọn nhanh hồ sơ giọng VieNeu:',
+            bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8),
+        ).pack(anchor='w', pady=(0, 5))
+        grid = Frame(self._voice_cards_frame, bg=THEME['card'])
+        grid.pack(fill='x')
+        cols = 3
+        for ci in range(cols):
+            grid.columnconfigure(ci, weight=1, uniform='vcard')
+        for idx, (code, label) in enumerate(choices[:9]):
+            is_sel = (idx == cur_idx)
+            is_custom = code.startswith(CUSTOM_VOICE_PREFIX)
+            bdr = THEME['cyan'] if is_sel else (THEME['violet'] if is_custom else THEME['border'])
+            bg = THEME['accent_soft'] if is_sel else THEME['input_bg']
+            card = Frame(grid, bg=bdr, padx=1, pady=1, cursor='hand2')
+            card.grid(row=idx // cols, column=idx % cols, sticky='nsew',
+                      padx=(0 if idx % cols == 0 else 6, 0), pady=(0, 6))
+            box = Frame(card, bg=bg, padx=9, pady=7, cursor='hand2')
+            box.pack(fill='both', expand=True)
+            name_lbl = Label(
+                box, text=label, bg=bg, fg=THEME['cyan'] if is_sel else THEME['text'],
+                font=(UI_FONT, 8, 'bold'), anchor='w', cursor='hand2',
+            )
+            name_lbl.pack(fill='x')
+            sub_txt = 'Mẫu cá nhân · Đang chọn' if (is_custom and is_sel) else (
+                'Mẫu cá nhân · Offline' if is_custom else ('Đang chọn' if is_sel else 'Mẫu có sẵn · 48kHz')
+            )
+            sub_lbl = Label(
+                box, text=sub_txt, bg=bg, fg=THEME['success'] if is_custom else THEME['dim'],
+                font=(UI_FONT, 7), anchor='w', cursor='hand2',
+            )
+            sub_lbl.pack(fill='x', pady=(2, 0))
+
+            def _pick_idx(_e=None, i=idx):
+                if getattr(self, '_busy', False):
+                    return
+                self.voice_menu.current(i)
+                self._voice_changed()
+
+            for w in (card, box, name_lbl, sub_lbl):
+                w.bind('<Button-1>', _pick_idx)
+
+    def _sync_rail_dock(self):
+        dot = getattr(self, '_rail_dot', None)
+        if not isinstance(dot, Canvas):
+            return
+        try:
+            dub_busy = bool(getattr(self, '_busy', False))
+            t2v_busy = bool(getattr(self, '_t2v_busy', False))
+            active_busy = dub_busy or t2v_busy
+            dot.delete('all')
+            dot.create_oval(1, 1, 9, 9, fill=THEME['cyan'] if active_busy else THEME['success'], outline='')
+            if dub_busy:
+                pct = max(0.0, min(100.0, float(self.progress.get())))
+                self._rail_prog_var.set(pct)
+                self._rail_title_var.set('Đang xử lý video…')
+                self._rail_pct_var.set(f'{int(round(pct))}%')
+                st = self.status.get().strip()
+                self._rail_desc_var.set(st[:48] + ('…' if len(st) > 48 else ''))
+                if not self._rail_prog_wrap.winfo_ismapped():
+                    self._rail_prog_wrap.pack(fill='x')
+            elif t2v_busy:
+                pct = max(0.0, min(100.0, float(self.t2v_progress.get())))
+                self._rail_prog_var.set(pct)
+                self._rail_title_var.set('Đang chạy Text→Video…')
+                self._rail_pct_var.set(f'{int(round(pct))}%')
+                st = self.t2v_status_var.get().strip()
+                self._rail_desc_var.set(st[:48] + ('…' if len(st) > 48 else ''))
+                if not self._rail_prog_wrap.winfo_ismapped():
+                    self._rail_prog_wrap.pack(fill='x')
+            else:
+                self._rail_prog_var.set(0.0)
+                self._rail_title_var.set('Hệ thống sẵn sàng')
+                self._rail_pct_var.set('')
+                gpu_txt = 'GPU Tự động' if self.hw_encode.get() else 'CPU'
+                self._rail_desc_var.set(f'Lưu cục bộ · {gpu_txt}')
+                if self._rail_prog_wrap.winfo_ismapped():
+                    self._rail_prog_wrap.pack_forget()
+        except TclError:
+            pass
+
+    def _cancel_active_job(self):
+        if getattr(self, '_busy', False):
+            self.cancel()
+        elif getattr(self, '_t2v_busy', False):
+            self.t2v_cancel()
+
+    def _open_data_dir(self):
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            open_path(DATA)
+        except Exception as exc:
+            messagebox.showerror('Thư mục dữ liệu', str(exc), parent=self)
+
+    def _refresh_embedded_history(self, *, silent: bool = True):
+        if not hasattr(self, '_history_tree'):
+            return
+        try:
+            with connect_history(timeout=0.1) as db:
+                rows = db.execute(
+                    "SELECT created, status, source, COALESCE(output,'') FROM jobs ORDER BY id DESC LIMIT 300"
+                ).fetchall()
+        except (sqlite3.Error, OSError) as exc:
+            if not silent:
+                messagebox.showerror('Lịch sử', f'Không đọc được lịch sử: {exc}', parent=self)
+            return
+        self._history_rows_cache = rows
+        self._filter_embedded_history()
+
+    def _filter_embedded_history(self):
+        if not hasattr(self, '_history_tree'):
+            return
+        q = self._history_search_var.get().strip().lower()
+        tree = self._history_tree
+        try:
+            for item in tree.get_children():
+                tree.delete(item)
+            for row in self._history_rows_cache:
+                if q and not any(q in str(cell).lower() for cell in row):
+                    continue
+                tree.insert('', END, values=row)
+        except TclError:
+            pass
+
+    def _selected_history_folder(self) -> Path | None:
+        if not hasattr(self, '_history_tree') or not self._history_tree.selection():
+            return None
+        vals = self._history_tree.item(self._history_tree.selection()[0], 'values')
+        if len(vals) < 4 or not vals[3]:
+            return None
+        p = Path(vals[3])
+        return p if p.exists() else None
+
+    def _open_selected_history_folder(self):
+        folder = self._selected_history_folder()
+        if not folder:
+            messagebox.showinfo('Thư mục', 'Hãy chọn một dòng lịch sử có thư mục còn tồn tại.', parent=self)
+            return
+        open_path(folder)
+
+    def _play_selected_history_video(self):
+        folder = self._selected_history_folder()
+        if not folder:
+            messagebox.showinfo('Xem video', 'Hãy chọn một dòng trong danh sách lịch sử trước.', parent=self)
+            return
+        for name in ('video_vi_sub.mp4', 'video_vi_clean.mp4', 'final_merged.mp4'):
+            if (folder / name).is_file():
+                open_path(folder / name)
+                return
+        messagebox.showinfo('Xem video', 'Thư mục này chưa có tệp video hoàn chỉnh.', parent=self)
 
     def _stash_current_provider(self):
         prov = getattr(self, '_active_provider', None)
@@ -1387,6 +2345,7 @@ class App(Tk):
         self.translator_base_url.set(saved.get('base_url') or PROVIDER_DEFAULTS[provider]['base_url'])
         self.translator_api_key.set(saved.get('api_key', ''))
         self._sync_translator_ui()
+        self._sync_quick_summaries()
         self._persist_settings()
 
     def _select_style(self, style_key: str):
@@ -1394,6 +2353,7 @@ class App(Tk):
             return
         self.translator_style.set(style_key)
         self._sync_translator_ui()
+        self._sync_quick_summaries()
         self._persist_settings()
 
     def _toggle_api_key_visibility(self):
@@ -1523,6 +2483,7 @@ class App(Tk):
         try:
             pct = max(0.0, min(100.0, float(self.progress.get())))
             self._pct_label_var.set(f'{pct:.0f}%')
+            self._sync_rail_dock()
         except (TclError, ValueError, TypeError):
             pass
 
@@ -1583,14 +2544,16 @@ class App(Tk):
             self.cookies.set(path)
 
     def append(self, text):
+        saw_err = False
         self.log.configure(state='normal')
         try:
             for line in str(text).splitlines():
                 lower = line.lower()
                 if line.startswith('--- Video'):
                     tag = 'video'
-                elif 'lỗi' in lower or 'thất bại' in lower:
+                elif ('lỗi' in lower and '0 lỗi' not in lower) or 'thất bại' in lower:
                     tag = 'err'
+                    saw_err = True
                 elif 'cảnh báo' in lower:
                     tag = 'warn'
                 elif any(k in lower for k in ('hoàn tất', 'thành công', 'sẵn sàng', 'đã áp dụng')):
@@ -1604,6 +2567,8 @@ class App(Tk):
             self.log.see(END)
         finally:
             self.log.configure(state='disabled')
+        if saw_err and hasattr(self, '_toggle_log_drawer'):
+            self._toggle_log_drawer(force_open=True)
 
     def _toggle_tts_api_key_visibility(self):
         self._show_tts_api_key = not self._show_tts_api_key
@@ -1617,7 +2582,7 @@ class App(Tk):
                 if val == 'edge':
                     color, bg = THEME['success'], THEME['success_soft']
                 elif val == 'vieneu':
-                    color, bg = '#C4B5FD', '#2E1065'
+                    color, bg = THEME['violet'], THEME['violet_soft']
                 else:
                     color, bg = THEME['cyan'], THEME['accent_soft']
                 btn.configure(bg_color=bg, hover_color=bg, fg_color=color, border_color=color)
@@ -1678,7 +2643,7 @@ class App(Tk):
             )
             m_idx = next((i for i, (code, _) in enumerate(VIENEU_MODES) if code == self._vieneu_mode), 0)
             self.speaker_menu.current(m_idx)
-            self._clone_voice_row.pack(fill='x', pady=(3, 3), before=self.voice_note)
+            self._clone_voice_row.pack(fill='x', pady=(4, 4), before=self.voice_note)
             self._sync_clone_buttons()
             self._update_online_voice_note()
         else:
@@ -1701,9 +2666,11 @@ class App(Tk):
                 self.speaker_menu.current(0)
                 self._tts_key_label_var.set('FPT Key' if provider == 'fpt' else 'Token')
                 self.tts_api_key.set(saved.get('api_key', ''))
-                self._tts_apikey_row.pack(fill='x', pady=(3, 2), before=self.voice_note)
+                self._tts_apikey_row.pack(fill='x', pady=(4, 4), before=self.voice_note)
             self._update_online_voice_note()
 
+        self._render_voice_profile_cards()
+        self._sync_quick_summaries()
         if persist:
             self._persist_settings()
 
@@ -1912,6 +2879,7 @@ class App(Tk):
 
     def _speaker_or_pitch_changed(self, event=None):
         self._stash_current_tts()
+        self._sync_quick_summaries()
         self._persist_settings()
 
     def _voice_changed(self, event=None, *, persist: bool = True):
@@ -1928,7 +2896,9 @@ class App(Tk):
             self._stash_current_tts()
             if prov == 'vieneu':
                 self._sync_clone_buttons()
+                self._render_voice_profile_cards()
             self._update_online_voice_note()
+        self._sync_quick_summaries()
         if persist:
             self._persist_settings()
 
@@ -2108,6 +3078,8 @@ class App(Tk):
             self.progress.set(0)
             self.last = None
             self.stepper.set_state(0)
+        elif isinstance(getattr(self, '_wave_canvas', None), VoiceWaveCanvas):
+            self._wave_canvas.set_active(True)
         try:
             if thread_kwargs:
                 self.worker = threading.Thread(
@@ -2119,18 +3091,28 @@ class App(Tk):
         except (RuntimeError, OSError, MemoryError) as exc:
             self.worker = None
             self._voice_busy(False)
+            if isinstance(getattr(self, '_wave_canvas', None), VoiceWaveCanvas):
+                self._wave_canvas.set_active(False)
             self.updatebtn.configure(state='normal')
             self.startbtn.configure(state='normal')
             self.stopbtn.configure(state='disabled')
             self.status.set('Không thể bắt đầu xử lý.')
+            if isinstance(getattr(self, '_rail_dot', None), Canvas):
+                self._sync_rail_dock()
             messagebox.showerror('DoRa Studio', f'Không khởi tạo được luồng xử lý. Chi tiết: {exc}')
             return
         self.status.set('Đang chuẩn bị giọng…' if preview else 'Đang xử lý…')
+        if isinstance(getattr(self, '_rail_dot', None), Canvas):
+            self._sync_rail_dock()
 
     def cancel(self):
         self.stop.set()
         self.stopbtn.configure(state='disabled')
         self.status.set('Đang dừng tác vụ…')
+        if isinstance(getattr(self, '_wave_canvas', None), VoiceWaveCanvas):
+            self._wave_canvas.set_active(False)
+        if isinstance(getattr(self, '_rail_dot', None), Canvas):
+            self._sync_rail_dock()
         pending = getattr(self, '_pending_review', None)
         if pending is not None:
             evt, result = pending
@@ -2430,6 +3412,8 @@ class App(Tk):
                 self._open_subtitle_review_dialog(*values['review_subtitles'])
             if 'done' in values:
                 self._voice_busy(False)
+                if isinstance(getattr(self, '_wave_canvas', None), VoiceWaveCanvas):
+                    self._wave_canvas.set_active(False)
                 self._refresh_series_combo()
                 self.startbtn.configure(state='normal')
                 self.stopbtn.configure(state='disabled')
@@ -2443,6 +3427,10 @@ class App(Tk):
                         self.stepper.set_state(len(PIPELINE_STEPS))
                     elif 'lỗi' in done_text and '0 lỗi' not in done_text:
                         self.stepper.set_state(max(0, getattr(self.stepper, '_active', 0)), failed=True)
+                if isinstance(getattr(self, '_rail_dot', None), Canvas):
+                    self._sync_rail_dock()
+                if isinstance(getattr(self, '_history_tree', None), ttk.Treeview) and getattr(self, '_active_tab', '') == 'library':
+                    self._refresh_embedded_history(silent=True)
             if 'progress' in values:
                 self.progress.set(values['progress'])
             if 'done' not in values and 'status' in values and not self.stop.is_set():
@@ -2452,8 +3440,12 @@ class App(Tk):
                     idx = _step_index_from_status(st)
                     if idx >= 0:
                         self.stepper.set_state(idx)
+                if isinstance(getattr(self, '_rail_dot', None), Canvas):
+                    self._sync_rail_dock()
             if 'done' not in values and 'preview_status' in values and not self.stop.is_set():
                 self.status.set(values['preview_status'])
+                if isinstance(getattr(self, '_rail_dot', None), Canvas):
+                    self._sync_rail_dock()
             if lines:
                 self.append('\n'.join(lines)[-65536:])
             if 'translator_tested' in values:
@@ -2526,7 +3518,7 @@ class App(Tk):
                 fg_color='#0F172A', border_color=THEME['warning'],
             )
         if not manual:
-            self.append(f'Có bản cập nhật mới v{info.new_version}. Bấm nút "★ v{info.new_version}" góc trên phải để nâng cấp.')
+            self.append(f'Có bản cập nhật mới v{info.new_version}. Bấm nút "★ v{info.new_version}" ở thanh bên trái để nâng cấp.')
             return
         self.status.set(f'Có bản cập nhật mới v{info.new_version}')
         if info.mode == 'patch':
@@ -2742,290 +3734,231 @@ class App(Tk):
     # ==================== TAB SWITCHER & TEXT-TO-VIDEO STUDIO ====================
 
     def _switch_tab(self, tab_key: str):
-        if tab_key not in ('dub', 't2v'):
+        if tab_key not in NAV_PAGES:
             return
         self._active_tab = tab_key
-        for key, btn in self._tab_pills.items():
+        for key, item in self._nav_items.items():
+            item.set_active(key == tab_key)
+        title, sub = NAV_META[tab_key]
+        self._page_title_var.set(title)
+        self._page_sub_var.set(sub)
+        for key, frame in self._page_frames.items():
             if key == tab_key:
-                btn.configure(
-                    bg_color=THEME['accent'], hover_color=THEME['accent_hover'],
-                    fg_color='#FFFFFF', border_color=THEME['cyan'],
-                )
+                if not frame.winfo_ismapped():
+                    frame.pack(fill='both', expand=True)
             else:
-                btn.configure(
-                    bg_color=THEME['input_bg'], hover_color=THEME['btn'],
-                    fg_color=THEME['muted'], border_color=THEME['input_bg'],
-                )
-        if tab_key == 'dub':
-            self._t2v_frame.pack_forget()
-            if not self._dub_frame.winfo_ismapped():
-                self._dub_frame.pack(fill='both', expand=True)
+                frame.pack_forget()
+        if tab_key == 'library':
+            self._refresh_embedded_history(silent=True)
+        elif tab_key == 'voice':
+            self._render_voice_profile_cards()
+        self._sync_quick_summaries()
+
+    def _toggle_t2v_consistency(self):
+        self._t2v_cons_open = not self._t2v_cons_open
+        if self._t2v_cons_open:
+            self._t2v_cons_body.pack(fill='x', pady=(6, 0))
+            self._t2v_cons_toggle.configure(text='▾ Đồng nhất nhân vật & Tiền tố chung (Prefix · Characters)')
         else:
-            self._dub_frame.pack_forget()
-            if not self._t2v_frame.winfo_ismapped():
-                self._t2v_frame.pack(fill='both', expand=True)
+            self._t2v_cons_body.pack_forget()
+            self._t2v_cons_toggle.configure(text='▸ Đồng nhất nhân vật & Tiền tố chung (Prefix · Characters) — bấm để chỉnh')
+
+    def _t2v_open_project_menu(self):
+        btn = getattr(self, '_t2v_proj_btn', None)
+        if btn is None:
+            return
+        menu = Menu(
+            self, tearoff=0,
+            bg=THEME['card_alt'], fg=THEME['text'],
+            activebackground=THEME['accent'], activeforeground='#FFFFFF',
+            bd=1, relief='flat', font=(UI_FONT, 9),
+        )
+        menu.add_command(label='Xuất Prompt sạch (.txt) cho muse.ai', command=self.t2v_export_clean_prompts)
+        menu.add_separator()
+        menu.add_command(label='Nạp kịch bản (.txt)…', command=self.t2v_import_txt)
+        menu.add_command(label='Xuất kịch bản (.txt)…', command=self.t2v_export_txt)
+        menu.add_command(label='Tải mẫu kịch bản (.txt)…', command=self.t2v_download_sample)
+        menu.add_separator()
+        menu.add_command(label='Lưu dự án (.json)…', command=self.t2v_save_project)
+        menu.add_command(label='Mở dự án (.json)…', command=self.t2v_load_project)
+        menu.add_separator()
+        menu.add_command(label='Hướng dẫn quy trình 0đ muse.ai & Flow', command=self.t2v_show_guide)
+        menu.add_command(label='Xóa hết cảnh', command=self.t2v_clear_all)
+        try:
+            menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height() + 2)
+        finally:
+            menu.grab_release()
 
     def _build_t2v_tab(self, parent: Frame):
         parent.columnconfigure(0, weight=1)
         parent.rowconfigure(1, weight=1)
 
-        # Top 2-column setup row
-        top_grid = Frame(parent, bg=THEME['bg'])
-        top_grid.grid(row=0, column=0, sticky='ew', pady=(0, 8))
-        top_grid.columnconfigure(0, weight=1, uniform='t2v_top')
-        top_grid.columnconfigure(1, weight=1, uniform='t2v_top')
+        # Compact Step 1 Hero Bar: YouTube/Video -> AI Storyboard
+        def _t2v_cfg_chip(bar):
+            chip = Label(
+                bar, textvariable=self._t2v_summary_var,
+                bg=THEME['input_bg'], fg=THEME['cyan'],
+                font=(UI_FONT, 8, 'bold'), padx=9, pady=4,
+                highlightbackground=THEME['border_strong'], highlightthickness=1, cursor='hand2',
+            )
+            chip.pack(side='right')
+            chip.bind('<Button-1>', lambda e: (self._switch_tab('ai'), self._select_ai_subtab('t2v')))
 
-        # Top-Left Card: YouTube/Video Script -> AI Storyboard
         script_card, script_body = self._card(
-            top_grid,
-            'Kịch bản từ YouTube / Video → Chia cảnh AI',
-            'Dán link YouTube hoặc chọn file video để tự đọc kịch bản & sinh chuỗi prompt nhiều cảnh',
-            pady=8,
+            parent,
+            'Bước 1 · Đọc kịch bản từ YouTube / Video → Chia cảnh AI',
+            'Tự đọc phụ đề YouTube (~3s) hoặc Whisper → sinh chuỗi prompt đồng nhất nhân vật',
+            right_builder=_t2v_cfg_chip,
+            pady=10,
+            accent_border=True,
         )
-        script_card.grid(row=0, column=0, sticky='nsew', padx=(0, 6))
+        script_card.grid(row=0, column=0, sticky='ew', pady=(0, 10))
 
-        src_row = Frame(script_body, bg=THEME['card'])
-        src_row.pack(fill='x', pady=(0, 6))
+        src_row = Frame(script_body, bg=THEME['card_alt'])
+        src_row.pack(fill='x', pady=(0, 7))
         src_wrap, _ = self._styled_entry(src_row, self.t2v_source_url)
         src_wrap.pack(side='left', fill='x', expand=True)
         ModernButton(
             src_row, text='Dán', command=self._t2v_paste_url,
-            width=46, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
-        ).pack(side='left', padx=(5, 0))
+            width=48, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+            bg_color=THEME['input_bg'], hover_color=THEME['btn_hover'], border_color=THEME['input_border'],
+        ).pack(side='left', padx=(6, 0))
         ModernButton(
             src_row, text='File', command=self._t2v_pick_source_file,
-            width=46, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
-        ).pack(side='left', padx=(4, 0))
+            width=48, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+            bg_color=THEME['input_bg'], hover_color=THEME['btn_hover'], border_color=THEME['input_border'],
+        ).pack(side='left', padx=(5, 0))
 
-        opt_row = Frame(script_body, bg=THEME['card'])
-        opt_row.pack(fill='x', pady=(0, 5))
-        Label(opt_row, text='Số cảnh', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
+        opt_row = Frame(script_body, bg=THEME['card_alt'])
+        opt_row.pack(fill='x')
+        Label(opt_row, text='Số cảnh', bg=THEME['card_alt'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
         self.t2v_count_combo = ttk.Combobox(
             opt_row, textvariable=self.t2v_scene_count, values=list(T2V_SCENE_COUNTS),
-            width=8, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
+            width=9, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
         )
-        self.t2v_count_combo.pack(side='left', padx=(0, 8))
+        self.t2v_count_combo.pack(side='left', padx=(0, 10))
         self.t2v_count_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
 
-        Label(opt_row, text='Phong cách', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
+        Label(opt_row, text='Phong cách', bg=THEME['card_alt'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 5))
         self._t2v_style_keys = list(T2V_VISUAL_STYLES.keys())
         self._t2v_style_labels = [T2V_VISUAL_STYLES[k][0] for k in self._t2v_style_keys]
         self.t2v_style_combo = ttk.Combobox(
             opt_row, values=self._t2v_style_labels,
-            width=15, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
+            width=18, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
         )
         cur_style_idx = self._t2v_style_keys.index(self.t2v_visual_style.get()) if self.t2v_visual_style.get() in self._t2v_style_keys else 0
         self.t2v_style_combo.current(cur_style_idx)
-        self.t2v_style_combo.pack(side='left', padx=(0, 8))
+        self.t2v_style_combo.pack(side='left', padx=(0, 10))
         self.t2v_style_combo.bind('<<ComboboxSelected>>', self._t2v_style_changed)
 
         self.t2v_script_btn = ModernButton(
-            opt_row, text='✨ Đọc kịch bản & Chia cảnh', command=self.t2v_read_script,
-            width=170, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
+            opt_row, text='✦ Đọc kịch bản & Chia cảnh', command=self.t2v_read_script,
+            width=206, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF', glow=True,
         )
         self.t2v_script_btn.pack(side='right')
 
-        sc_hint = Label(
-            script_body,
-            text='Đọc nhanh phụ đề YouTube (~3s) hoặc Whisper tự động → AI chia cảnh + mô tả nhân vật đồng nhất.',
-            bg=THEME['card'], fg=THEME['dim'], font=(UI_FONT, 8), anchor='w', justify='left', wraplength=420,
-        )
-        sc_hint.pack(fill='x')
-        sc_hint.bind('<Configure>', lambda e, l=sc_hint: l.configure(wraplength=max(1, e.width - 4)))
-
-        # Top-Right Card: Official Video API Provider & Post-Production Config
-        api_card, api_body = self._card(
-            top_grid,
-            'Tạo Video AI & Hậu kỳ Xuất MP4',
-            'Dùng clip từ muse.ai / Google Flow (0đ) hoặc API chính thống + Lồng Việt & Phụ đề',
-            pady=8,
-        )
-        api_card.grid(row=0, column=1, sticky='nsew', padx=(6, 0))
-
-        prov_row = Frame(api_body, bg=THEME['card'])
-        prov_row.pack(fill='x', pady=(0, 5))
-        for idx, p_key in enumerate(T2V_PROVIDERS):
-            prov_row.columnconfigure(idx, weight=1)
-            btn = ModernButton(
-                prov_row, text=T2V_PROVIDER_LABELS[p_key],
-                command=lambda k=p_key: self._select_t2v_provider(k),
-                width=92, height=25, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            )
-            btn.grid(row=0, column=idx, sticky='ew', padx=(0 if idx == 0 else 4, 0))
-            self._t2v_provider_pills[p_key] = btn
-
-        cred_row = Frame(api_body, bg=THEME['card'])
-        cred_row.pack(fill='x', pady=(0, 5))
-        Label(cred_row, text='Model', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
-        m_wrap, _ = self._styled_entry(cred_row, self.t2v_model)
-        m_wrap.pack(side='left', fill='x', expand=True, padx=(0, 6))
-        Label(cred_row, text='Key', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 4))
-        k_wrap, self._t2v_key_entry = self._styled_entry(cred_row, self.t2v_api_key, show='•')
-        k_wrap.pack(side='left', fill='x', expand=True)
-        self._t2v_eye_btn = ModernButton(
-            cred_row, text='Hiện', command=self._toggle_t2v_key_visibility,
-            width=44, height=26, radius=6, font=(UI_FONT, 8), parent_bg=THEME['card'],
-        )
-        self._t2v_eye_btn.pack(side='left', padx=(4, 0))
-
-        spec_row = Frame(api_body, bg=THEME['card'])
-        spec_row.pack(fill='x', pady=(0, 4))
-        Label(spec_row, text='Tỷ lệ', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 3))
-        self.t2v_ratio_combo = ttk.Combobox(
-            spec_row, textvariable=self.t2v_ratio, values=list(T2V_ASPECT_RATIOS),
-            width=5, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
-        )
-        self.t2v_ratio_combo.pack(side='left', padx=(0, 5))
-        self.t2v_ratio_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
-
-        Label(spec_row, text='Giây', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 3))
-        self.t2v_dur_combo = ttk.Combobox(
-            spec_row, textvariable=self.t2v_duration, values=[f'{d}s' for d in T2V_DURATIONS],
-            width=4, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
-        )
-        self.t2v_dur_combo.pack(side='left', padx=(0, 5))
-        self.t2v_dur_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
-
-        self.t2v_res_combo = ttk.Combobox(
-            spec_row, textvariable=self.t2v_resolution, values=list(T2V_RESOLUTIONS),
-            width=5, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
-        )
-        self.t2v_res_combo.pack(side='left', padx=(0, 5))
-        self.t2v_res_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
-
-        out_wrap, _ = self._styled_entry(spec_row, self.t2v_output)
-        out_wrap.pack(side='left', fill='x', expand=True)
-        ModernButton(
-            spec_row, text='Chọn', command=self._t2v_pick_output,
-            width=44, height=26, radius=6, font=(UI_FONT, 8), parent_bg=THEME['card'],
-        ).pack(side='left', padx=(4, 0))
-
-        tog_row = Frame(api_body, bg=THEME['card'])
-        tog_row.pack(fill='x')
-        ToggleSwitch(tog_row, self.t2v_auto_merge, active_color=THEME['success'], parent_bg=THEME['card']).pack(side='left')
-        Label(tog_row, text='Tự ghép', bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 8, 'bold')).pack(side='left', padx=(4, 8))
-        ToggleSwitch(tog_row, self.t2v_add_narration, active_color=THEME['cyan'], parent_bg=THEME['card']).pack(side='left')
-        Label(tog_row, text='Lồng Việt', bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 8, 'bold')).pack(side='left', padx=(4, 8))
-        ToggleSwitch(tog_row, self.t2v_burn_sub, active_color=THEME['warning'], parent_bg=THEME['card']).pack(side='left')
-        Label(tog_row, text='Phụ đề', bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 8, 'bold')).pack(side='left', padx=(4, 8))
-        Label(tog_row, text='Âm gốc', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(side='left', padx=(0, 3))
-        self.t2v_vol_combo = ttk.Combobox(
-            tog_row, textvariable=self.t2v_orig_vol, values=('0%', '15%', '25%', '40%', '60%', '100%'),
-            width=5, state='readonly', font=(UI_FONT, 8), style='Voice.TCombobox',
-        )
-        self.t2v_vol_combo.pack(side='left')
-        self.t2v_vol_combo.bind('<<ComboboxSelected>>', lambda e: self._t2v_persist_settings())
-
-        # Middle Expanding Storyboard Card
-        def _board_header_actions(bar):
-            for label, cmd, w in (
-                ('+ Thêm', self.t2v_add_empty_card, 58),
-                ('Nạp .txt', self.t2v_import_txt, 60),
-                ('Xuất .txt', self.t2v_export_txt, 62),
-                ('Mẫu .txt', self.t2v_download_sample, 60),
-                ('Lưu DA', self.t2v_save_project, 56),
-                ('Mở DA', self.t2v_load_project, 54),
-                ('Xóa hết', self.t2v_clear_all, 56),
-            ):
-                ModernButton(
-                    bar, text=label, command=cmd,
-                    width=w, height=25, radius=6, font=(UI_FONT, 8), parent_bg=THEME['card'],
-                ).pack(side='left', padx=(4, 0))
-
-        board_card, board_body = self._card(
-            parent,
-            'Bảng kịch bản nhiều cảnh (Storyboard)',
-            right_builder=_board_header_actions,
-            pady=7,
-        )
+        # Spacious Storyboard Studio Card (takes ~75% of screen height!)
+        board_card, board_body = self._card(parent, '', '', pady=10)
         board_card.grid(row=1, column=0, sticky='nsew')
 
-        # Storyboard Action Toolbar (Muse.ai / Flow 0đ bridge + Post-production + API)
+        # Clean Single-Row Action Toolbar (Zero 2-row clutter!)
         tb = Frame(board_body, bg=THEME['card'])
-        tb.pack(fill='x', pady=(0, 6))
-        self.t2v_merge_btn = ModernButton(
-            tb, text='🎬 Ghép & Xuất MP4', command=self.t2v_merge_now,
-            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color='#047857',
-            width=140, height=30, radius=8, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card'],
-        )
-        self.t2v_merge_btn.pack(side='left', padx=(0, 5))
-        self.t2v_run_btn = ModernButton(
-            tb, text='▶ Tạo API (0)', command=self.t2v_run_all,
-            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
-            width=112, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-        )
-        self.t2v_run_btn.pack(side='left', padx=(0, 5))
-        self.t2v_stop_btn = ModernButton(
-            tb, text='■ Dừng', command=self.t2v_cancel, state='disabled',
-            bg_color=THEME['danger'], hover_color=THEME['danger_hover'], fg_color='#FFFFFF',
-            width=64, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-        )
-        self.t2v_stop_btn.pack(side='left', padx=(0, 8))
+        tb.pack(fill='x', pady=(0, 8))
 
+        self.t2v_merge_btn = ModernButton(
+            tb, text='Ghép MP4', command=self.t2v_merge_now,
+            bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7', border_color=THEME['success'],
+            width=114, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        )
+        self.t2v_merge_btn.pack(side='left', padx=(0, 4))
         self.t2v_import_clips_btn = ModernButton(
-            tb, text='📥 Nạp clip', command=self.t2v_import_clips,
+            tb, text='Nạp clip', command=self.t2v_import_clips,
             bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'], border_color=THEME['cyan'],
-            width=92, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            width=76, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
         )
         self.t2v_import_clips_btn.pack(side='left', padx=(0, 4))
         ModernButton(
-            tb, text='📋 Prompt sạch', command=self.t2v_export_clean_prompts,
-            width=102, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            tb, text='Mở muse.ai', command=lambda: self._t2v_open_web_site('https://muse.ai', 'muse.ai'),
+            width=86, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['violet_soft'], hover_color='#311B63', fg_color=THEME['violet'], border_color='#5B34A8',
+        ).pack(side='left', padx=(0, 4))
+        ModernButton(
+            tb, text='Flow', command=lambda: self._t2v_open_web_site('https://labs.google/fx/tools/flow', 'Google Flow'),
+            width=50, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
             border_color=THEME['input_border'],
         ).pack(side='left', padx=(0, 4))
-        ModernButton(
-            tb, text='🌐 Mở muse.ai', command=lambda: self._t2v_open_web_site('https://muse.ai', 'muse.ai'),
-            width=100, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            bg_color='#1E1B4B', hover_color='#312E81', fg_color='#C4B5FD', border_color='#4C1D95',
-        ).pack(side='left', padx=(0, 4))
-        ModernButton(
-            tb, text='🌐 Flow', command=lambda: self._t2v_open_web_site('https://labs.google/fx/tools/flow', 'Google Flow'),
-            width=64, height=28, radius=7, font=(UI_FONT, 8), parent_bg=THEME['card'],
-            border_color=THEME['input_border'],
-        ).pack(side='left', padx=(0, 4))
-        ModernButton(
-            tb, text='📖 Hướng dẫn', command=self.t2v_show_guide,
-            width=94, height=28, radius=7, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
-            bg_color='#1C1917', hover_color='#292524', fg_color='#FCD34D', border_color='#78350F',
-        ).pack(side='right')
+        self.t2v_run_btn = ModernButton(
+            tb, text='▶ API (0)', command=self.t2v_run_all,
+            bg_color=THEME['accent'], hover_color=THEME['accent_hover'], fg_color='#FFFFFF',
+            width=82, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        )
+        self.t2v_run_btn.pack(side='left', padx=(0, 4))
+        self.t2v_stop_btn = ModernButton(
+            tb, text='■ Dừng', command=self.t2v_cancel, state='disabled',
+            bg_color=THEME['danger'], hover_color=THEME['danger_hover'], fg_color='#FFFFFF',
+            width=60, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+        )
+        self.t2v_stop_btn.pack(side='left')
 
-        # Consistency Row: Prefix + [CHARACTERS Description]
-        cons_row = Frame(board_body, bg=THEME['card'])
-        cons_row.pack(fill='x', pady=(0, 6))
-        cons_row.columnconfigure(0, weight=2)
-        cons_row.columnconfigure(1, weight=3)
+        # Right side: + Cảnh + Dự án ▾ popup menu (replaces 7 cluttered buttons!)
+        self._t2v_proj_btn = ModernButton(
+            tb, text='Dự án ▾', command=self._t2v_open_project_menu,
+            width=76, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['input_bg'], hover_color=THEME['btn_hover'], border_color=THEME['border_strong'],
+        )
+        self._t2v_proj_btn.pack(side='right')
+        ModernButton(
+            tb, text='+ Cảnh', command=self.t2v_add_empty_card,
+            width=64, height=30, radius=8, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card'],
+            bg_color=THEME['input_bg'], hover_color=THEME['btn_hover'], border_color=THEME['input_border'],
+        ).pack(side='right', padx=(0, 4))
 
-        p_col = Frame(cons_row, bg=THEME['card'])
+        # Collapsible Character & Prefix Consistency Strip
+        cons_wrap = Frame(board_body, bg=THEME['input_bg'], padx=10, pady=6, highlightbackground=THEME['border'], highlightthickness=1)
+        cons_wrap.pack(fill='x', pady=(0, 8))
+        self._t2v_cons_toggle = Label(
+            cons_wrap,
+            text='▸ Đồng nhất nhân vật & Tiền tố chung (Prefix · Characters) — bấm để chỉnh',
+            bg=THEME['input_bg'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold'), anchor='w', cursor='hand2',
+        )
+        self._t2v_cons_toggle.pack(fill='x')
+        self._t2v_cons_toggle.bind('<Button-1>', lambda e: self._toggle_t2v_consistency())
+
+        self._t2v_cons_body = Frame(cons_wrap, bg=THEME['input_bg'])
+        self._t2v_cons_body.columnconfigure(0, weight=2)
+        self._t2v_cons_body.columnconfigure(1, weight=3)
+
+        p_col = Frame(self._t2v_cons_body, bg=THEME['input_bg'])
         p_col.grid(row=0, column=0, sticky='nsew', padx=(0, 8))
-        Label(p_col, text='Tiền tố chung (Prefix — tự ghép vào đầu mọi cảnh)', bg=THEME['card'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 2))
+        Label(p_col, text='Tiền tố chung (Prefix — tự ghép đầu mọi cảnh)', bg=THEME['input_bg'], fg=THEME['muted'], font=(UI_FONT, 8)).pack(anchor='w', pady=(0, 2))
         pref_wrap, _ = self._styled_entry(p_col, self.t2v_prefix)
         pref_wrap.pack(fill='x')
 
-        c_col = Frame(cons_row, bg=THEME['card'])
+        c_col = Frame(self._t2v_cons_body, bg=THEME['input_bg'])
         c_col.grid(row=0, column=1, sticky='nsew')
-        Label(c_col, text='Mô tả nhân vật cố định ([CHARACTERS Description])', bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack(anchor='w', pady=(0, 2))
+        Label(c_col, text='Mô tả nhân vật cố định ([CHARACTERS Description])', bg=THEME['input_bg'], fg=THEME['cyan'], font=(UI_FONT, 8, 'bold')).pack(anchor='w', pady=(0, 2))
         c_wrap = Frame(c_col, bg=THEME['input_border'], padx=1, pady=1)
         c_wrap.pack(fill='x')
         self.t2v_chars_text = Text(
             c_wrap, height=2, wrap='word', font=(UI_FONT, 8),
-            bg=THEME['input_bg'], fg=THEME['text'], insertbackground=THEME['cyan'],
+            bg=THEME['card'], fg=THEME['text'], insertbackground=THEME['cyan'],
             relief='flat', bd=0, padx=7, pady=3, highlightthickness=0,
         )
         self.t2v_chars_text.pack(fill='x')
 
-        # Scrollable Cards Canvas
+        # Scrollable Storyboard Cards Canvas
         cards_outer = Frame(board_body, bg=THEME['border'], padx=1, pady=1)
-        cards_outer.pack(fill='both', expand=True, pady=(0, 6))
+        cards_outer.pack(fill='both', expand=True, pady=(0, 8))
         cards_box = Frame(cards_outer, bg=THEME['bg'])
         cards_box.pack(fill='both', expand=True)
-        self.t2v_cards_canvas = canvas = Canvas(cards_box, bg=THEME['bg'], bd=0, highlightthickness=0, height=180)
+        self.t2v_cards_canvas = canvas = Canvas(cards_box, bg=THEME['bg'], bd=0, highlightthickness=0, height=220)
         c_bar = ttk.Scrollbar(cards_box, orient='vertical', command=canvas.yview, style='Dark.Vertical.TScrollbar')
         canvas.configure(yscrollcommand=c_bar.set, yscrollincrement=20)
         c_bar.pack(side='right', fill='y')
         canvas.pack(side='left', fill='both', expand=True)
 
-        self.t2v_cards_inner = inner = Frame(canvas, bg=THEME['bg'], padx=8, pady=8)
+        self.t2v_cards_inner = inner = Frame(canvas, bg=THEME['bg'], padx=10, pady=10)
         win_id = canvas.create_window(0, 0, anchor='nw', window=inner)
         inner.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
         canvas.bind('<Configure>', lambda e: canvas.itemconfigure(win_id, width=e.width))
@@ -3046,7 +3979,7 @@ class App(Tk):
         st_row = Frame(bot, bg=THEME['card'])
         st_row.pack(fill='x', pady=(0, 3))
         Label(st_row, textvariable=self.t2v_status_var, bg=THEME['card'], fg=THEME['text'], font=(UI_FONT, 8, 'bold')).pack(side='left')
-        Label(st_row, textvariable=self.t2v_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(UI_FONT, 9, 'bold')).pack(side='right')
+        Label(st_row, textvariable=self.t2v_pct_var, bg=THEME['card'], fg=THEME['cyan'], font=(MONO_FONT, 9, 'bold')).pack(side='right')
         RoundedProgressBar(bot, self.t2v_progress, height=8, parent_bg=THEME['card']).pack(fill='x', pady=(0, 5))
 
         log_wrap = Frame(bot, bg=THEME['border'], padx=1, pady=1)
@@ -3126,6 +4059,7 @@ class App(Tk):
         try:
             pct = max(0.0, min(100.0, float(self.t2v_progress.get())))
             self.t2v_pct_var.set(f'{pct:.0f}%')
+            self._sync_rail_dock()
         except (TclError, ValueError, TypeError):
             pass
 
@@ -3321,12 +4255,16 @@ class App(Tk):
                 pass
 
     def _t2v_update_run_label(self):
+        total = len(self._t2v_scenes)
         ready_cnt = sum(1 for s in self._t2v_scenes if s.video_path and Path(s.video_path).is_file())
         if hasattr(self, 't2v_run_btn'):
-            self.t2v_run_btn.configure(text=f'▶ Tạo API ({len(self._t2v_scenes)})')
+            self.t2v_run_btn.configure(text=f'▶ API ({total})')
         if hasattr(self, 't2v_merge_btn'):
-            suffix = f' ({ready_cnt}/{len(self._t2v_scenes)})' if self._t2v_scenes else ''
-            self.t2v_merge_btn.configure(text=f'🎬 Ghép MP4{suffix}')
+            suffix = f' ({ready_cnt}/{total})' if total else ''
+            self.t2v_merge_btn.configure(text=f'Ghép MP4{suffix}')
+        nav_t2v = getattr(self, '_nav_items', {}).get('t2v')
+        if nav_t2v is not None:
+            nav_t2v.set_badge(str(total) if total else '')
 
     def _t2v_render_cards(self):
         if not hasattr(self, 't2v_cards_inner'):
@@ -3337,7 +4275,7 @@ class App(Tk):
         self._t2v_update_run_label()
 
         if not self._t2v_scenes:
-            empty = Frame(self.t2v_cards_inner, bg=THEME['bg'], pady=28)
+            empty = Frame(self.t2v_cards_inner, bg=THEME['bg'], pady=34)
             empty.pack(fill='x')
             Label(
                 empty,
@@ -3346,9 +4284,9 @@ class App(Tk):
             ).pack()
             Label(
                 empty,
-                text='Luồng 0đ chuẩn: ① Dán link YouTube → "✨ Đọc kịch bản & Chia cảnh"  →  ② "📋 Copy" dán sang muse.ai / Google Flow  →  ③ "📥 Nạp clip"  →  ④ "🎬 Ghép MP4"!',
-                bg=THEME['bg'], fg=THEME['dim'], font=(UI_FONT, 8), wraplength=760, justify='center',
-            ).pack(pady=(5, 0))
+                text='Luồng 0đ nhanh gọn: ① Dán link YouTube → "✦ Đọc kịch bản & Chia cảnh"  →  ② "Copy" dán sang muse.ai / Flow  →  ③ "Nạp clip"  →  ④ "Ghép MP4"',
+                bg=THEME['bg'], fg=THEME['dim'], font=(UI_FONT, 8), wraplength=640, justify='center',
+            ).pack(pady=(6, 0))
             return
 
         for idx, card in enumerate(self._t2v_scenes):
@@ -3359,14 +4297,14 @@ class App(Tk):
             )
             outer = Frame(self.t2v_cards_inner, bg=border_c, padx=1, pady=1)
             outer.pack(fill='x', pady=(0, 8))
-            inner = Frame(outer, bg=THEME['card_alt'], padx=10, pady=7)
+            inner = Frame(outer, bg=THEME['card_alt'], padx=10, pady=8)
             inner.pack(fill='x')
 
             # Card header row
             hdr = Frame(inner, bg=THEME['card_alt'])
-            hdr.pack(fill='x', pady=(0, 5))
-            Label(hdr, text=f'#{idx + 1}', bg=THEME['accent_soft'], fg=THEME['cyan'],
-                  font=(UI_FONT, 8, 'bold'), padx=6, pady=2).pack(side='left', padx=(0, 6))
+            hdr.pack(fill='x', pady=(0, 6))
+            Label(hdr, text=f'{idx + 1:02d}', bg=THEME['accent_soft'], fg=THEME['cyan'],
+                  font=(MONO_FONT, 8, 'bold'), padx=6, pady=2).pack(side='left', padx=(0, 6))
 
             title_var = StringVar(value=card.title or f'SCENE {idx + 1}')
             t_wrap = Frame(hdr, bg=THEME['input_border'], padx=1, pady=1)
@@ -3388,12 +4326,12 @@ class App(Tk):
             has_vid = bool(card.video_path and Path(card.video_path).is_file())
             ModernButton(
                 hdr, text='×', command=lambda i=idx: self._t2v_delete_card(i),
-                width=22, height=24, radius=6, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card_alt'],
+                width=24, height=24, radius=6, font=(UI_FONT, 9, 'bold'), parent_bg=THEME['card_alt'],
             ).pack(side='right', padx=(2, 0))
             play_btn = ModernButton(
                 hdr, text='▶ Xem', command=lambda i=idx: self._t2v_play_card(i),
                 state='normal' if has_vid else 'disabled',
-                width=48, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+                width=50, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
                 bg_color=THEME['success_soft'], hover_color='#065F46', fg_color='#6EE7B7',
             )
             play_btn.pack(side='right', padx=(2, 0))
@@ -3404,16 +4342,16 @@ class App(Tk):
             )
             gen_btn.pack(side='right', padx=(2, 0))
             clip_btn = ModernButton(
-                hdr, text='📂 Clip', command=lambda i=idx: self._t2v_pick_card_clip(i),
+                hdr, text='Clip', command=lambda i=idx: self._t2v_pick_card_clip(i),
                 state='disabled' if self._t2v_busy else 'normal',
-                width=54, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+                width=44, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
                 bg_color=THEME['accent_soft'], hover_color='#1E3A8A', fg_color=THEME['cyan'],
             )
             clip_btn.pack(side='right', padx=(2, 0))
             ModernButton(
-                hdr, text='📋 Copy', command=lambda i=idx: self._t2v_copy_card_prompt(i),
-                width=58, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
-                bg_color='#1E1B4B', hover_color='#312E81', fg_color='#C4B5FD',
+                hdr, text='Copy', command=lambda i=idx: self._t2v_copy_card_prompt(i),
+                width=48, height=24, radius=6, font=(UI_FONT, 8, 'bold'), parent_bg=THEME['card_alt'],
+                bg_color=THEME['violet_soft'], hover_color='#311B63', fg_color=THEME['violet'],
             ).pack(side='right', padx=(2, 0))
             ModernButton(
                 hdr, text='↓', command=lambda i=idx: self._t2v_move_card(i, 1),
@@ -3515,6 +4453,8 @@ class App(Tk):
                     w['clip_btn'].configure(state=state)
             except TclError:
                 pass
+        if isinstance(getattr(self, '_rail_dot', None), Canvas):
+            self._sync_rail_dock()
 
     def _t2v_copy_card_prompt(self, idx: int) -> str:
         self._t2v_sync_cards_from_widgets()
@@ -4175,6 +5115,8 @@ class App(Tk):
         if (self.worker and self.worker.is_alive()) or (isinstance(t2v_worker, threading.Thread) and t2v_worker.is_alive()):
             messagebox.showinfo('Đang xử lý', 'Bấm Dừng để kết thúc tiến trình xử lý trước khi đóng.')
             return
+        if isinstance(getattr(self, '_wave_canvas', None), VoiceWaveCanvas):
+            self._wave_canvas.stop()
         if isinstance(getattr(self, '_provider_configs', None), dict):
             self._persist_settings()
         if isinstance(getattr(self, '_t2v_provider_configs', None), dict):
