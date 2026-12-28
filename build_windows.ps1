@@ -41,7 +41,7 @@ Copy-Item "$Root\app.py","$Root\pipeline.py","$Root\supervisor.py","$Root\t2v.py
 & $Runtime -c "import sys; sys.path.insert(0, r'$Root'); import version; print(version.RUNTIME_VERSION)" | Set-Content -Encoding ASCII "$Stage\runtime_version.txt"
 if ($LASTEXITCODE -ne 0) { throw 'Failed to write runtime_version.txt' }
 Run $Runtime @('-c',"import sys; sys.path.insert(0, r'$Stage\app'); import app, pipeline, t2v; print(pipeline._piper().PiperVoice)")
-Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md" -Destination $Stage
+Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md","$Root\HUONG_DAN_TEXT_TO_VIDEO.md" -Destination $Stage
 Write-Host '[3/5] Bundling FFmpeg (with libass)'
 # Both addresses must serve the same Gyan Essentials archive. Check the cache too.
 $FFVersion = '9.1'

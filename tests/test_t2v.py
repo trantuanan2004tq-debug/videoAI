@@ -367,6 +367,302 @@ class RealFfmpegT2vSmokeTests(unittest.TestCase):
             self.assertEqual(codecs, {'video', 'audio'})
             self.assertGreaterEqual(float(info['format']['duration']), 7.5)
 
+    def test_merge_storyboard_video_non_destructive_autofit_ducking_and_subtitles(self):
+        import hashlib
+        ffmpeg = shutil.which('ffmpeg')
+        ffprobe = shutil.which('ffprobe')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Clip 1: 3s WITH 440Hz native audio (like muse.ai / Google Flow output)
+            clip1 = root / 'muse_scene_1.mp4'
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                 '-f', 'lavfi', '-i', 'color=c=navy:s=640x360:d=3',
+                 '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
+                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-ac', '2',
+                 str(clip1)],
+                check=True,
+            )
+            # Clip 2: 3s SILENT video (no audio stream, like Kling/PixVerse silent output)
+            clip2 = root / 'flow_scene_2.mp4'
+            subprocess.run(
+                [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                 '-f', 'lavfi', '-i', 'color=c=darkgreen:s=360x640:d=3', '-an',
+                 '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(clip2)],
+                check=True,
+            )
+
+            # Record original hashes & mtimes to guarantee non-destructive behavior
+            hash1_before = hashlib.sha256(clip1.read_bytes()).hexdigest()
+            hash2_before = hashlib.sha256(clip2.read_bytes()).hexdigest()
+            mtime1_before = clip1.stat().st_mtime_ns
+            mtime2_before = clip2.stat().st_mtime_ns
+
+            # Synthesize 5.2s WAV for Scene 1 (longer than 3s clip -> triggers tpad!) and 1.8s WAV for Scene 2
+            synth_calls = []
+            def fake_synth(voice_obj, spk, text, wav_path, speed=1.0):
+                synth_calls.append(text)
+                dur_sec = 5.2 if len(synth_calls) == 1 else 1.8
+                sr = 16000
+                nframes = int(sr * dur_sec)
+                with wave.open(str(wav_path), 'wb') as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(b'\x10\x00' * nframes)
+                return nframes
+
+            scenes = [
+                t2v.SceneCard(
+                    title='SCENE 1: Rừng thần tiên',
+                    prompt='Magical glowing forest',
+                    narration='Chào mừng bạn đến với khu rừng thần tiên, nơi mọi giấc mơ kỳ diệu đều trở thành hiện thực hôm nay!',
+                    video_path=str(clip1),
+                ),
+                t2v.SceneCard(
+                    title='SCENE 2: Bình minh',
+                    prompt='Sunrise over peaks',
+                    narration='Ánh bình minh dần ló rạng phía chân trời.',
+                    video_path=str(clip2),
+                ),
+            ]
+            out_dir = root / 'Thư mục xuất có dấu'
+            merged = out_dir / 'final_merged.mp4'
+            logs = []
+            with patch('t2v.tool', side_effect=lambda name: ffmpeg if name == 'ffmpeg' else ffprobe), \
+                    patch('t2v.load_voice', return_value=Mock()) as load_mock, \
+                    patch('t2v.synthesize_voice', side_effect=fake_synth):
+                res = t2v.merge_storyboard_video(
+                    scenes, merged,
+                    aspect_ratio='16:9', resolution='720p', hw_encode=False,
+                    add_narration=True, burn_subtitles=True, orig_audio_vol=0.25,
+                    tts_opts={'tts_provider': 'piper', 'voice': 'vi_VN-vais1000-medium', 'speaker_id': 0, 'voice_speed': 1.0},
+                    log=logs.append,
+                )
+
+            # 1. Non-destructive guarantee: source clips untouched byte-for-byte
+            self.assertEqual(hashlib.sha256(clip1.read_bytes()).hexdigest(), hash1_before)
+            self.assertEqual(hashlib.sha256(clip2.read_bytes()).hexdigest(), hash2_before)
+            self.assertEqual(clip1.stat().st_mtime_ns, mtime1_before)
+            self.assertEqual(clip2.stat().st_mtime_ns, mtime2_before)
+            # Piper model loaded only once across both scenes
+            load_mock.assert_called_once()
+
+            # 2. Output MP4 valid, stereo audio, duration >= 7.5s (Scene 1 extended via tpad ~4.87s + Scene 2 3.0s)
+            self.assertTrue(res['video'].is_file() and res['video'].stat().st_size > 2000)
+            self.assertEqual(res['scene_count'], 2)
+            self.assertGreaterEqual(res['duration'], 7.5)
+            self.assertTrue(any('tự kéo êm khung cuối' in m for m in logs))
+            probe = subprocess.run(
+                [ffprobe, '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(merged)],
+                capture_output=True, text=True, check=True,
+            )
+            info = json.loads(probe.stdout)
+            codecs = {s['codec_type'] for s in info['streams']}
+            self.assertEqual(codecs, {'video', 'audio'})
+            self.assertGreaterEqual(float(info['format']['duration']), 7.5)
+
+            # 3. Global SRT written with Vietnamese diacritics from both scenes
+            srt_file = res['srt']
+            self.assertIsNotNone(srt_file)
+            self.assertTrue(srt_file.is_file())
+            srt_text = srt_file.read_text(encoding='utf-8-sig')
+            self.assertIn('khu rừng thần tiên', srt_text)
+            self.assertIn('Ánh bình minh', srt_text)
+
+            # 4. Single-scene export works cleanly & corrupt clip gives clear scene-level error
+            single_out = out_dir / 'single.mp4'
+            with patch('t2v.tool', side_effect=lambda name: ffmpeg if name == 'ffmpeg' else ffprobe):
+                s_res = t2v.merge_storyboard_video(
+                    [scenes[1]], single_out,
+                    aspect_ratio='9:16', resolution='720p', hw_encode=False,
+                    add_narration=False, burn_subtitles=True, orig_audio_vol=0.0,
+                )
+            self.assertTrue(s_res['video'].is_file())
+            self.assertEqual(s_res['scene_count'], 1)
+
+            corrupt = root / 'broken.mp4'
+            corrupt.write_bytes(b'not a real video file')
+            with patch('t2v.tool', side_effect=lambda name: ffmpeg if name == 'ffmpeg' else ffprobe):
+                with self.assertRaisesRegex(RuntimeError, r'Cảnh #1:'):
+                    t2v.merge_storyboard_video(
+                        [t2v.SceneCard(title='SCENE 1', video_path=str(corrupt))],
+                        out_dir / 'fail.mp4', add_narration=False, burn_subtitles=False,
+                    )
+
+
+class MuseBridgeAndEdgeCaseTests(unittest.TestCase):
+    def test_clean_prompt_copy_and_export_never_leak_voice_lines(self):
+        chars = 'Young explorer in a red jacket, warm Pixar 3D look.'
+        scenes = [
+            t2v.SceneCard(
+                title='SCENE 1: Bước vào hang động',
+                prompt='Wide tracking shot of the explorer entering a glowing crystal cave.',
+                narration='Cậu bé bước vào hang động pha lê đầy bí ẩn.',
+            ),
+            t2v.SceneCard(
+                title='SCENE 2: Phát hiện viên ngọc',
+                prompt='Close-up of the glowing blue crystal reflecting in his eyes.',
+                narration='Trước mắt cậu là một viên ngọc tỏa sáng rực rỡ.',
+            ),
+        ]
+        single = t2v.format_scene_prompt_for_web(scenes[0], characters=chars, prefix='4K ultra detailed')
+        self.assertIn('4K ultra detailed', single)
+        self.assertIn('red jacket', single)
+        self.assertIn('crystal cave', single)
+        self.assertNotIn('VOICE:', single)
+        self.assertNotIn('Cậu bé', single)
+
+        exported = t2v.export_clean_prompts_txt(chars, scenes, prefix='4K ultra detailed')
+        self.assertIn('[CHARACTERS Description]', exported)
+        self.assertIn('SCENE 1: Bước vào hang động', exported)
+        self.assertIn('SCENE 2: Phát hiện viên ngọc', exported)
+        self.assertIn('crystal cave', exported)
+        self.assertIn('blue crystal', exported)
+        self.assertNotIn('VOICE:', exported)
+        self.assertNotIn('Cậu bé', exported)
+        self.assertNotIn('tỏa sáng rực rỡ', exported)
+
+    def test_match_clips_to_scenes_explicit_browser_duplicates_and_mtime_order(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Mode 1: Explicit numbers out-of-order + Vietnamese label + ignore final_merged & 0-byte & .txt
+            d1 = root / 'explicit'
+            d1.mkdir()
+            for name, content in (
+                ('scene_10.mp4', b'10'),
+                ('scene_2.mp4', b'2'),
+                ('cảnh 1.mp4', b'1'),
+                ('03_climax.mp4', b'3'),
+                ('final_merged.mp4', b'ignore-me'),
+                ('broken_empty.mp4', b''),
+                ('readme.txt', b'text'),
+            ):
+                (d1 / name).write_bytes(content)
+            # Sparse exact-slot matching: scene_10 lands directly on index 9 of a 10-scene board
+            assigned, extra, ordered = t2v.match_clips_to_scenes(d1, scene_count=10)
+            self.assertEqual([p.name for p in ordered], ['cảnh 1.mp4', 'scene_2.mp4', '03_climax.mp4', 'scene_10.mp4'])
+            self.assertEqual(
+                {k: v.name for k, v in assigned.items()},
+                {0: 'cảnh 1.mp4', 1: 'scene_2.mp4', 2: '03_climax.mp4', 9: 'scene_10.mp4'},
+            )
+            self.assertEqual(extra, [])
+
+            # Mode 2: Windows browser duplicate download pattern: clip.mp4, clip (1).mp4, clip (2).mp4, clip (10).mp4
+            d2 = root / 'dups'
+            d2.mkdir()
+            dup_names = ['muse_video (10).mp4', 'muse_video (2).mp4', 'muse_video.mp4', 'muse_video (1).mp4']
+            for idx, name in enumerate(dup_names):
+                p = d2 / name
+                p.write_bytes(b'data')
+                # Scramble mtimes intentionally to prove duplicate-number ordering wins
+                os.utime(p, (100000 - idx * 100, 100000 - idx * 100))
+            _, _, ordered2 = t2v.match_clips_to_scenes(d2, scene_count=4)
+            self.assertEqual(
+                [p.name for p in ordered2],
+                ['muse_video.mp4', 'muse_video (1).mp4', 'muse_video (2).mp4', 'muse_video (10).mp4'],
+            )
+
+            # Mode 3: Random web UUID downloads sorted ascending by mtime, with extra clips returned cleanly
+            d3 = root / 'uuids'
+            d3.mkdir()
+            u_files = []
+            for name, ts in (('z9x8_abc.mp4', 1700000100), ('a1b2_def.mp4', 1700000200), ('m5n6_ghi.mp4', 1700000300)):
+                p = d3 / name
+                p.write_bytes(b'vid')
+                os.utime(p, (ts, ts))
+                u_files.append(p)
+            assigned3, extra3, ordered3 = t2v.match_clips_to_scenes(list(reversed(u_files)), scene_count=2)
+            self.assertEqual([p.name for p in ordered3], ['z9x8_abc.mp4', 'a1b2_def.mp4', 'm5n6_ghi.mp4'])
+            self.assertEqual([assigned3[0].name, assigned3[1].name], ['z9x8_abc.mp4', 'a1b2_def.mp4'])
+            self.assertEqual([p.name for p in extra3], ['m5n6_ghi.mp4'])
+
+    def test_split_narration_for_subtitles_preserves_words_and_monotonic_timing(self):
+        long_vi = (
+            'Giữa thung lũng đầy sương mù, một cậu bé nhỏ tuổi cầm trên tay chiếc đèn lồng cổ, '
+            'lặng lẽ bước qua cây cầu gỗ cũ kỹ để tìm lại kho báu bị lãng quên từ hàng trăm năm trước.'
+        )
+        cues = t2v._split_narration_for_subtitles(long_vi, 0.1, 9.5, max_chars=40)
+        self.assertGreaterEqual(len(cues), 3)
+        reconstructed = ' '.join(c.vi for c in cues).split()
+        self.assertEqual(reconstructed, long_vi.split())
+        prev_end = 0.0
+        for cue in cues:
+            self.assertGreaterEqual(cue.start, prev_end)
+            self.assertGreater(cue.end, cue.start)
+            self.assertLessEqual(cue.end, 9.51)
+            prev_end = cue.end
+
+    def test_synthesize_narration_wav_caches_piper_and_fails_over_from_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def fake_synth(voice_obj, spk, text, wav_path, speed=1.0):
+                with wave.open(str(wav_path), 'wb') as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(16000)
+                    wf.writeframes(b'\x00\x00' * 16000)
+                return 16000
+
+            cache = {}
+            logs = []
+            stop_ev = Event()
+            with patch('t2v.load_voice', return_value=Mock()) as load_m, \
+                    patch('t2v.synthesize_voice', side_effect=fake_synth):
+                d1 = t2v._synthesize_narration_wav(
+                    'Câu một', root / 'a.wav',
+                    tts_opts={'tts_provider': 'piper', 'voice': 'vi_VN-vais1000-medium', 'speaker_id': 0},
+                    stop=stop_ev, piper_cache=cache, edge_state={}, log=logs.append,
+                )
+                d2 = t2v._synthesize_narration_wav(
+                    'Câu hai', root / 'b.wav',
+                    tts_opts={'tts_provider': 'piper', 'voice': 'vi_VN-vais1000-medium', 'speaker_id': 0},
+                    stop=stop_ev, piper_cache=cache, edge_state={}, log=logs.append,
+                )
+                self.assertAlmostEqual(d1, 1.0, places=2)
+                self.assertAlmostEqual(d2, 1.0, places=2)
+                load_m.assert_called_once()
+
+                # Edge failure triggers automatic Piper Offline failover using cached voice
+                with patch('t2v.synthesize_online_voice', side_effect=RuntimeError('Edge 503')):
+                    d3 = t2v._synthesize_narration_wav(
+                        'Câu ba', root / 'c.wav',
+                        tts_opts={'tts_provider': 'edge', 'tts_voice': 'vi-VN-HoaiMyNeural', 'voice': 'vi_VN-vais1000-medium', 'speaker_id': 0},
+                        stop=stop_ev, piper_cache=cache, edge_state={}, log=logs.append,
+                    )
+                self.assertAlmostEqual(d3, 1.0, places=2)
+                self.assertTrue(any('Piper Offline' in m for m in logs))
+                load_m.assert_called_once()
+
+    def test_burn_subtitles_and_orig_audio_vol_persistence_and_clamping(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, 'DATA', Path(tmp)):
+            t2v.save_t2v_settings({
+                'duration': 30,
+                'burn_subtitles': False,
+                'orig_audio_vol': 0.4,
+            })
+            loaded = t2v.load_t2v_settings()
+            self.assertEqual(loaded['duration'], 30)
+            self.assertFalse(loaded['burn_subtitles'])
+            self.assertAlmostEqual(loaded['orig_audio_vol'], 0.4, places=2)
+
+            # Out-of-range values clamp cleanly
+            (Path(tmp) / 't2v_settings.json').write_text(json.dumps({'orig_audio_vol': 5.0}), encoding='utf-8')
+            clamped = t2v.load_t2v_settings()
+            self.assertEqual(clamped['orig_audio_vol'], 1.0)
+
+            proj = t2v.StoryboardProject(
+                burn_subtitles=False, orig_audio_vol=0.15, duration=15,
+                scenes=[t2v.SceneCard(title='SCENE 1', duration=15)],
+            )
+            pf = Path(tmp) / 'p.dora.json'
+            t2v.save_t2v_project(pf, proj)
+            restored = t2v.load_t2v_project(pf)
+            self.assertFalse(restored.burn_subtitles)
+            self.assertAlmostEqual(restored.orig_audio_vol, 0.15, places=2)
+            self.assertEqual(restored.duration, 15)
+
 
 if __name__ == '__main__':
     unittest.main()

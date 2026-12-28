@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -22,6 +23,7 @@ from typing import Callable
 import pipeline as _pl
 from pipeline import (
     Cancelled,
+    Segment,
     _CPU_VIDEO_ENCODER,
     _call_gemini,
     _call_ollama,
@@ -32,6 +34,7 @@ from pipeline import (
     _http_post_json,
     _loads_lenient_json,
     _strip_secret_env,
+    _subtitle_style,
     _whisper_cpu_threads,
     _whisper_model_dir,
     _ct2_model_path,
@@ -42,6 +45,7 @@ from pipeline import (
     synthesize_online_voice,
     synthesize_voice,
     tool,
+    write_srt,
 )
 
 T2V_PROVIDERS = ('gemini_omni', 'fal', 'gemini_storyboard', 'pollinations')
@@ -88,9 +92,15 @@ T2V_VISUAL_STYLES = {
     ),
 }
 T2V_ASPECT_RATIOS = ('16:9', '9:16')
-T2V_DURATIONS = (4, 6, 8, 10)
+T2V_DURATIONS = (4, 6, 8, 10, 15, 20, 30)
 T2V_RESOLUTIONS = ('720p', '1080p')
-T2V_SCENE_COUNTS = ('Tự động', '4', '6', '8', '10', '12')
+T2V_SCENE_COUNTS = ('Tự động', '4', '6', '8', '10', '12', '16', '20')
+T2V_WEB_SITES = (
+    ('muse', '🌐 Mở muse.ai', 'https://muse.ai'),
+    ('flow', '🌐 Google Flow', 'https://labs.google/fx/tools/flow'),
+    ('pixverse', '🌐 PixVerse', 'https://app.pixverse.ai'),
+)
+VIDEO_FILE_EXTS = frozenset({'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'})
 
 SAMPLE_PROMPT_TEMPLATE = """[CHARACTERS Description]
 A cheerful golden retriever puppy with fluffy warm golden fur and bright eyes, wearing a small red bandana. Cinematic daylight, shallow depth of field, realistic 4K film look.
@@ -109,13 +119,53 @@ Close-up cinematic shot of the puppy gently sniffing a yellow dandelion flower w
 VOICE: Bỗng nhiên, chú dừng lại tò mò ngắm nhìn một chú bướm nhỏ đậu trên cành hoa.
 """
 
+T2V_GUIDE_TEXT = """HƯỚNG DẪN SỬ DỤNG NHANH — LUỒNG 0 ĐỒNG: YOUTUBE → MUSE.AI / FLOW → DORA STUDIO
+
+Quy trình chuẩn (an toàn tài khoản 100%, không cần chia sẻ mật khẩu/cookie):
+
+BƯỚC 1 · Chuẩn bị AI đọc kịch bản (chỉ làm 1 lần)
+• Chuyển sang tab "🎙 Dịch & Lồng tiếng", chọn Gemini (hoặc Groq) và nhập API Key miễn phí.
+• Chọn giọng đọc tiếng Việt bạn thích (Edge Neural miễn phí, Piper Offline, FPT.AI hoặc Viettel AI).
+
+BƯỚC 2 · Dán link YouTube → AI tự chia cảnh & viết lời dẫn Việt
+• Quay lại tab "🎬 Text → Video AI".
+• Dán link YouTube (hoặc bấm "File" chọn video máy) → chọn Số cảnh, Phong cách, Tỷ lệ (16:9 / 9:16), Thời lượng (ví dụ 8s cho Google Flow, 10s–15s cho muse.ai).
+• Bấm "✨ Đọc kịch bản & Chia cảnh".
+• DoRa sẽ tự tạo:
+  - Mô tả nhân vật đồng nhất ([CHARACTERS Description])
+  - Prompt tiếng Anh điện ảnh cho từng cảnh (SCENE 1..N)
+  - Lời dẫn tiếng Việt tự nhiên cho từng cảnh (bạn có thể sửa trực tiếp trên từng card!).
+
+BƯỚC 3 · Copy prompt sạch sang muse.ai / Google Flow / PixVerse tạo video
+• Bấm "🌐 Mở muse.ai" (hoặc mở Google Flow / PixVerse đã đăng nhập sẵn trên trình duyệt của bạn).
+• Trên từng card cảnh, bấm nút "📋 Copy" — DoRa tự ghép sẵn Tiền tố + Mô tả nhân vật + Prompt tiếng Anh SẠCH (tuyệt đối không dính dòng VOICE tiếng Việt).
+• Hoặc bấm "📋 Prompt sạch" để xuất toàn bộ prompt sạch ra file .txt.
+• Dán prompt sang muse.ai tạo video rồi tải từng clip MP4 về máy (nên lưu vào chung 1 thư mục, hoặc đặt tên scene_1.mp4, scene_2.mp4... — nếu tải liên tiếp từ trình duyệt, DoRa cũng tự nhận theo thứ tự thời gian tải!).
+
+BƯỚC 4 · Nạp clip về DoRa → Tự lồng tiếng Việt + Phụ đề + Ghép MP4
+• Cách nhanh (nhiều clip): Bấm "📥 Nạp clip" → chọn tất cả các file MP4 vừa tải (hoặc chọn thư mục) → DoRa tự xếp đúng vào từng cảnh SCENE 1..N.
+• Cách lẻ / đổi từng cảnh: Bấm "📂 Clip" ngay trên card cảnh đó.
+• Mẹo Hybrid 0 đồng cho video dài: Cảnh mở đầu/cao trào nạp clip thật từ muse.ai / Google Flow; các cảnh còn lại chọn "Pollinations (Free)" rồi bấm "▶ Tạo API" (chọn CÓ để chỉ tạo cảnh còn thiếu!).
+• Bật:
+  ☑ Lồng Việt — DoRa tự căn độ dài khung hình cuối nếu lời đọc dài hơn clip, KHÔNG BAO GIỜ bị cắt cụt câu!
+  ☑ Phụ đề — tự chia câu dễ đọc, xuất kèm file subtitle_vi.srt.
+  ☑ Âm gốc (mặc định 25%) — giữ nhẹ tiếng hiệu ứng môi trường từ muse.ai phía sau giọng đọc Việt.
+• Bấm "🎬 Ghép & Xuất MP4" → DoRa xử lý trên bản sao tạm (KHÔNG làm hỏng file gốc bạn tải về) và xuất ra final_merged.mp4 + subtitle_vi.srt.
+• Bấm "▶ Xem kết quả" hoặc "Thư mục" ở góc trên phải để kiểm tra thành quả!
+
+XỬ LÝ LỖI THƯỜNG GẶP
+• Clip tải về bị báo "tệp không hợp lệ": Kiểm tra lại file đã tải xong hoàn toàn chưa (không phải file .crdownload hoặc file 0 KB).
+• Giọng Edge Neural đôi lúc quá tải: DoRa tự động dự phòng sang giọng Edge khác hoặc Piper Offline.
+• Muốn đổi giọng đọc hoặc sửa lỗi chính tả lời dẫn: Sửa ngay trên card rồi bấm lại "🎬 Ghép & Xuất MP4" — không cần tải lại clip!
+"""
+
 
 @dataclass
 class SceneCard:
     title: str = ''
     prompt: str = ''
     narration: str = ''
-    duration: int = 6
+    duration: int = 8
     status: str = 'Chưa chạy'
     video_path: str = ''
     error: str = ''
@@ -134,9 +184,9 @@ class SceneCard:
     @classmethod
     def from_dict(cls, raw: dict) -> 'SceneCard':
         try:
-            dur = max(3, min(15, int(raw.get('duration', 6))))
+            dur = max(3, min(30, int(raw.get('duration', 8))))
         except (TypeError, ValueError):
-            dur = 6
+            dur = 8
         return cls(
             title=str(raw.get('title') or '').strip(),
             prompt=str(raw.get('prompt') or '').strip(),
@@ -153,12 +203,14 @@ class StoryboardProject:
     characters: str = ''
     prefix: str = ''
     aspect_ratio: str = '16:9'
-    duration: int = 6
+    duration: int = 8
     resolution: str = '720p'
-    provider: str = 'gemini_omni'
+    provider: str = 'pollinations'
     visual_style: str = 'cinematic'
     auto_merge: bool = True
-    add_narration: bool = False
+    add_narration: bool = True
+    burn_subtitles: bool = True
+    orig_audio_vol: float = 0.25
     source_url: str = ''
     source_title: str = ''
     scenes: list[SceneCard] = field(default_factory=list)
@@ -174,7 +226,9 @@ def default_t2v_settings() -> dict:
         'scene_count': 'Tự động',
         'prefix': '',
         'auto_merge': True,
-        'add_narration': False,
+        'add_narration': True,
+        'burn_subtitles': True,
+        'orig_audio_vol': 0.25,
         'output': str(Path.home() / 'DoRaStudio' / 'TextToVideo'),
         'providers': {k: dict(v) for k, v in T2V_PROVIDER_DEFAULTS.items()},
     }
@@ -202,11 +256,13 @@ def load_t2v_settings() -> dict:
         cfg['resolution'] = '720p'
     if cfg['visual_style'] not in T2V_VISUAL_STYLES:
         cfg['visual_style'] = 'cinematic'
-    if isinstance(raw.get('duration'), int) and 3 <= raw['duration'] <= 15:
+    if isinstance(raw.get('duration'), int) and not isinstance(raw.get('duration'), bool) and 3 <= raw['duration'] <= 30:
         cfg['duration'] = raw['duration']
-    for key in ('auto_merge', 'add_narration'):
+    for key in ('auto_merge', 'add_narration', 'burn_subtitles'):
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
+    if isinstance(raw.get('orig_audio_vol'), (int, float)) and not isinstance(raw.get('orig_audio_vol'), bool):
+        cfg['orig_audio_vol'] = max(0.0, min(1.0, float(raw['orig_audio_vol'])))
     saved_provs = raw.get('providers')
     if isinstance(saved_provs, dict):
         for name, defaults in T2V_PROVIDER_DEFAULTS.items():
@@ -360,9 +416,183 @@ def compose_scene_prompt(card: SceneCard, *, characters: str = '', prefix: str =
     return '\n'.join(bits).strip()
 
 
+def format_scene_prompt_for_web(
+    card: SceneCard,
+    *,
+    characters: str = '',
+    prefix: str = '',
+    aspect_ratio: str = '',
+    duration: int | None = None,
+) -> str:
+    """Format a clean visual prompt ready to paste into muse.ai, Google Flow, or PixVerse (never includes VOICE)."""
+    base = compose_scene_prompt(card, characters=characters, prefix=prefix)
+    if not base:
+        return ''
+    specs: list[str] = []
+    if aspect_ratio in T2V_ASPECT_RATIOS:
+        specs.append(f'Aspect ratio {aspect_ratio}')
+    if isinstance(duration, int) and 3 <= duration <= 30:
+        specs.append(f'{duration}s shot')
+    if specs:
+        return f"{base}\n({', '.join(specs)}, no on-screen text or subtitles.)"
+    return base
+
+
+def export_clean_prompts_txt(
+    characters: str,
+    scenes: list[SceneCard],
+    *,
+    prefix: str = '',
+) -> str:
+    """Export clean visual prompts ONLY (no VOICE narration lines) for muse.ai / Google Flow / Tool Muse."""
+    parts: list[str] = []
+    char_clean = (characters or '').strip()
+    if char_clean:
+        parts.extend([
+            '[CHARACTERS Description]',
+            char_clean,
+            '[END CHARACTERS Description]',
+            '',
+        ])
+    pref = (prefix or '').strip()
+    for idx, card in enumerate(scenes, 1):
+        title = card.title.strip()
+        if not _SCENE_HEADER_RE.match(title):
+            title = f'SCENE {idx}: {title}' if title else f'SCENE {idx}'
+        parts.append(title)
+        prompt_line = card.prompt.strip()
+        if pref and prompt_line:
+            parts.append(f'{pref} {prompt_line}')
+        elif prompt_line:
+            parts.append(prompt_line)
+        parts.append('')
+    return '\n'.join(parts).strip() + '\n'
+
+
+_EXPLICIT_SCENE_NUM_RE = re.compile(
+    r'(?:^|[\s_\-])(?:scene|canh|cảnh|clip|shot|part|s)[\s_\-#]*(\d{1,3})(?!\d)|^(\d{1,3})(?:[\s_\-.]|$)',
+    re.IGNORECASE,
+)
+_DUP_BASE_RE = re.compile(r'^(.*?)(?:\s*\((\d{1,3})\))?$')
+
+
+def _natural_sort_key(text: str) -> list[tuple[int, int | str]]:
+    return [
+        (1, int(tok)) if tok.isdigit() else (0, tok.lower())
+        for tok in re.split(r'(\d+)', text)
+        if tok
+    ]
+
+
+def _extract_explicit_scene_num(stem: str) -> int | None:
+    m = _EXPLICIT_SCENE_NUM_RE.search(stem.strip())
+    if not m:
+        return None
+    raw = m.group(1) or m.group(2)
+    if not raw:
+        return None
+    num = int(raw)
+    return num if 1 <= num <= 999 else None
+
+
+def _is_usable_video_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    name = path.name.lower()
+    if name.startswith('.'):
+        return False
+    if path.suffix.lower() not in VIDEO_FILE_EXTS:
+        return False
+    if name.startswith('final_merged') or name.endswith(('.merging.mp4', '.narr.mp4')):
+        return False
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def match_clips_to_scenes(
+    paths_or_dir: Path | list[Path] | tuple[Path, ...],
+    scene_count: int = 0,
+) -> tuple[dict[int, Path], list[Path], list[Path]]:
+    """Smartly sort and assign downloaded video clips (from muse.ai/Flow/PixVerse) to 0-based scene indices.
+
+    Returns (assignments_by_idx, extra_clips, ordered_clips).
+    - Uses explicit scene numbering (scene_1, canh_2, 03_intro, 2.mp4) when present and unambiguous.
+    - Uses natural numeric ordering for browser duplicate series (video.mp4, video (1).mp4, video (2).mp4).
+    - Falls back to chronological download order (mtime ascending) for random/UUID web download names.
+    """
+    if isinstance(paths_or_dir, (str, Path)):
+        base = Path(paths_or_dir)
+        candidates = [p for p in base.iterdir() if _is_usable_video_file(p)] if base.is_dir() else (
+            [base] if _is_usable_video_file(base) else []
+        )
+    else:
+        candidates = [Path(p) for p in paths_or_dir if _is_usable_video_file(Path(p))]
+
+    if not candidates:
+        return {}, [], []
+
+    explicit_map: dict[Path, int] = {}
+    for p in candidates:
+        num = _extract_explicit_scene_num(p.stem)
+        if num is not None:
+            explicit_map[p] = num
+
+    # Case 1: All files have unique explicit scene numbers -> honor exact scene numbers when matching existing board.
+    all_explicit_unique = (
+        len(explicit_map) == len(candidates)
+        and len(set(explicit_map.values())) == len(candidates)
+    )
+    if all_explicit_unique:
+        ordered = sorted(candidates, key=lambda p: (explicit_map[p], _natural_sort_key(p.stem)))
+        if scene_count > 0:
+            assignments: dict[int, Path] = {}
+            extra: list[Path] = []
+            for p in ordered:
+                idx = explicit_map[p] - 1
+                if 0 <= idx < scene_count:
+                    assignments[idx] = p
+                else:
+                    extra.append(p)
+            return assignments, extra, ordered
+        return {i: p for i, p in enumerate(ordered)}, [], ordered
+
+    # Case 2: Shared base name with browser duplicate numbers like clip.mp4, clip (1).mp4, clip (2).mp4
+    dup_bases = set()
+    has_dup_index = False
+    for p in candidates:
+        m = _DUP_BASE_RE.match(p.stem.strip())
+        if m:
+            dup_bases.add(m.group(1).strip().lower())
+            if m.group(2):
+                has_dup_index = True
+    if has_dup_index and len(dup_bases) == 1:
+        def _dup_key(p: Path) -> tuple[int, list]:
+            m = _DUP_BASE_RE.match(p.stem.strip())
+            n = int(m.group(2)) if (m and m.group(2)) else 0
+            return (n, _natural_sort_key(p.stem))
+        ordered = sorted(candidates, key=_dup_key)
+    else:
+        # Case 3: Random web filenames (e.g. muse_f9a1c.mp4) -> chronological download order (oldest = Scene 1)
+        def _mtime_key(p: Path) -> tuple[int, list]:
+            try:
+                mt = p.stat().st_mtime_ns
+            except OSError:
+                mt = 0
+            return (mt, _natural_sort_key(p.stem))
+        ordered = sorted(candidates, key=_mtime_key)
+
+    if scene_count > 0:
+        assignments = {i: p for i, p in enumerate(ordered[:scene_count])}
+        extra = ordered[scene_count:]
+        return assignments, extra, ordered
+    return {i: p for i, p in enumerate(ordered)}, [], ordered
+
+
 def save_t2v_project(path: Path, project: StoryboardProject) -> Path:
     data = {
-        'version': 1,
+        'version': 2,
         'characters': project.characters,
         'prefix': project.prefix,
         'aspect_ratio': project.aspect_ratio,
@@ -372,6 +602,8 @@ def save_t2v_project(path: Path, project: StoryboardProject) -> Path:
         'visual_style': project.visual_style,
         'auto_merge': project.auto_merge,
         'add_narration': project.add_narration,
+        'burn_subtitles': project.burn_subtitles,
+        'orig_audio_vol': float(project.orig_audio_vol),
         'source_url': project.source_url,
         'source_title': project.source_title,
         'scenes': [s.to_dict() for s in project.scenes],
@@ -387,16 +619,26 @@ def load_t2v_project(path: Path) -> StoryboardProject:
     if not isinstance(raw, dict):
         raise ValueError('Tệp dự án Text-to-Video không hợp lệ.')
     scenes = [SceneCard.from_dict(item) for item in (raw.get('scenes') or []) if isinstance(item, dict)]
+    try:
+        dur = max(3, min(30, int(raw.get('duration') or 8)))
+    except (TypeError, ValueError):
+        dur = 8
+    try:
+        orig_vol = max(0.0, min(1.0, float(raw.get('orig_audio_vol', 0.25))))
+    except (TypeError, ValueError):
+        orig_vol = 0.25
     return StoryboardProject(
         characters=str(raw.get('characters') or ''),
         prefix=str(raw.get('prefix') or ''),
         aspect_ratio=str(raw.get('aspect_ratio') or '16:9') if raw.get('aspect_ratio') in T2V_ASPECT_RATIOS else '16:9',
-        duration=int(raw.get('duration') or 6),
+        duration=dur,
         resolution=str(raw.get('resolution') or '720p') if raw.get('resolution') in T2V_RESOLUTIONS else '720p',
         provider=str(raw.get('provider') or 'gemini_omni') if raw.get('provider') in T2V_PROVIDERS else 'gemini_omni',
         visual_style=str(raw.get('visual_style') or 'cinematic') if raw.get('visual_style') in T2V_VISUAL_STYLES else 'cinematic',
         auto_merge=bool(raw.get('auto_merge', True)),
-        add_narration=bool(raw.get('add_narration', False)),
+        add_narration=bool(raw.get('add_narration', True)),
+        burn_subtitles=bool(raw.get('burn_subtitles', True)),
+        orig_audio_vol=orig_vol,
         source_url=str(raw.get('source_url') or ''),
         source_title=str(raw.get('source_title') or ''),
         scenes=scenes,
@@ -416,7 +658,7 @@ def _parse_subtitle_file(path: Path) -> str:
         line = raw_line.strip()
         if not line:
             continue
-        if line.upper().startswith(('WEBVTT', 'KIND:', 'LANGUAGE:', 'NOTE')):
+        if line.upper().startswith(('WEBVTT', 'KIND:', 'LANGUAGE:', 'NOTE', 'STYLE', 'REGION')):
             continue
         if line.isdigit() or _VTT_TIMESTAMP_RE.match(line):
             continue
@@ -437,7 +679,14 @@ def _parse_subtitle_file(path: Path) -> str:
     return '\n'.join(lines_out)
 
 
-def _run_subprocess_checked(args: list[str], *, env: dict[str, str], stop: Event | None, timeout: int = 300) -> tuple[int, str]:
+def _run_subprocess_checked(
+    args: list[str],
+    *,
+    env: dict[str, str],
+    stop: Event | None,
+    timeout: int = 300,
+    cwd: Path | None = None,
+) -> tuple[int, str]:
     no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     chunks: list[bytes] = []
     with subprocess.Popen(
@@ -446,6 +695,7 @@ def _run_subprocess_checked(args: list[str], *, env: dict[str, str], stop: Event
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         env=env,
+        cwd=str(cwd) if cwd is not None else None,
         creationflags=no_win,
     ) as proc:
         def _drain():
@@ -656,6 +906,7 @@ def generate_storyboard_from_script(
     else:
         count_rule = 'Tự chọn số cảnh hợp lý từ 5 đến 10 cảnh theo diễn biến nội dung (mỗi cảnh tương ứng 1 nhịp truyện rõ ràng).'
 
+    est_words = max(10, min(95, round(int(target_duration) * 3.0)))
     sys_p = (
         'Bạn là đạo diễn hình ảnh (Storyboard Director) chuyên chuyển hóa kịch bản video thành chuỗi prompt tạo video AI điện ảnh.\n'
         f'Phong cách hình ảnh mục tiêu ({style_name}): {style_desc}\n'
@@ -667,10 +918,10 @@ def generate_storyboard_from_script(
         '3. Mỗi cảnh gồm:\n'
         '   - "title": tiêu đề ngắn bằng tiếng Việt (ví dụ: "SCENE 1: Mở đầu tại khu rừng sương mù")\n'
         '   - "prompt": prompt tạo video chi tiết bằng TIẾNG ANH (gồm góc máy, chuyển động camera, hành động nhân vật, bối cảnh, ánh sáng, không khí, hiệu ứng âm thanh) — tuyệt đối không dùng chữ hiển thị thừa trên màn hình.\n'
-        '   - "narration": lời thuyết minh / lời thoại ngắn gọn bằng TIẾNG VIỆT tự nhiên khớp nội dung kịch bản gốc cho cảnh đó.\n'
+        f'   - "narration": lời thuyết minh / lời thoại bằng TIẾNG VIỆT tự nhiên, giàu cảm xúc, dài khoảng {max(8, est_words - 6)}–{est_words + 4} từ để đọc vừa khớp {target_duration} giây.\n'
         f'   - "duration": số giây nguyên (mặc định {target_duration}).\n'
         '4. Chỉ xuất DUY NHẤT JSON hợp lệ theo cấu trúc:\n'
-        '{"characters_description": "...", "scenes": [{"title": "SCENE 1: ...", "prompt": "...", "narration": "...", "duration": 6}]}'
+        '{"characters_description": "...", "scenes": [{"title": "SCENE 1: ...", "prompt": "...", "narration": "...", "duration": 8}]}'
     )
     usr_payload = {
         'video_title': (title or '')[:240],
@@ -715,7 +966,7 @@ def generate_storyboard_from_script(
         if not _SCENE_HEADER_RE.match(raw_title):
             raw_title = f'SCENE {idx}: {raw_title}' if raw_title else f'SCENE {idx}'
         try:
-            dur = max(3, min(15, int(item.get('duration', target_duration))))
+            dur = max(3, min(30, int(item.get('duration', target_duration))))
         except (TypeError, ValueError):
             dur = int(target_duration)
         scenes.append(SceneCard(
@@ -980,7 +1231,7 @@ def _animate_image_to_mp4(
         tw, th = (720, 1280) if is_portrait else (1280, 720)
 
     fps = 24
-    dur = max(3, min(15, int(duration)))
+    dur = max(3, min(30, int(duration)))
     frames = max(fps * 3, dur * fps)
     # 4 varied subtle Ken Burns camera motions so consecutive scenes feel dynamic and natural.
     variant = motion_index % 4
@@ -1335,7 +1586,7 @@ def merge_scene_videos(
             norm_files.append(norm_path)
 
         concat_list = tmp_dir / 'concat.txt'
-        concat_lines = ["file '" + str(p).replace("'", "'\\''") + "'" for p in norm_files]
+        concat_lines = [f"file '{p.name}'" for p in norm_files]
         concat_list.write_text('\n'.join(concat_lines), encoding='utf-8')
 
         staged = output_mp4.with_suffix('.merging.mp4')
@@ -1343,10 +1594,10 @@ def merge_scene_videos(
             rc, out = _run_subprocess_checked(
                 [
                     ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-                    '-f', 'concat', '-safe', '0', '-i', str(concat_list),
-                    '-c', 'copy', '-movflags', '+faststart', str(staged),
+                    '-f', 'concat', '-safe', '0', '-i', concat_list.name,
+                    '-c', 'copy', '-movflags', '+faststart', str(staged.resolve()),
                 ],
-                env=env, stop=stop, timeout=180,
+                env=env, stop=stop, timeout=180, cwd=tmp_dir,
             )
             if rc != 0 or not staged.is_file() or staged.stat().st_size == 0:
                 raise RuntimeError(f'FFmpeg không ghép được video: {out[-500:]}')
@@ -1356,3 +1607,438 @@ def merge_scene_videos(
     if log:
         log(f'Đã ghép hoàn chỉnh {len(valid)} cảnh → {output_mp4}')
     return output_mp4
+
+
+def probe_video_clip(ffprobe: str, clip: Path, env: dict[str, str]) -> dict:
+    """Validate a video file via ffprobe and return video/audio presence, dimensions, and duration."""
+    clip = Path(clip)
+    if not clip.is_file() or clip.stat().st_size == 0:
+        raise RuntimeError(f'Tệp video không tồn tại hoặc rỗng (0 KB): {clip.name}')
+    no_win = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    probe = subprocess.run(
+        [ffprobe, '-v', 'error', '-show_format', '-show_streams', '-of', 'json', str(clip)],
+        capture_output=True, text=True, timeout=30, creationflags=no_win, env=env,
+    )
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout or '').strip()[-300:]
+        raise RuntimeError(f'Tệp video "{clip.name}" bị hỏng hoặc chưa tải xong ({detail or "ffprobe error"}).')
+    try:
+        info = json.loads(probe.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f'Không đọc được thông tin tệp video "{clip.name}".') from exc
+
+    streams = info.get('streams') or []
+    v_streams = [s for s in streams if isinstance(s, dict) and s.get('codec_type') == 'video']
+    a_streams = [s for s in streams if isinstance(s, dict) and s.get('codec_type') == 'audio']
+    if not v_streams:
+        raise RuntimeError(f'Tệp "{clip.name}" không chứa luồng hình ảnh video hợp lệ.')
+
+    dur = 0.0
+    for candidate in (
+        (info.get('format') or {}).get('duration'),
+        v_streams[0].get('duration'),
+        a_streams[0].get('duration') if a_streams else None,
+    ):
+        try:
+            val = float(candidate)
+            if val > 0.05:
+                dur = val
+                break
+        except (TypeError, ValueError):
+            continue
+    if dur <= 0.05:
+        raise RuntimeError(f'Tệp video "{clip.name}" có thời lượng bằng 0 hoặc bị lỗi cấu trúc.')
+    return {
+        'has_video': True,
+        'has_audio': bool(a_streams),
+        'duration': dur,
+        'width': int(v_streams[0].get('width') or 0),
+        'height': int(v_streams[0].get('height') or 0),
+    }
+
+
+def _split_narration_for_subtitles(
+    text: str,
+    start_sec: float,
+    end_sec: float,
+    *,
+    max_chars: int = 58,
+) -> list[Segment]:
+    """Split a scene's Vietnamese narration into clean, readable, proportionally timed subtitle cues."""
+    cleaned = re.sub(r'\s+', ' ', (text or '')).strip()
+    if not cleaned or end_sec <= start_sec + 0.05:
+        return []
+
+    # 1. Split by sentence boundaries first
+    raw_parts = [p.strip() for p in re.split(r'(?<=[.!?。！？;:])\s+', cleaned) if p.strip()]
+    chunks: list[str] = []
+    for part in raw_parts:
+        if len(part) <= max_chars:
+            chunks.append(part)
+            continue
+        # 2. Split long sentences by comma clauses
+        sub_parts = [s.strip() for s in re.split(r'(?<=[,，—–])\s+', part) if s.strip()]
+        buf = ''
+        for sp in sub_parts:
+            if not buf:
+                buf = sp
+            elif len(buf) + 1 + len(sp) <= max_chars:
+                buf = f'{buf} {sp}'
+            else:
+                chunks.append(buf)
+                buf = sp
+        if buf:
+            chunks.append(buf)
+
+    # 3. Hard word-wrap any remaining oversized chunk
+    final_chunks: list[str] = []
+    for ch in chunks:
+        if len(ch) <= max_chars:
+            final_chunks.append(ch)
+            continue
+        words = ch.split()
+        cur = ''
+        for w in words:
+            if not cur:
+                cur = w
+            elif len(cur) + 1 + len(w) <= max_chars:
+                cur = f'{cur} {w}'
+            else:
+                final_chunks.append(cur)
+                cur = w
+        if cur:
+            final_chunks.append(cur)
+
+    if not final_chunks:
+        return []
+
+    span = max(0.25, end_sec - start_sec)
+    weights = [max(1, len(c)) for c in final_chunks]
+    total_w = sum(weights)
+    rows: list[Segment] = []
+    cursor = start_sec
+    for idx, (chunk, w) in enumerate(zip(final_chunks, weights)):
+        c_end = end_sec if idx == len(final_chunks) - 1 else min(end_sec, cursor + span * (w / total_w))
+        if c_end - cursor < 0.15 and idx < len(final_chunks) - 1:
+            c_end = min(end_sec, cursor + 0.15)
+        rows.append(Segment(start=round(cursor, 3), end=round(max(cursor + 0.1, c_end), 3), zh='', vi=chunk))
+        cursor = c_end
+    return rows
+
+
+def _wav_duration_seconds(path: Path) -> float:
+    try:
+        with wave.open(str(path), 'rb') as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            return (frames / rate) if rate > 0 and frames > 0 else 0.0
+    except (OSError, wave.Error):
+        return 0.0
+
+
+def _synthesize_narration_wav(
+    text: str,
+    wav_path: Path,
+    *,
+    tts_opts: dict | None,
+    stop: Event,
+    log: Callable[[str], None] | None,
+    piper_cache: dict,
+    edge_state: dict,
+) -> float:
+    """Synthesize Vietnamese narration WAV with Piper model caching and automatic Edge -> Piper failover."""
+    cleaned = (text or '').strip()
+    if not cleaned or not tts_opts:
+        return 0.0
+    prov = tts_opts.get('tts_provider', 'piper')
+    speed = float(tts_opts.get('voice_speed', 1.0))
+
+    def _run_piper() -> float:
+        key = tts_opts.get('voice') or _pl.DEFAULT_VOICE
+        spk = int(tts_opts.get('speaker_id', 0))
+        cache_key = (key, spk)
+        if cache_key not in piper_cache:
+            piper_cache[cache_key] = load_voice(key, spk, log or (lambda *_: None))
+        frames = synthesize_voice(piper_cache[cache_key], spk, cleaned, wav_path, speed=speed)
+        return _wav_duration_seconds(wav_path) if frames and wav_path.is_file() else 0.0
+
+    if prov == 'piper':
+        return _run_piper()
+
+    try:
+        frames = synthesize_online_voice(
+            prov,
+            tts_opts.get('tts_voice', ''),
+            cleaned,
+            wav_path,
+            speed=speed,
+            pitch=int(tts_opts.get('tts_pitch', 0)),
+            api_key=str(tts_opts.get('tts_api_key', '')),
+            stop=stop,
+            log=log,
+            allow_skip=True,
+            edge_state=edge_state,
+        )
+        dur = _wav_duration_seconds(wav_path) if frames and wav_path.is_file() else 0.0
+        if dur > 0.05:
+            return dur
+        return 0.0
+    except Cancelled:
+        raise
+    except Exception as exc:
+        if prov == 'edge':
+            if log:
+                log(f'Cảnh báo: Edge Neural tạm lỗi ({exc}) → tự động dự phòng sang giọng Piper Offline…')
+            return _run_piper()
+        raise
+
+
+def merge_storyboard_video(
+    scenes: list[SceneCard],
+    output_mp4: Path,
+    *,
+    aspect_ratio: str = '16:9',
+    resolution: str = '720p',
+    hw_encode: bool = True,
+    add_narration: bool = True,
+    burn_subtitles: bool = True,
+    orig_audio_vol: float = 0.25,
+    tts_opts: dict | None = None,
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> dict:
+    """Non-destructive post-production pipeline for Muse.ai / Google Flow / Hybrid storyboard clips.
+
+    Never modifies original source video files.
+    - Probes and validates every clip before encoding (clear scene-level error on corrupt downloads).
+    - Synthesizes Vietnamese TTS voiceover (with automatic Edge -> Piper failover).
+    - Smartly fits clip duration (up to 1.18x gentle speech speedup, or tpad last-frame hold) so NO word is cut off.
+    - Ducks original clip audio cleanly (preserving muse.ai/Flow ambience behind Vietnamese narration).
+    - Burns crisp Vietnamese subtitles using relative ASCII paths (Windows libass-safe) and saves subtitle_vi.srt.
+    - Concatenates all scenes into one uniform MP4 with +faststart.
+    """
+    ev = stop or Event()
+    ready: list[tuple[int, SceneCard, Path]] = []
+    for idx, card in enumerate(scenes, 1):
+        vp = Path(card.video_path) if card.video_path else None
+        if vp and vp.is_file() and vp.stat().st_size > 0:
+            ready.append((idx, card, vp.resolve()))
+    if not ready:
+        raise ValueError('Chưa có cảnh nào được nạp hoặc tạo video để ghép.')
+
+    output_mp4 = Path(output_mp4)
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    orig_vol = max(0.0, min(1.0, float(orig_audio_vol)))
+
+    ffmpeg = tool('ffmpeg')
+    ffprobe = tool('ffprobe')
+    env = _strip_secret_env(dict(os.environ))
+    env['PATH'] = str(Path(ffmpeg).parent) + os.pathsep + env.get('PATH', '')
+
+    is_portrait = aspect_ratio == '9:16'
+    if resolution == '1080p':
+        tw, th = (1080, 1920) if is_portrait else (1920, 1080)
+    else:
+        tw, th = (720, 1280) if is_portrait else (1280, 720)
+
+    enc_label, enc_args = _detect_video_encoder(ffmpeg, env, allow_hw=hw_encode)
+    sub_style = _subtitle_style(tw, th, 0)
+    max_sub_chars = 40 if is_portrait else 62
+    if log:
+        extras = []
+        if add_narration:
+            extras.append('lồng tiếng Việt')
+        if burn_subtitles:
+            extras.append('phụ đề cứng')
+        extra_str = (' + ' + ' + '.join(extras)) if extras else ''
+        log(f'Hậu kỳ FFmpeg ({enc_label}) · Đang xử lý {len(ready)} cảnh ({tw}×{th}{extra_str})…')
+
+    piper_cache: dict = {}
+    edge_state: dict = {}
+    all_srt_rows: list[Segment] = []
+    timeline_offset = 0.0
+
+    with tempfile.TemporaryDirectory(prefix='DoRa-post-') as tmp:
+        tmp_dir = Path(tmp)
+        norm_files: list[Path] = []
+        total = len(ready)
+
+        for step_i, (scene_num, card, clip_path) in enumerate(ready, 1):
+            if ev.is_set():
+                raise Cancelled('Đã dừng theo yêu cầu.')
+            try:
+                meta = probe_video_clip(ffprobe, clip_path, env)
+            except Exception as exc:
+                raise RuntimeError(f'Cảnh #{scene_num}: {exc}') from exc
+
+            clip_dur = meta['duration']
+            has_audio = meta['has_audio']
+            narr_text = (card.narration or '').strip()
+
+            wav_path = tmp_dir / f'vo_{step_i:03d}.wav'
+            voice_dur = 0.0
+            if add_narration and narr_text and tts_opts:
+                if log:
+                    log(f'Cảnh #{scene_num}/{len(scenes)} · Tạo giọng đọc Việt…')
+                voice_dur = _synthesize_narration_wav(
+                    narr_text, wav_path,
+                    tts_opts=tts_opts, stop=ev, log=log,
+                    piper_cache=piper_cache, edge_state=edge_state,
+                )
+
+            # Smart Auto-Fit: keep video natural and NEVER chop off Vietnamese narration!
+            atempo = 1.0
+            pad_sec = 0.0
+            target_dur = clip_dur
+            if voice_dur > 0.05:
+                if voice_dur <= clip_dur:
+                    target_dur = clip_dur
+                elif clip_dur >= 1.0 and voice_dur <= clip_dur * 1.18:
+                    atempo = max(1.0, min(1.18, voice_dur / max(0.5, clip_dur - 0.08)))
+                    eff_voice = voice_dur / atempo
+                    if eff_voice > clip_dur:
+                        pad_sec = eff_voice - clip_dur + 0.15
+                        target_dur = clip_dur + pad_sec
+                    else:
+                        target_dur = clip_dur
+                else:
+                    atempo = 1.15
+                    eff_voice = voice_dur / atempo
+                    pad_sec = max(0.0, eff_voice - clip_dur + 0.35)
+                    target_dur = clip_dur + pad_sec
+                    if log:
+                        log(f'Cảnh #{scene_num}: lời đọc ({voice_dur:.1f}s) dài hơn clip ({clip_dur:.1f}s) → tự kéo êm khung cuối thêm {pad_sec:.1f}s để không bị cắt lời.')
+
+            # Video filter chain
+            vf_parts = [
+                f'scale={tw}:{th}:force_original_aspect_ratio=decrease:force_divisible_by=2',
+                f'pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2',
+                'setsar=1',
+                'fps=24',
+            ]
+            if pad_sec > 0.02:
+                vf_parts.append(f'tpad=stop_mode=clone:stop_duration={pad_sec:.3f}')
+
+            local_cues: list[Segment] = []
+            if narr_text:
+                sub_span = (voice_dur / atempo) if voice_dur > 0.05 else target_dur
+                sub_start = 0.08 if sub_span > 0.4 else 0.0
+                sub_end = max(sub_start + 0.2, min(target_dur - 0.05, sub_start + sub_span))
+                local_cues = _split_narration_for_subtitles(narr_text, sub_start, sub_end, max_chars=max_sub_chars)
+
+            if burn_subtitles and local_cues:
+                clip_srt_name = f'sub_{step_i:03d}.srt'
+                write_srt(tmp_dir / clip_srt_name, local_cues, 'vi')
+                vf_parts.append(f"subtitles={clip_srt_name}:force_style='{sub_style}'")
+
+            vf_parts.append('format=yuv420p')
+            vf_str = ','.join(vf_parts)
+            norm_path = tmp_dir / f'clip_{step_i:03d}.mp4'
+
+            def _build_scene_cmd(v_enc: list[str]) -> list[str]:
+                base = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', str(clip_path)]
+                vo_filter = f'atempo={atempo:.4f},' if atempo > 1.005 else ''
+                if voice_dur > 0.05 and wav_path.is_file():
+                    base.extend(['-i', str(wav_path)])
+                    if has_audio and orig_vol > 0.01:
+                        # Trim BOTH streams to finite target_dur before amix to prevent infinite apad hangs.
+                        fc = (
+                            f'[0:v]{vf_str}[v];'
+                            f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={orig_vol:.2f},'
+                            f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[bg];'
+                            f'[1:a]{vo_filter}aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0,'
+                            f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[vo];'
+                            f'[bg][vo]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[a]'
+                        )
+                    else:
+                        fc = (
+                            f'[0:v]{vf_str}[v];'
+                            f'[1:a]{vo_filter}aformat=sample_rates=44100:channel_layouts=stereo,volume=1.0,'
+                            f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[a]'
+                        )
+                    return [
+                        *base, '-filter_complex', fc, '-map', '[v]', '-map', '[a]',
+                        '-t', f'{target_dur:.3f}', *v_enc,
+                        '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
+                        '-movflags', '+faststart', str(norm_path),
+                    ]
+                if has_audio and orig_vol > 0.01:
+                    fc = (
+                        f'[0:v]{vf_str}[v];'
+                        f'[0:a]aformat=sample_rates=44100:channel_layouts=stereo,'
+                        f'apad,atrim=0:{target_dur:.3f},asetpts=PTS-STARTPTS[a]'
+                    )
+                    return [
+                        *base, '-filter_complex', fc, '-map', '[v]', '-map', '[a]',
+                        '-t', f'{target_dur:.3f}', *v_enc,
+                        '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
+                        '-movflags', '+faststart', str(norm_path),
+                    ]
+                return [
+                    *base,
+                    '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100',
+                    '-vf', vf_str, '-map', '0:v:0', '-map', '1:a:0',
+                    '-t', f'{target_dur:.3f}', *v_enc,
+                    '-c:a', 'aac', '-ar', '44100', '-ac', '2', '-b:a', '192k',
+                    '-movflags', '+faststart', str(norm_path),
+                ]
+
+            rc, out = _run_subprocess_checked(_build_scene_cmd(enc_args), env=env, stop=ev, timeout=240, cwd=tmp_dir)
+            if rc != 0 and enc_label != _CPU_VIDEO_ENCODER[0]:
+                enc_label, enc_args = _CPU_VIDEO_ENCODER[0], list(_CPU_VIDEO_ENCODER[1])
+                rc, out = _run_subprocess_checked(_build_scene_cmd(enc_args), env=env, stop=ev, timeout=240, cwd=tmp_dir)
+            if rc != 0 or not norm_path.is_file() or norm_path.stat().st_size == 0:
+                raise RuntimeError(f'Không xử lý được cảnh #{scene_num} ({clip_path.name}): {out[-500:]}')
+
+            norm_meta = probe_video_clip(ffprobe, norm_path, env)
+            actual_dur = norm_meta['duration']
+            for cue in local_cues:
+                all_srt_rows.append(Segment(
+                    start=round(timeline_offset + cue.start, 3),
+                    end=round(timeline_offset + min(actual_dur, cue.end), 3),
+                    zh='',
+                    vi=cue.vi,
+                ))
+            timeline_offset += actual_dur
+            norm_files.append(norm_path)
+            if progress:
+                progress(10.0 + 78.0 * (step_i / total))
+
+        staged = output_mp4.with_suffix('.merging.mp4')
+        try:
+            if len(norm_files) == 1:
+                shutil.copy2(norm_files[0], staged)
+            else:
+                concat_list = tmp_dir / 'concat.txt'
+                concat_list.write_text('\n'.join(f"file '{p.name}'" for p in norm_files), encoding='utf-8')
+                rc, out = _run_subprocess_checked(
+                    [
+                        ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                        '-f', 'concat', '-safe', '0', '-i', concat_list.name,
+                        '-c', 'copy', '-movflags', '+faststart', str(staged.resolve()),
+                    ],
+                    env=env, stop=ev, timeout=240, cwd=tmp_dir,
+                )
+                if rc != 0 or not staged.is_file() or staged.stat().st_size == 0:
+                    raise RuntimeError(f'FFmpeg không ghép được video hoàn chỉnh: {out[-500:]}')
+            staged.replace(output_mp4)
+        finally:
+            staged.unlink(missing_ok=True)
+
+    srt_path: Path | None = None
+    if all_srt_rows:
+        srt_path = output_mp4.parent / 'subtitle_vi.srt'
+        write_srt(srt_path, all_srt_rows, 'vi')
+    if progress:
+        progress(100.0)
+    if log:
+        srt_note = f' + phụ đề {srt_path.name}' if srt_path else ''
+        log(f'✓ Đã xuất hoàn chỉnh {len(ready)} cảnh ({timeline_offset:.1f}s) → {output_mp4}{srt_note}')
+    return {
+        'video': output_mp4,
+        'srt': srt_path,
+        'duration': round(timeline_offset, 2),
+        'scene_count': len(ready),
+    }
+

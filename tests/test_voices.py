@@ -473,8 +473,10 @@ class VoiceWindowTests(unittest.TestCase):
             self.assertEqual(len(ui._t2v_scenes), 3)
             self.assertIn('golden retriever puppy', ui._t2v_get_characters())
 
-            # 2. Save & reload project JSON
+            # 2. Save & reload project JSON (including burn_subtitles & orig_audio_vol)
             ui.t2v_prefix.set('Cinematic 4K')
+            ui.t2v_burn_sub.set(False)
+            ui.t2v_orig_vol.set('40%')
             ui._select_t2v_provider('pollinations')
             proj_path = tmp_dir / 'storyboard.dora.json'
             ui.t2v_save_project(proj_path)
@@ -483,6 +485,8 @@ class VoiceWindowTests(unittest.TestCase):
             ui.t2v_load_project(proj_path)
             self.assertEqual(len(ui._t2v_scenes), 3)
             self.assertEqual(ui.t2v_prefix.get(), 'Cinematic 4K')
+            self.assertFalse(ui.t2v_burn_sub.get())
+            self.assertEqual(ui.t2v_orig_vol.get(), '40%')
 
             # 3. YouTube link -> read script -> split storyboard via worker thread
             ui._select_provider('gemini')
@@ -501,11 +505,16 @@ class VoiceWindowTests(unittest.TestCase):
             self.assertEqual(len(ui._t2v_scenes), 2)
             self.assertEqual(ui._t2v_get_characters(), 'Hero in white robes')
 
-            # 4. Run batch video generation + auto merge
+            # 4. Run batch video generation + auto merge via merge_storyboard_video
             ui.t2v_output.set(str(tmp_dir))
             ui.t2v_auto_merge.set(True)
+            def fake_merge(scenes_arg, out, **kw):
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b'merged')
+                return {'video': out, 'srt': None, 'duration': 12.0, 'scene_count': len(scenes_arg)}
+
             with patch('app.generate_scene_video', side_effect=lambda card, dst, **kw: (dst.write_bytes(b'clip'), dst)[1]), \
-                    patch('app.merge_scene_videos', side_effect=lambda clips, out, **kw: (out.write_bytes(b'merged'), out)[1]):
+                    patch('app.merge_storyboard_video', side_effect=fake_merge) as merge_mock:
                 ui.t2v_run_all()
                 ui._t2v_worker.join(timeout=3)
                 ui._drain_t2v_events()
@@ -513,6 +522,9 @@ class VoiceWindowTests(unittest.TestCase):
             self.assertTrue(all(s.status == '✓ Hoàn tất' for s in ui._t2v_scenes))
             self.assertIsNotNone(ui._t2v_last_merged)
             self.assertTrue(ui._t2v_last_merged.is_file())
+            merge_mock.assert_called_once()
+            self.assertFalse(merge_mock.call_args.kwargs['burn_subtitles'])
+            self.assertAlmostEqual(merge_mock.call_args.kwargs['orig_audio_vol'], 0.4, places=2)
 
         # 5. Settings persist across restart & switching back to dub keeps layout intact
         ui._switch_tab('dub')
@@ -521,6 +533,120 @@ class VoiceWindowTests(unittest.TestCase):
         self.ui.withdraw()
         self.assertEqual(self.ui._t2v_active_provider, 'pollinations')
         self.assertEqual(self.ui.t2v_prefix.get(), 'Cinematic 4K')
+        self.assertFalse(self.ui.t2v_burn_sub.get())
+        self.assertEqual(self.ui.t2v_orig_vol.get(), '40%')
+
+    def test_text_to_video_zero_cost_muse_bridge_hybrid_and_layout_fit(self):
+        import t2v
+        ui = self.ui
+        ui.deiconify()
+        ui.geometry('960x700+0+0')
+        ui._switch_tab('t2v')
+        ui.update()
+        try:
+            # Verify Tab 2 toolbar buttons & volume combo fit cleanly inside 960px minimum width
+            win_right = ui.winfo_rootx() + ui.winfo_width()
+            for widget in (ui.t2v_merge_btn, ui.t2v_run_btn, ui.t2v_import_clips_btn, ui.t2v_vol_combo):
+                self.assertGreater(widget.winfo_width(), 10)
+                self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(), win_right + 2)
+        finally:
+            ui.withdraw()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ui._t2v_set_characters('Young swordsman in white robes')
+            ui.t2v_prefix.set('Cinematic 4K')
+            ui._t2v_scenes = [
+                t2v.SceneCard(title='SCENE 1: Mở đầu', prompt='Hero on misty mountain peak', narration='Trên đỉnh núi mây phủ.'),
+                t2v.SceneCard(title='SCENE 2: Xuất kiếm', prompt='Glowing azure sword slash', narration='Ánh kiếm xanh lóe sáng.'),
+            ]
+            ui._t2v_render_cards()
+            ui.update_idletasks()
+
+            # 1. Per-card Copy produces clean prompt without VOICE or Vietnamese narration
+            copied = ui._t2v_copy_card_prompt(0)
+            self.assertIn('Cinematic 4K', copied)
+            self.assertIn('white robes', copied)
+            self.assertIn('misty mountain peak', copied)
+            self.assertNotIn('VOICE:', copied)
+            self.assertNotIn('đỉnh núi', copied)
+
+            # 2. Clean prompt export writes clean .txt without VOICE lines
+            clean_txt = tmp_dir / 'clean_muse.txt'
+            exported = ui.t2v_export_clean_prompts(clean_txt)
+            self.assertTrue(clean_txt.is_file())
+            self.assertIn('misty mountain peak', exported)
+            self.assertNotIn('VOICE:', exported)
+            self.assertNotIn('Ánh kiếm', exported)
+
+            # 3. Batch import downloaded clips (out of order) -> auto-assigned to Scene 1 & Scene 2
+            c1 = tmp_dir / 'scene_1.mp4'
+            c2 = tmp_dir / 'scene_2.mp4'
+            c1.write_bytes(b'muse-clip-1')
+            c2.write_bytes(b'muse-clip-2')
+            ui.t2v_import_clips([c2, c1])
+            ui.update_idletasks()
+            self.assertEqual(Path(ui._t2v_scenes[0].video_path), c1.resolve())
+            self.assertEqual(Path(ui._t2v_scenes[1].video_path), c2.resolve())
+            self.assertIn('(2/2)', ui.t2v_merge_btn._text)
+
+            # 4. Per-card Clip replacement
+            c2_new = tmp_dir / 'flow_scene_2_v2.mp4'
+            c2_new.write_bytes(b'flow-clip-2')
+            ui._t2v_pick_card_clip(1, c2_new)
+            self.assertEqual(Path(ui._t2v_scenes[1].video_path), c2_new.resolve())
+
+            # 5. Direct Merge & Export MP4 uses merge_storyboard_video with burn_subtitles & orig_audio_vol
+            ui.t2v_output.set(str(tmp_dir))
+            ui.t2v_burn_sub.set(True)
+            ui.t2v_orig_vol.set('25%')
+            ui.t2v_add_narration.set(True)
+            def fake_merge(scenes_arg, out, **kw):
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b'final-mp4')
+                srt = out.parent / 'subtitle_vi.srt'
+                srt.write_text('1\n00:00:00,000 --> 00:00:02,000\nTest\n', encoding='utf-8-sig')
+                return {'video': out, 'srt': srt, 'duration': 8.0, 'scene_count': len(scenes_arg)}
+
+            with patch('app.merge_storyboard_video', side_effect=fake_merge) as merge_m:
+                ui.t2v_merge_now()
+                ui._t2v_worker.join(timeout=3)
+                ui._drain_t2v_events()
+                ui.update_idletasks()
+            merge_m.assert_called_once()
+            self.assertTrue(merge_m.call_args.kwargs['burn_subtitles'])
+            self.assertAlmostEqual(merge_m.call_args.kwargs['orig_audio_vol'], 0.25, places=2)
+            self.assertTrue(ui._t2v_last_merged.is_file())
+
+            # 6. Hybrid mode: Scene 1 keeps muse.ai clip; Scene 2 missing -> only Scene 2 generated!
+            ui._t2v_scenes[1].video_path = ''
+            ui._t2v_scenes[1].status = 'Chưa chạy'
+            ui._select_t2v_provider('pollinations')
+            ui.t2v_auto_merge.set(True)
+            generated_titles = []
+            def fake_gen(card, dst, **kw):
+                generated_titles.append(card.title)
+                dst.write_bytes(b'pollinations-clip-2')
+                return dst
+
+            with patch('app.messagebox.askyesno', return_value=True), \
+                    patch('app.generate_scene_video', side_effect=fake_gen), \
+                    patch('app.merge_storyboard_video', side_effect=fake_merge) as merge_h:
+                ui.t2v_run_all()
+                ui._t2v_worker.join(timeout=3)
+                ui._drain_t2v_events()
+                ui.update_idletasks()
+            self.assertEqual(generated_titles, ['SCENE 2: Xuất kiếm'])
+            self.assertEqual(Path(ui._t2v_scenes[0].video_path), c1.resolve())
+            merge_h.assert_called_once()
+
+            # 7. Guide modal opens & closes cleanly without errors
+            ui.t2v_show_guide()
+            ui.update_idletasks()
+            guides = [w for w in ui.winfo_children() if w.winfo_class() == 'Toplevel']
+            self.assertTrue(guides)
+            for g in guides:
+                g.destroy()
 
 
 class OnlineTtsTests(unittest.TestCase):
