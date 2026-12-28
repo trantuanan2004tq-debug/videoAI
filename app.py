@@ -5126,6 +5126,19 @@ class App(Tk):
         self.destroy()
 
 
-if __name__ == '__main__':
+def main():
+    use_tk = os.environ.get('DORA_UI', '').strip().lower() == 'tk' or '--tk' in sys.argv
+    if not use_tk:
+        try:
+            sys.modules.setdefault('app', sys.modules[__name__])
+            from webui import run_webui
+            run_webui()
+            return
+        except Exception as exc:
+            print(f'[DoRa Studio] WebView2 UI không khả dụng ({exc}), chuyển sang giao diện dự phòng Tkinter.', file=sys.stderr)
     _enable_windows_polish()
     App().mainloop()
+
+
+if __name__ == '__main__':
+    main()

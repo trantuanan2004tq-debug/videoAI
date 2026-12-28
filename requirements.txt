@@ -17,3 +17,5 @@ sea-g2p>=0.13.0,<1
 soxr>=0.5,<2
 kaldi-native-fbank>=1.20,<2
 PyYAML>=6,<7
+# Native Edge WebView2 desktop shell for DoRa Studio v3.0 VIP PRO UI
+pywebview>=5.3,<7

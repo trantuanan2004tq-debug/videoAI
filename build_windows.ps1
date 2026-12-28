@@ -35,14 +35,14 @@ Run $Runtime @('-m','pip','install','-r',"$Root\requirements.txt")
 Run $Runtime @('-m','pip','check')
 # Install vieneu SDK without optional Gradio/Librosa web-UI bloat (~620 MB saved); all ONNX CPU cloning deps are in requirements.txt.
 Run $Runtime @('-m','pip','install','--no-deps','vieneu>=3.9,<4')
-Run $Runtime @('-c','import torch,torchaudio,tkinter,faster_whisper,transformers,demucs,yt_dlp,edge_tts,onnxruntime,sea_g2p,soxr,kaldi_native_fbank; from vieneu import Vieneu; print(torch.__version__, Vieneu)')
+Run $Runtime @('-c','import importlib.metadata,torch,torchaudio,tkinter,webview,faster_whisper,transformers,demucs,yt_dlp,edge_tts,onnxruntime,sea_g2p,soxr,kaldi_native_fbank; from vieneu import Vieneu; print(torch.__version__, importlib.metadata.version("pywebview"), Vieneu)')
 # Record resolved dependencies for debugging/attribution.
 & $Runtime -m pip freeze | Set-Content -Encoding UTF8 "$Stage\dependencies.lock.txt"
 if ($LASTEXITCODE -ne 0) { throw 'pip freeze failed' }
-Copy-Item "$Root\app.py","$Root\pipeline.py","$Root\supervisor.py","$Root\t2v.py","$Root\updater.py","$Root\version.py" -Destination "$Stage\app"
+Copy-Item "$Root\app.py","$Root\pipeline.py","$Root\supervisor.py","$Root\t2v.py","$Root\updater.py","$Root\version.py","$Root\webui.py","$Root\webui_html.py" -Destination "$Stage\app"
 & $Runtime -c "import sys; sys.path.insert(0, r'$Root'); import version; print(version.RUNTIME_VERSION)" | Set-Content -Encoding ASCII "$Stage\runtime_version.txt"
 if ($LASTEXITCODE -ne 0) { throw 'Failed to write runtime_version.txt' }
-Run $Runtime @('-c',"import sys; sys.path.insert(0, r'$Stage\app'); import app, pipeline, t2v; print(pipeline._piper().PiperVoice)")
+Run $Runtime @('-c',"import sys; sys.path.insert(0, r'$Stage\app'); import app, pipeline, t2v, webui, webui_html; print(pipeline._piper().PiperVoice)")
 Copy-Item "$Root\README.md","$Root\THIRD_PARTY.md","$Root\HUONG_DAN_TEXT_TO_VIDEO.md" -Destination $Stage
 Write-Host '[3/5] Bundling FFmpeg (with libass)'
 # Both addresses must serve the same Gyan Essentials archive. Check the cache too.

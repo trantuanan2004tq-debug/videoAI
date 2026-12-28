@@ -20,3 +20,4 @@ DoRa gọi các thư viện/mô hình sau. Gói mã nguồn này không chứa t
 - PyTorch / torchaudio — https://pytorch.org/
 - VieNeu-TTS (v3 Turbo / v3 Nano offline Vietnamese TTS & instant voice cloning) — https://github.com/pnnbao97/VieNeu-TTS (Apache-2.0); along with ONNX Runtime (MIT), sea-g2p, soxr (LGPL-2.1), and kaldi-native-fbank (Apache-2.0)
 - yt-dlp — https://github.com/yt-dlp/yt-dlp (Unlicense for source; packaged components may differ)
+- pywebview — https://github.com/r0x0r/pywebview (BSD-3-Clause); renders via the system Microsoft Edge WebView2 Runtime on Windows 10/11

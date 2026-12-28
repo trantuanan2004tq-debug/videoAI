@@ -10,14 +10,26 @@ sys.path.insert(0, str(root / 'app'))
 import app
 import pipeline
 import updater
+import webview
+import webui
+import webui_html
 from vieneu import Vieneu
 
 assert callable(Vieneu)
+assert callable(webview.create_window)
 assert Path(sys.executable).resolve().parent == root / 'runtime'
-assert all(Path(module.__file__).resolve().parent == root / 'app' for module in (app, pipeline))
+assert all(Path(module.__file__).resolve().parent == root / 'app' for module in (app, pipeline, webui, webui_html))
 assert updater.local_runtime_version(root) == updater.RUNTIME_VERSION
 for binary in ('ffmpeg', 'ffprobe'):
     assert Path(pipeline.tool(binary)).resolve().parent == root / 'tools' / 'bin'
+
+_backend = webui.DoRaBackend(check_updates_on_start=False)
+try:
+    assert _backend.get_catalog()['app_version'] == updater.APP_VERSION
+    assert 'DoRa Studio VIP PRO' in webui_html.render_vip_pro_html(_backend.token)
+finally:
+    _backend.shutdown()
+print('Installed app verified, WebView2 backend & HTML shell OK')
 
 with tempfile.TemporaryDirectory(prefix='Giọng mẫu ') as folder:
     folder_path = Path(folder)

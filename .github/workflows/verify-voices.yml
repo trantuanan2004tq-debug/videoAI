@@ -9,6 +9,8 @@ on:
       - voices.py
       - updater.py
       - version.py
+      - webui.py
+      - webui_html.py
       - build/make_update_artifacts.py
       - build_windows.ps1
       - requirements.txt
