@@ -1911,6 +1911,12 @@ def start_local_server(backend: DoRaBackend, html_provider) -> tuple[ThreadingHT
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
             if not self._check_auth(parsed):
+                try:
+                    length = int(self.headers.get('Content-Length') or 0)
+                    if 0 < length <= 65536:
+                        self.rfile.read(length)
+                except Exception:
+                    pass
                 self.close_connection = True
                 self._send_json(HTTPStatus.FORBIDDEN, {'error': 'Unauthorized'})
                 return
