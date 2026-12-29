@@ -107,7 +107,7 @@ input, select, textarea { outline: none; }
 .icon-btn {
   width: 28px; height: 28px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--card); color: var(--muted); display: inline-flex;
-  align-items: center; justify-content: center; flex-shrink: 0; transition: all 140ms;
+  align-items: center; justify-content: center; flex-shrink: 0; transition: color 120ms, border-color 120ms;
 }
 .icon-btn:hover { color: var(--fg); border-color: var(--primary); }
 
@@ -121,19 +121,18 @@ input, select, textarea { outline: none; }
   position: relative; width: 100%; display: flex; align-items: center; gap: 10px;
   padding: 9px 11px; border-radius: 11px; border: 1px solid transparent;
   color: var(--muted); font-weight: 600; font-size: 13px; text-align: left;
-  transition: all 140ms ease;
+  transition: background-color 120ms, border-color 120ms, color 120ms;
 }
 .rail-item:hover { background: var(--card); color: var(--fg); }
 .rail-item.active {
   background: linear-gradient(90deg, rgba(37, 99, 235, 0.22) 0%, rgba(56, 189, 248, 0.06) 100%);
   border-color: rgba(37, 99, 235, 0.52); color: var(--fg);
-  box-shadow: 0 4px 16px -8px rgba(37, 99, 235, 0.55);
 }
 .rail-item.active svg { color: var(--link); }
 .rail-bar {
   position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 0 4px 4px 0;
   background: linear-gradient(180deg, var(--link), var(--primary));
-  opacity: 0; transform: scaleY(0.3); transition: all 160ms ease;
+  opacity: 0; transform: scaleY(0.3); transition: opacity 140ms, transform 140ms;
 }
 .rail-item.active .rail-bar { opacity: 1; transform: scaleY(1); }
 .rail-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -167,7 +166,7 @@ input, select, textarea { outline: none; }
 .update-rail-btn {
   width: 100%; padding: 8px 11px; border-radius: 10px; border: 1px solid var(--border);
   background: var(--bg); color: var(--muted); font-size: 11.5px; font-weight: 700;
-  display: flex; align-items: center; justify-content: space-between; transition: all 140ms;
+  display: flex; align-items: center; justify-content: space-between; transition: border-color 120ms, color 120ms;
 }
 .update-rail-btn:hover { border-color: var(--primary); color: var(--fg); }
 .update-rail-btn.has-update {
@@ -192,26 +191,21 @@ input, select, textarea { outline: none; }
 }
 .topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 
-.viewport { flex: 1; overflow-y: auto; padding: 20px 24px 32px; }
-.view { display: none; max-width: 1120px; margin: 0 auto; animation: fadeSlide 180ms ease; }
+.viewport { flex: 1; overflow-y: auto; padding: 20px 24px 32px; contain: layout style; }
+.view { display: none; max-width: 1120px; margin: 0 auto; }
 .view.active { display: flex; flex-direction: column; gap: 18px; }
-@keyframes fadeSlide { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 
 /* Cards & surfaces */
 .mesh-card {
   border-radius: 16px; border: 1px solid var(--border); padding: 18px 20px;
-  background:
-    radial-gradient(680px circle at 5% -22%, rgba(37, 99, 235, 0.2), transparent 58%),
-    radial-gradient(500px circle at 96% -12%, rgba(56, 189, 248, 0.15), transparent 52%),
-    radial-gradient(420px circle at 50% 120%, rgba(245, 158, 11, 0.07), transparent 55%),
-    var(--card);
-  box-shadow: var(--shadow);
-  display: flex; flex-direction: column; gap: 14px;
+  background: linear-gradient(155deg, rgba(37, 99, 235, 0.14) 0%, var(--card) 50%, rgba(14, 165, 233, 0.08) 100%);
+  box-shadow: 0 8px 20px -14px rgba(0, 0, 0, 0.5);
+  display: flex; flex-direction: column; gap: 14px; contain: layout style;
 }
 .card {
   border-radius: 16px; border: 1px solid var(--border); background: var(--card);
   padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;
-  transition: border-color 160ms;
+  transition: border-color 120ms ease; contain: layout style;
 }
 .card:hover { border-color: var(--border-hi); }
 
@@ -220,7 +214,7 @@ input, select, textarea { outline: none; }
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   padding: 8px 14px; border-radius: 10px; font-weight: 700; font-size: 12.5px;
   border: 1px solid var(--border); background: var(--bg); color: var(--fg);
-  transition: all 140ms ease; white-space: nowrap;
+  transition: border-color 120ms ease, background-color 120ms ease, opacity 120ms ease; white-space: nowrap;
 }
 .btn:hover:not(:disabled) { border-color: var(--primary); background: var(--card-2); }
 .btn-sm { padding: 5px 10px; font-size: 11.5px; border-radius: 8px; }
@@ -228,13 +222,11 @@ input, select, textarea { outline: none; }
 .btn-primary {
   background: linear-gradient(135deg, #2563EB 0%, #0EA5E9 100%);
   border-color: transparent; color: #fff;
-  box-shadow: 0 10px 26px -10px rgba(37, 99, 235, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+  box-shadow: 0 8px 18px -10px rgba(37, 99, 235, 0.72);
 }
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.07); transform: translateY(-1px); background: linear-gradient(135deg, #2563EB 0%, #0EA5E9 100%);
-  box-shadow: 0 14px 30px -8px rgba(37, 99, 235, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  filter: brightness(1.06); background: linear-gradient(135deg, #2563EB 0%, #0EA5E9 100%);
 }
-.btn-primary:active:not(:disabled) { transform: translateY(0); }
 .btn-cta-lg { padding: 13px 22px; font-size: 14px; border-radius: 12px; }
 .btn-cyan { border-color: rgba(56, 189, 248, 0.55); color: var(--link); background: rgba(56, 189, 248, 0.08); }
 .btn-cyan:hover:not(:disabled) { background: rgba(56, 189, 248, 0.16); border-color: var(--link); }
@@ -249,7 +241,7 @@ input, select, textarea { outline: none; }
 .inp, .sel, .txa {
   width: 100%; border-radius: 10px; border: 1px solid var(--border);
   background: var(--bg); color: var(--fg); padding: 8px 12px; font-size: 12.5px;
-  transition: border-color 140ms;
+  transition: border-color 120ms ease;
 }
 .inp:focus, .sel:focus, .txa:focus { border-color: var(--primary); }
 .sel { cursor: pointer; }
@@ -277,12 +269,12 @@ input, select, textarea { outline: none; }
 .chip {
   padding: 7px 12px; border-radius: 10px; border: 1px solid var(--border);
   background: var(--bg); color: var(--muted); font-weight: 700; font-size: 12px;
-  transition: all 140ms; text-align: left;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease; text-align: left;
 }
 .chip:hover { border-color: var(--border-hi); color: var(--fg); }
 .chip.active {
   background: rgba(37, 99, 235, 0.16); border-color: rgba(56, 189, 248, 0.65);
-  color: var(--fg); box-shadow: 0 3px 12px -6px rgba(37, 99, 235, 0.55);
+  color: var(--fg);
 }
 .seg-bar {
   display: inline-flex; padding: 3px; border-radius: 11px; background: var(--bg);
@@ -291,7 +283,8 @@ input, select, textarea { outline: none; }
 .seg-bar.full { display: grid; grid-template-columns: repeat(3, 1fr); width: 100%; }
 .seg-btn {
   padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 700;
-  color: var(--muted); border: 1px solid transparent; transition: all 140ms;
+  color: var(--muted); border: 1px solid transparent;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 .seg-btn.active {
   background: rgba(37, 99, 235, 0.2); border-color: rgba(56, 189, 248, 0.55); color: var(--fg);
@@ -307,11 +300,11 @@ input, select, textarea { outline: none; }
 .sw-desc { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
 .sw {
   width: 42px; height: 22px; border-radius: 999px; background: var(--card-2);
-  border: 1px solid var(--border); position: relative; flex-shrink: 0; transition: all 150ms;
+  border: 1px solid var(--border); position: relative; flex-shrink: 0; transition: background-color 140ms, border-color 140ms;
 }
 .sw::after {
   content: ''; position: absolute; width: 16px; height: 16px; border-radius: 999px;
-  top: 2px; left: 2px; background: #fff; transition: transform 150ms ease;
+  top: 2px; left: 2px; background: #fff; transition: transform 140ms ease;
 }
 .sw.on { background: var(--primary); border-color: var(--primary); }
 .sw.on.green { background: var(--success); border-color: var(--success); }
@@ -328,7 +321,7 @@ input[type="range"].warn-range { accent-color: var(--warning); }
 .url-shell {
   flex: 1; min-width: 240px; display: flex; align-items: center; gap: 9px;
   padding: 0 12px; border-radius: 11px; border: 1px solid var(--border);
-  background: var(--bg); transition: border-color 140ms;
+  background: var(--bg); transition: border-color 120ms;
 }
 .url-shell:focus-within { border-color: var(--primary); }
 .url-shell input { flex: 1; min-width: 0; background: transparent; border: none; padding: 10px 0; font-size: 13px; }
@@ -362,7 +355,7 @@ input[type="range"].warn-range { accent-color: var(--warning); }
 
 .stage-pill {
   border-radius: 11px; border: 1px solid var(--border); background: var(--bg);
-  padding: 8px 6px; text-align: center; transition: all 160ms;
+  padding: 8px 6px; text-align: center; transition: border-color 140ms, background-color 140ms, color 140ms;
 }
 .stage-pill .num { font-family: var(--font-mono); font-size: 10.5px; color: var(--dim); }
 .stage-pill .name { font-weight: 700; font-size: 11.5px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -449,7 +442,7 @@ input[type="range"].warn-range { accent-color: var(--warning); }
 .clone-tile {
   border-radius: 13px; border: 1px solid var(--border); background: var(--bg);
   padding: 13px 14px; display: flex; align-items: center; gap: 12px; text-align: left;
-  transition: all 150ms;
+  transition: border-color 120ms, background-color 120ms;
 }
 .clone-tile:hover { border-color: var(--primary); background: var(--card-2); }
 .clone-tile.mic:hover { border-color: var(--success); }
@@ -459,10 +452,11 @@ input[type="range"].warn-range { accent-color: var(--warning); }
 }
 .voice-card {
   border-radius: 12px; border: 1px solid var(--border); background: var(--bg);
-  padding: 12px; display: flex; flex-direction: column; gap: 9px; cursor: pointer; transition: all 140ms;
+  padding: 12px; display: flex; flex-direction: column; gap: 9px; cursor: pointer;
+  transition: border-color 120ms, background-color 120ms;
 }
 .voice-card:hover { border-color: var(--primary); }
-.voice-card.active { border-color: var(--link); background: rgba(37, 99, 235, 0.12); box-shadow: 0 4px 16px -8px rgba(37, 99, 235, 0.5); }
+.voice-card.active { border-color: var(--link); background: rgba(37, 99, 235, 0.12); }
 
 /* Page 4: Live Subtitle Monitor */
 .ai-audio-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 20px; align-items: stretch; }
@@ -474,7 +468,7 @@ input[type="range"].warn-range { accent-color: var(--warning); }
 .monitor-frame {
   position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 11px;
   border: 1px solid var(--border-hi); overflow: hidden; display: flex; flex-direction: column;
-  justify-content: flex-end; transition: all 200ms ease;
+  justify-content: flex-end; transition: width 160ms ease;
   background: linear-gradient(135deg, #1E3A8A 0%, #0F172A 55%, #0284C7 100%);
 }
 .monitor-frame.portrait { width: 158px; aspect-ratio: 9 / 16; }
@@ -513,13 +507,13 @@ input[type="range"].warn-range { accent-color: var(--warning); }
 
 /* Modals & Toast */
 .modal-bg {
-  position: fixed; inset: 0; z-index: 80; background: rgba(4, 7, 15, 0.78);
-  backdrop-filter: blur(5px); display: none; align-items: center; justify-content: center; padding: 20px;
+  position: fixed; inset: 0; z-index: 80; background: rgba(4, 7, 15, 0.8);
+  display: none; align-items: center; justify-content: center; padding: 20px;
 }
 .modal-bg.open { display: flex; }
 .modal {
   width: 100%; max-width: 820px; max-height: 90vh; border-radius: 16px;
-  border: 1px solid var(--border-hi); background: var(--card); box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+  border: 1px solid var(--border-hi); background: var(--card); box-shadow: 0 20px 50px rgba(0,0,0,0.6);
   display: flex; flex-direction: column; overflow: hidden;
 }
 .modal.sm { max-width: 520px; }
@@ -546,9 +540,9 @@ input[type="range"].warn-range { accent-color: var(--warning); }
   position: fixed; bottom: 20px; right: 20px; z-index: 120; max-width: 390px;
   padding: 11px 16px; border-radius: 12px; border: 1px solid var(--primary);
   background: var(--card); color: var(--fg); font-weight: 700; font-size: 12.5px;
-  box-shadow: 0 18px 40px rgba(0,0,0,0.45); display: none;
+  box-shadow: 0 12px 28px rgba(0,0,0,0.45); display: none;
 }
-.toast.show { display: block; animation: fadeSlide 160ms ease; }
+.toast.show { display: block; }
 .toast.err { border-color: var(--error); color: var(--error); }
 .toast.ok { border-color: var(--success); }
 
@@ -1429,6 +1423,7 @@ let t2vView = 'grid';
 let abMode = 'clone';
 let dubConsoleOpen = false;
 let autoOpenedErrLog = false;
+let autoOpenedT2vLog = false;
 let micActive = false;
 let updBusy = false;
 let lastReviewKey = '';
@@ -1436,8 +1431,15 @@ let currentPlayerPath = '';
 let t2vSyncTimer = null;
 let historyTimer = null;
 let pollTimer = null;
+let lastStateRev = 0;
 let lastBoardSig = '';
 let lastVoiceSig = '';
+let lastQueueSig = '';
+let lastSeriesSig = '';
+let lastExtraSig = '';
+let specRafId = 0;
+let lastSpecTs = 0;
+let specColors = ['#2563EB', '#38BDF8'];
 
 async function api(path, method = 'GET', body = null) {
   const opts = {
@@ -1487,7 +1489,7 @@ function togglePass(id, btn) {
 
 function toggleRail() {
   document.getElementById('rail').classList.toggle('compact');
-  setTimeout(resizeSpectrum, 210);
+  if (currentPage === 'voice') setTimeout(resizeSpectrum, 210);
 }
 
 function toggleTheme() {
@@ -1496,7 +1498,8 @@ function toggleTheme() {
   document.documentElement.setAttribute('data-theme', next);
   document.getElementById('theme-btn').textContent = next === 'dark' ? '☾' : '☀';
   try { localStorage.setItem('dora_theme', next); } catch (_) {}
-  drawSpectrum();
+  refreshSpecColors();
+  if (currentPage === 'voice') drawSpectrum();
 }
 
 function openPage(id) {
@@ -1507,7 +1510,9 @@ function openPage(id) {
   document.querySelectorAll('[data-nav]').forEach(b => b.classList.toggle('active', b.dataset.nav === id));
   document.getElementById('hdr-title').textContent = PAGE_META[id].t;
   document.getElementById('hdr-sub').textContent = PAGE_META[id].s;
-  if (id === 'voice') setTimeout(resizeSpectrum, 30);
+  renderActivePage(true);
+  if (id === 'voice') requestAnimationFrame(resizeSpectrum);
+  syncSpectrumLoop();
   if (id === 'vault') loadHistory();
 }
 document.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => openPage(b.dataset.nav)));
@@ -1537,13 +1542,24 @@ async function init() {
       document.getElementById('theme-btn').textContent = '☀';
     }
   } catch (_) {}
+  refreshSpecColors();
+  window.addEventListener('resize', () => { if (currentPage === 'voice') resizeSpectrum(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(pollTimer);
+      syncSpectrumLoop();
+    } else {
+      refreshState(false);
+      schedulePoll();
+      syncSpectrumLoop();
+    }
+  });
 
   try {
     CAT = await api('/api/catalog');
     buildCatalogWidgets();
     await refreshState(true);
     schedulePoll();
-    startSpectrumLoop();
   } catch (err) {
     toast('Lỗi khởi động giao diện: ' + err.message, 'err');
   }
@@ -1618,29 +1634,40 @@ function buildCatalogWidgets() {
 /* ---------------- POLLING & RENDERING ---------------- */
 function schedulePoll() {
   clearTimeout(pollTimer);
+  if (document.hidden) return;
   const busy = STATE && (STATE.dub.busy || STATE.t2v.busy || STATE.update.busy || STATE.mic.recording);
   pollTimer = setTimeout(async () => {
     await refreshState(false);
     schedulePoll();
-  }, busy ? 420 : 1700);
+  }, busy ? 500 : 2500);
 }
 
 async function refreshState(force = false) {
   try {
-    STATE = await api('/api/state');
-    renderAll(force);
+    const url = (!force && lastStateRev > 0) ? ('/api/state?rev=' + lastStateRev) : '/api/state';
+    const res = await api(url);
+    if (res && res.unchanged) return;
+    applyState(res, force);
   } catch (_) {}
 }
 
-function renderAll(force = false) {
-  if (!STATE || !CAT) return;
+function applyState(nextState, force = false) {
+  if (!nextState || !CAT) return;
+  STATE = nextState;
+  lastStateRev = Number(nextState.rev || 0);
   renderTelemetryAndDock();
-  renderDubPage();
-  renderT2vPage(force);
-  renderVoiceLab();
-  renderAiPage();
-  renderVaultPathsAndUpdate();
+  renderActivePage(force);
   checkPendingReview();
+  syncSpectrumLoop();
+}
+
+function renderActivePage(force = false) {
+  if (!STATE || !CAT) return;
+  if (currentPage === 'dub') renderDubPage();
+  else if (currentPage === 't2v') renderT2vPage(force);
+  else if (currentPage === 'voice') renderVoiceLab();
+  else if (currentPage === 'ai') renderAiPage();
+  else if (currentPage === 'vault') renderVaultPathsAndUpdate();
 }
 
 function activeVoiceDisplay() {
@@ -1679,7 +1706,7 @@ function renderTelemetryAndDock() {
 
   const dot = document.getElementById('dock-dot');
   const mdot = document.getElementById('dock-mini-dot');
-  const cls = busy ? 'dot busy' : (dub.failed ? 'dot err' : 'dot');
+  const cls = busy ? 'dot busy' : ((dub.failed || t2v.failed) ? 'dot err' : 'dot');
   dot.className = cls; mdot.className = cls;
 
   const vInfo = activeVoiceDisplay();
@@ -1695,6 +1722,10 @@ function renderTelemetryAndDock() {
   } else {
     pctEl.classList.add('hidden');
     progWrap.classList.add('hidden');
+  }
+  if (STATE.mic && STATE.mic.recording) {
+    const mt = document.getElementById('mic-timer');
+    if (mt) mt.textContent = STATE.mic.elapsed.toFixed(1) + 's';
   }
 
   // Update indicators
@@ -1731,42 +1762,49 @@ function renderDubPage() {
   const s = STATE.settings;
   const dub = STATE.dub;
 
-  // Queue list
+  // Queue list (signature-guarded to avoid DOM rebuilds on every poll)
   document.getElementById('queue-cnt').textContent = STATE.queue.length;
-  const qBox = document.getElementById('queue-list');
-  if (!STATE.queue.length) {
-    qBox.innerHTML = `<div style="grid-column:1/-1;border-radius:12px;border:1px dashed var(--border-hi);background:var(--bg);padding:18px;text-align:center" class="muted">
-      Chưa có video nào · Dán link YouTube / Douyin / TikTok ở thanh phía trên hoặc bấm <strong>+ Thêm video máy</strong>
-    </div>`;
-  } else {
-    qBox.innerHTML = STATE.queue.map((item, idx) => `
-      <div class="queue-card">
-        <div class="queue-thumb art-${(idx % 4) + 1}">${esc(item.kind)}</div>
-        <div style="flex:1;min-width:0">
-          <div class="trunc" style="font-weight:800;font-size:12.5px" title="${esc(item.source)}">${esc(item.title)}</div>
-          <div class="row" style="gap:6px;margin-top:4px;font-size:11px;flex-wrap:nowrap">
-            <span class="rail-badge">${esc(item.kind)}</span>
-            <span class="muted trunc">${esc(item.source)}</span>
+  const qSig = STATE.queue.map(i => `${i.id}|${i.kind}|${i.title}`).join('\n');
+  if (qSig !== lastQueueSig) {
+    lastQueueSig = qSig;
+    const qBox = document.getElementById('queue-list');
+    if (!STATE.queue.length) {
+      qBox.innerHTML = `<div style="grid-column:1/-1;border-radius:12px;border:1px dashed var(--border-hi);background:var(--bg);padding:18px;text-align:center" class="muted">
+        Chưa có video nào · Dán link YouTube / Douyin / TikTok ở thanh phía trên hoặc bấm <strong>+ Thêm video máy</strong>
+      </div>`;
+    } else {
+      qBox.innerHTML = STATE.queue.map((item, idx) => `
+        <div class="queue-card">
+          <div class="queue-thumb art-${(idx % 4) + 1}">${esc(item.kind)}</div>
+          <div style="flex:1;min-width:0">
+            <div class="trunc" style="font-weight:800;font-size:12.5px" title="${esc(item.source)}">${esc(item.title)}</div>
+            <div class="row" style="gap:6px;margin-top:4px;font-size:11px;flex-wrap:nowrap">
+              <span class="rail-badge">${esc(item.kind)}</span>
+              <span class="muted trunc">${esc(item.source)}</span>
+            </div>
           </div>
-        </div>
-        <button type="button" onclick="removeDubSource(${jsArg(item.id)})" class="icon-btn" title="Xóa khỏi hàng đợi">×</button>
-      </div>`).join('');
+          <button type="button" onclick="removeDubSource(${jsArg(item.id)})" class="icon-btn" title="Xóa khỏi hàng đợi">×</button>
+        </div>`).join('');
+    }
   }
 
-  // Quick Voice selector (builds grouped quick options across providers)
+  // Quick Voice selector (builds grouped quick options only when voice list changes)
   const qv = document.getElementById('dub-quick-voice');
   const curProv = s.tts_provider || 'piper';
   const curVal = curProv === 'piper' ? `piper|${s.voice}` : `${curProv}|${(s.tts_providers[curProv] || {}).voice || ''}`;
-  const vOpts = [];
-  STATE.vieneu_voices.forEach(v => vOpts.push(`<option value="vieneu|${esc(v.key)}">VieNeu · ${esc(v.label)}</option>`));
-  (CAT.online_voices.edge || []).forEach(v => vOpts.push(`<option value="edge|${esc(v.key)}">Edge · ${esc(v.label)}</option>`));
-  CAT.piper_voices.forEach(v => vOpts.push(`<option value="piper|${esc(v.key)}">Piper · ${esc(v.label)}</option>`));
-  (CAT.online_voices.fpt || []).forEach(v => vOpts.push(`<option value="fpt|${esc(v.key)}">FPT · ${esc(v.label)}</option>`));
-  (CAT.online_voices.viettel || []).forEach(v => vOpts.push(`<option value="viettel|${esc(v.key)}">Viettel · ${esc(v.label)}</option>`));
-  if (qv.dataset.sig !== vOpts.length + '|' + curVal) {
+  const listSig = STATE.vieneu_voices.map(v => `${v.key}:${v.label}`).join(',');
+  if (qv.dataset.listSig !== listSig) {
+    const vOpts = [];
+    STATE.vieneu_voices.forEach(v => vOpts.push(`<option value="vieneu|${esc(v.key)}">VieNeu · ${esc(v.label)}</option>`));
+    (CAT.online_voices.edge || []).forEach(v => vOpts.push(`<option value="edge|${esc(v.key)}">Edge · ${esc(v.label)}</option>`));
+    CAT.piper_voices.forEach(v => vOpts.push(`<option value="piper|${esc(v.key)}">Piper · ${esc(v.label)}</option>`));
+    (CAT.online_voices.fpt || []).forEach(v => vOpts.push(`<option value="fpt|${esc(v.key)}">FPT · ${esc(v.label)}</option>`));
+    (CAT.online_voices.viettel || []).forEach(v => vOpts.push(`<option value="viettel|${esc(v.key)}">Viettel · ${esc(v.label)}</option>`));
     qv.innerHTML = vOpts.join('');
+    qv.dataset.listSig = listSig;
+  }
+  if (!isFocused('dub-quick-voice') && qv.value !== curVal) {
     qv.value = curVal;
-    qv.dataset.sig = vOpts.length + '|' + curVal;
   }
 
   const trObj = CAT.translator_providers.find(x => x.key === s.translator);
@@ -1802,13 +1840,13 @@ function renderDubPage() {
     else if (dub.busy && dub.step === idx) el.classList.add('active');
   });
 
-  // Logs
+  // Logs (only build HTML when log count changes)
   const cBox = document.getElementById('dub-console');
-  const html = dub.logs.map(l => `<div class="log-${esc(l.level || 'info')}">${esc(l.text)}</div>`).join('');
-  if (cBox.dataset.cnt !== String(dub.logs.length)) {
-    cBox.innerHTML = html;
+  const logSig = dub.logs.length + '|' + (dub.logs.length ? dub.logs[dub.logs.length - 1].text : '');
+  if (cBox.dataset.cnt !== logSig) {
+    cBox.innerHTML = dub.logs.map(l => `<div class="log-${esc(l.level || 'info')}">${esc(l.text)}</div>`).join('');
     cBox.scrollTop = cBox.scrollHeight;
-    cBox.dataset.cnt = String(dub.logs.length);
+    cBox.dataset.cnt = logSig;
   }
   if (dub.failed && !dubConsoleOpen && !autoOpenedErrLog) {
     autoOpenedErrLog = true;
@@ -1830,7 +1868,8 @@ async function addDubUrl() {
   try {
     const res = await api('/api/queue/add', 'POST', { text });
     inp.value = '';
-    await refreshState();
+    if (res && res.state) applyState(res.state);
+    else await refreshState(true);
     toast(res.added.length ? `Đã thêm ${res.added.length} nguồn vào hàng đợi` : 'Nguồn đã tồn tại hoặc không hợp lệ');
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -1844,7 +1883,8 @@ async function pasteDubClipboard() {
     }
     if (!text.trim()) { toast('Bộ nhớ tạm đang trống — hãy copy link video trước', 'err'); return; }
     const res = await api('/api/queue/add', 'POST', { text });
-    await refreshState();
+    if (res && res.state) applyState(res.state);
+    else await refreshState(true);
     toast(res.added.length ? `Đã dán thêm ${res.added.length} nguồn vào hàng đợi!` : 'Link đã có sẵn trong hàng đợi');
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -1852,18 +1892,21 @@ async function pasteDubClipboard() {
 async function pickDubFiles() {
   try {
     const res = await api('/api/queue/pick_files', 'POST', {});
-    await refreshState();
+    if (res && res.state) applyState(res.state);
+    else await refreshState(true);
     if (res.added && res.added.length) toast(`Đã thêm ${res.added.length} file video từ máy tính`, 'ok');
   } catch (e) { toast(e.message, 'err'); }
 }
 
 async function removeDubSource(id) {
-  await api('/api/queue/remove', 'POST', { id });
-  await refreshState();
+  const res = await api('/api/queue/remove', 'POST', { id });
+  if (res && res.state) applyState(res.state);
+  else await refreshState(true);
 }
 async function clearDubQueue() {
-  await api('/api/queue/clear', 'POST', {});
-  await refreshState();
+  const res = await api('/api/queue/clear', 'POST', {});
+  if (res && res.state) applyState(res.state);
+  else await refreshState(true);
 }
 
 async function onDubQuickVoiceChange(val) {
@@ -1883,7 +1926,7 @@ async function startDubbing() {
     const pending = document.getElementById('dub-url-inp').value.trim();
     if (pending) await addDubUrl();
     await api('/api/dub/start', 'POST', {});
-    await refreshState();
+    await refreshState(true);
     schedulePoll();
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -1891,7 +1934,7 @@ async function startDubbing() {
 async function stopDubbing() {
   try {
     await api('/api/dub/stop', 'POST', {});
-    await refreshState();
+    await refreshState(true);
   } catch (e) { toast(e.message, 'err'); }
 }
 
@@ -1920,15 +1963,23 @@ function renderT2vPage(force = false) {
   document.getElementById('t2v-gen-btn').disabled = t.busy || t.scenes.length === 0;
   document.getElementById('t2v-stop-btn').classList.toggle('hidden', !t.busy);
 
-  document.getElementById('t2v-status').textContent = t.status;
+  const tStatus = document.getElementById('t2v-status');
+  tStatus.textContent = t.status;
+  tStatus.className = t.failed ? 'text-err' : 'muted';
   document.getElementById('t2v-pct').textContent = Math.round(t.progress) + '%';
   document.getElementById('t2v-prog-bar').style.width = t.progress + '%';
   const lBox = document.getElementById('t2v-log-box');
-  if (lBox.dataset.cnt !== String(t.logs.length)) {
+  const tLogSig = t.logs.length + '|' + (t.logs.length ? t.logs[t.logs.length - 1] : '');
+  if (lBox.dataset.cnt !== tLogSig) {
     lBox.innerHTML = t.logs.map(line => `<div class="${line.includes('Lỗi')||line.includes('✕')?'log-err':(line.includes('✓')?'log-ok':'log-info')}">${esc(line)}</div>`).join('');
     lBox.scrollTop = lBox.scrollHeight;
-    lBox.dataset.cnt = String(t.logs.length);
+    lBox.dataset.cnt = tLogSig;
   }
+  if (t.failed && !autoOpenedT2vLog) {
+    autoOpenedT2vLog = true;
+    lBox.classList.remove('hidden');
+  }
+  if (!t.failed) autoOpenedT2vLog = false;
 
   // Only re-render scene DOM when structural data changed (avoid breaking user typing inside inputs)
   const editingScene = document.activeElement && document.activeElement.closest('#storyboard-grid');
@@ -2183,22 +2234,34 @@ function renderVoiceLab() {
   if (prov === 'vieneu') {
     extraCol.classList.remove('hidden');
     extraLbl.textContent = 'Chế độ tổng hợp VieNeu Offline';
-    extraSel.innerHTML = CAT.vieneu_modes.map(m => `<option value="${esc(m.key)}">${esc(m.label)}</option>`).join('');
-    extraSel.value = s.vieneu_mode;
+    const eSig = 'vieneu';
+    if (lastExtraSig !== eSig) {
+      extraSel.innerHTML = CAT.vieneu_modes.map(m => `<option value="${esc(m.key)}">${esc(m.label)}</option>`).join('');
+      lastExtraSig = eSig;
+    }
+    if (!isFocused('v-extra-sel')) extraSel.value = s.vieneu_mode;
   } else if (prov === 'edge') {
     extraCol.classList.remove('hidden');
     extraLbl.textContent = 'Cao độ giọng (Pitch Edge Neural)';
-    extraSel.innerHTML = CAT.voice_pitches.map(p => `<option value="${p}">${p > 0 ? '+' + p : p} Hz${p === 0 ? ' (Mặc định)' : ''}</option>`).join('');
-    extraSel.value = String(s.tts_pitch || 0);
+    const eSig = 'edge';
+    if (lastExtraSig !== eSig) {
+      extraSel.innerHTML = CAT.voice_pitches.map(p => `<option value="${p}">${p > 0 ? '+' + p : p} Hz${p === 0 ? ' (Mặc định)' : ''}</option>`).join('');
+      lastExtraSig = eSig;
+    }
+    if (!isFocused('v-extra-sel')) extraSel.value = String(s.tts_pitch || 0);
   } else if (prov === 'piper') {
     const pv = CAT.piper_voices.find(x => x.key === s.voice);
     if (pv && pv.speakers > 1) {
       extraCol.classList.remove('hidden');
       extraLbl.textContent = `Người đọc VIVOS (1–${pv.speakers})`;
-      let opts = '';
-      for (let i = 0; i < pv.speakers; i++) opts += `<option value="${i}">Người đọc #${i + 1}</option>`;
-      extraSel.innerHTML = opts;
-      extraSel.value = String(s.speaker_id || 0);
+      const eSig = 'piper|' + pv.key + '|' + pv.speakers;
+      if (lastExtraSig !== eSig) {
+        let opts = '';
+        for (let i = 0; i < pv.speakers; i++) opts += `<option value="${i}">Người đọc #${i + 1}</option>`;
+        extraSel.innerHTML = opts;
+        lastExtraSig = eSig;
+      }
+      if (!isFocused('v-extra-sel')) extraSel.value = String(s.speaker_id || 0);
     } else {
       extraCol.classList.add('hidden');
     }
@@ -2260,11 +2323,11 @@ function setAbMode(mode) {
 async function triggerVoiceLabPreview() {
   const info = activeVoiceDisplay();
   const audioEl = document.getElementById('ref-audio');
-  if (!audioEl.paused) { audioEl.pause(); audioEl.currentTime = 0; renderVoiceLab(); return; }
+  if (!audioEl.paused) { audioEl.pause(); audioEl.currentTime = 0; renderVoiceLab(); syncSpectrumLoop(); return; }
   if (abMode === 'orig' && info.custom && info.refUrl) {
     audioEl.src = info.refUrl;
-    audioEl.onended = () => renderVoiceLab();
-    try { await audioEl.play(); renderVoiceLab(); } catch (e) { toast('Không phát được bản thu gốc', 'err'); }
+    audioEl.onended = () => { renderVoiceLab(); syncSpectrumLoop(); };
+    try { await audioEl.play(); renderVoiceLab(); syncSpectrumLoop(); } catch (e) { toast('Không phát được bản thu gốc', 'err'); }
     return;
   }
   await previewCurrentVoice();
@@ -2273,7 +2336,7 @@ async function triggerVoiceLabPreview() {
 async function previewCurrentVoice() {
   try {
     await api('/api/voice/preview', 'POST', {});
-    await refreshState();
+    await refreshState(true);
     schedulePoll();
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -2337,6 +2400,7 @@ async function startMicRec() {
     document.getElementById('mic-status').textContent = '● Đang thu âm — hãy đọc câu mẫu…';
     document.getElementById('mic-start-btn').classList.add('hidden');
     document.getElementById('mic-save-btn').classList.remove('hidden');
+    await refreshState(true);
     schedulePoll();
   } catch (e) { toast(e.message, 'err'); }
 }
@@ -2362,18 +2426,31 @@ async function closeMicModal() {
   if (micActive) {
     try { await api('/api/voice/mic/abort', 'POST', {}); } catch (_) {}
     micActive = false;
+    await refreshState(true);
   }
   closeModal('modal-mic');
+  syncSpectrumLoop();
 }
 
-/* Spectrum Canvas Visualizer */
+/* Spectrum Canvas Visualizer (zero idle CPU — animates at 30fps ONLY while playing/recording) */
 let specPhase = 0;
+function refreshSpecColors() {
+  const cs = getComputedStyle(document.documentElement);
+  specColors = [
+    cs.getPropertyValue('--primary').trim() || '#2563EB',
+    cs.getPropertyValue('--link').trim() || '#38BDF8',
+  ];
+}
+function isSpectrumLive() {
+  const refEl = document.getElementById('ref-audio');
+  return !!(STATE && (STATE.dub.preview_busy || STATE.mic.recording)) || !!(refEl && !refEl.paused);
+}
 function resizeSpectrum() {
   const c = document.getElementById('spectrum-canvas');
   if (!c) return;
   const r = c.getBoundingClientRect();
   if (!r.width) return;
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
   c.width = Math.floor(r.width * dpr);
   c.height = Math.floor(r.height * dpr);
   const ctx = c.getContext('2d');
@@ -2386,17 +2463,17 @@ function drawSpectrum() {
   const ctx = c.getContext('2d');
   const w = c.clientWidth, h = c.clientHeight;
   ctx.clearRect(0, 0, w, h);
-  const cs = getComputedStyle(document.documentElement);
-  const c1 = cs.getPropertyValue('--primary').trim() || '#2563EB';
-  const c2 = cs.getPropertyValue('--link').trim() || '#38BDF8';
-  const live = !!(STATE && (STATE.dub.preview_busy || STATE.mic.recording)) || !document.getElementById('ref-audio').paused;
-  const bars = Math.max(30, Math.floor(w / 10));
-  const bw = Math.max(3, (w / bars) - 4);
+  const [c1, c2] = specColors;
+  const live = isSpectrumLive();
+  const bars = Math.max(24, Math.min(64, Math.floor(w / 12)));
+  const step = w / bars;
+  const bw = Math.max(3, step - 4);
   const grad = ctx.createLinearGradient(0, 0, w, 0);
   grad.addColorStop(0, c1);
   grad.addColorStop(0.5, c2);
   grad.addColorStop(1, c1);
   ctx.fillStyle = grad;
+  ctx.globalAlpha = live ? 0.94 : 0.42;
   for (let i = 0; i < bars; i++) {
     const norm = i / bars;
     const env = Math.sin(norm * Math.PI);
@@ -2404,28 +2481,38 @@ function drawSpectrum() {
       ? (0.24 + 0.72 * Math.abs(Math.sin(specPhase + i * 0.34) * Math.cos(specPhase * 0.65 - i * 0.16))) * env
       : (0.15 + 0.25 * Math.abs(Math.sin(i * 0.42))) * env;
     const bh = Math.max(4, amp * (h - 8));
-    const x = i * (w / bars) + 1.5;
+    const x = i * step + 1.5;
     const y = (h - bh) / 2;
-    ctx.globalAlpha = live ? 0.94 : 0.42;
-    ctx.beginPath();
-    if (ctx.roundRect) ctx.roundRect(x, y, bw, bh, 3);
-    else ctx.rect(x, y, bw, bh);
-    ctx.fill();
+    ctx.fillRect(x, y, bw, bh);
   }
   ctx.globalAlpha = 1;
 }
-function startSpectrumLoop() {
-  const tick = () => {
-    const live = !!(STATE && (STATE.dub.preview_busy || STATE.mic.recording)) || !document.getElementById('ref-audio').paused;
-    if (live) specPhase += 0.14;
-    if (STATE && STATE.mic.recording) {
-      document.getElementById('mic-timer').textContent = STATE.mic.elapsed.toFixed(1) + 's';
-    }
+function syncSpectrumLoop() {
+  const shouldRun = !document.hidden && currentPage === 'voice' && isSpectrumLive();
+  if (shouldRun && !specRafId) {
+    lastSpecTs = 0;
+    const tick = (now) => {
+      if (document.hidden || currentPage !== 'voice' || !isSpectrumLive()) {
+        specRafId = 0;
+        if (currentPage === 'voice') drawSpectrum();
+        return;
+      }
+      if (!lastSpecTs || now - lastSpecTs >= 32) {
+        lastSpecTs = now;
+        specPhase += 0.18;
+        if (STATE && STATE.mic.recording) {
+          document.getElementById('mic-timer').textContent = STATE.mic.elapsed.toFixed(1) + 's';
+        }
+        drawSpectrum();
+      }
+      specRafId = requestAnimationFrame(tick);
+    };
+    specRafId = requestAnimationFrame(tick);
+  } else if (!shouldRun && specRafId) {
+    cancelAnimationFrame(specRafId);
+    specRafId = 0;
     if (currentPage === 'voice') drawSpectrum();
-    requestAnimationFrame(tick);
-  };
-  requestAnimationFrame(tick);
-  window.addEventListener('resize', resizeSpectrum);
+  }
 }
 
 /* ---------------- PAGE 4: AI & EXPORT SETTINGS ---------------- */
@@ -2472,7 +2559,11 @@ function renderAiPage() {
   setValSafe('tr-baseurl', pcfg.base_url || '');
   setValSafe('tr-series', s.translator_series || '');
   setValSafe('tr-context', s.translator_context || '');
-  document.getElementById('series-datalist').innerHTML = (STATE.series_names || []).map(n => `<option value="${esc(n)}"></option>`).join('');
+  const sSig = (STATE.series_names || []).join('|');
+  if (sSig !== lastSeriesSig) {
+    lastSeriesSig = sSig;
+    document.getElementById('series-datalist').innerHTML = (STATE.series_names || []).map(n => `<option value="${esc(n)}"></option>`).join('');
+  }
 
   setSwitch('sw-vision', s.translator_vision);
   setSwitch('sw-proofread', s.translator_proofread);
@@ -2515,29 +2606,54 @@ function setMonitorAspect(ratio) {
 
 async function patchSettings(patch) {
   try {
-    await api('/api/settings', 'POST', patch);
-    await refreshState();
+    const res = await api('/api/settings', 'POST', patch);
+    if (res && res.state) applyState(res.state);
+    else await refreshState(true);
   } catch (e) { toast(e.message, 'err'); }
 }
 
 async function patchT2vSettings(patch) {
   try {
-    await api('/api/t2v/settings', 'POST', patch);
-    await refreshState();
+    const res = await api('/api/t2v/settings', 'POST', patch);
+    if (res && res.state) applyState(res.state);
+    else await refreshState(true);
   } catch (e) { toast(e.message, 'err'); }
 }
 
+const BOOL_SW_MAP = {
+  burn: 'sw-burn',
+  keep_resolution: 'sw-keep-res',
+  export_clean: 'sw-clean',
+  translator_vision: 'sw-vision',
+  translator_proofread: 'sw-proofread',
+  review_subtitles: 'sw-review',
+  hw_encode: 'sw-hw',
+};
+const T2V_SW_MAP = {
+  auto_merge: 'sw-t2v-merge',
+  add_narration: 'sw-t2v-narr',
+  burn_subtitles: 'sw-t2v-sub',
+};
+
 async function toggleBoolSetting(key) {
-  await patchSettings({ [key]: !STATE.settings[key] });
+  const next = !STATE.settings[key];
+  if (BOOL_SW_MAP[key]) {
+    setSwitch(BOOL_SW_MAP[key], next);
+    if (key === 'burn') updateSubtitleMonitor();
+  }
+  await patchSettings({ [key]: next });
 }
 async function toggleBoolT2v(key) {
-  await patchT2vSettings({ [key]: !STATE.t2v_settings[key] });
+  const next = !STATE.t2v_settings[key];
+  if (T2V_SW_MAP[key]) setSwitch(T2V_SW_MAP[key], next);
+  await patchT2vSettings({ [key]: next });
 }
 
 async function applyPreset(key) {
   try {
-    await api('/api/preset', 'POST', { key });
-    await refreshState();
+    const res = await api('/api/preset', 'POST', { key });
+    if (res && res.state) applyState(res.state);
+    else await refreshState(true);
     toast('✓ Đã áp dụng cấu hình ' + (key === 'fast' ? 'Siêu tốc' : key === 'balanced' ? 'Cân bằng' : 'Studio Pro') + '!', 'ok');
   } catch (e) { toast(e.message, 'err'); }
 }

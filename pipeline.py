@@ -2829,6 +2829,41 @@ def _gemini_generation_config(model: str, *, thinking_level: str | None = None) 
     return cfg
 
 
+def format_ytdlp_error(raw_output: str, *, has_cookies: bool = False) -> str:
+    """Turn verbose yt-dlp stderr into a clear, actionable Vietnamese message."""
+    text = str(raw_output or '').strip()
+    low = text.lower()
+    if (
+        'confirm you\'re not a bot' in low
+        or 'confirm you’re not a bot' in low
+        or 'sign in to confirm' in low
+        or 'use --cookies-from-browser or --cookies' in low
+    ):
+        if has_cookies:
+            return (
+                'YouTube từ chối tệp cookies.txt hiện tại (cookies đã hết hạn hoặc chưa đăng nhập YouTube). '
+                'Hãy xuất lại cookies.txt mới từ trình duyệt đã đăng nhập YouTube trong mục "Kho Video & Hệ thống → Tệp Cookies yt-dlp", '
+                'hoặc tải video về máy rồi chọn file trực tiếp.'
+            )
+        return (
+            'YouTube đang yêu cầu xác minh đăng nhập với địa chỉ mạng này nên không thể tải tự động. '
+            'Cách xử lý nhanh: (1) Xuất file cookies.txt từ trình duyệt đang đăng nhập YouTube rồi chọn tại '
+            '"Kho Video & Hệ thống → Tệp Cookies yt-dlp"; hoặc (2) Tải video về máy rồi bấm chọn File trực tiếp.'
+        )
+    if 'video unavailable' in low or 'private video' in low or 'members-only' in low:
+        return 'Video YouTube này đang ở chế độ riêng tư, hội viên hoặc không khả dụng ở khu vực hiện tại.'
+    if 'http error 403' in low:
+        return (
+            'Máy chủ video từ chối tải (HTTP 403). Hãy thử lại sau vài giây, tắt VPN/Proxy nếu đang bật, '
+            'hoặc nạp file cookies.txt trong mục "Kho Video & Hệ thống".'
+        )
+    # Keep only the most relevant ERROR lines instead of dumping 20 raw yt-dlp progress lines.
+    err_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith('ERROR:')]
+    if err_lines:
+        return ' '.join(err_lines[-2:])[:420]
+    return text[-420:] if len(text) > 420 else text
+
+
 def _call_gemini(
     system_prompt: str,
     user_prompt: str,
@@ -2841,6 +2876,7 @@ def _call_gemini(
     max_retries: int = 2,
     exhausted: set[str] | None = None,
     images: list[tuple[int, bytes]] | None = None,
+    file_uris: list[str] | None = None,
     thinking_level: str | None = None,
 ) -> tuple[str, str]:
     key = api_key.strip()
@@ -2856,7 +2892,8 @@ def _call_gemini(
             'Tất cả model Gemini miễn phí trên tài khoản này đều đã chạm hạn mức hôm nay. '
             'Hãy đổi sang tab "Groq / OpenAI" (miễn phí tại console.groq.com), "Ollama Local", hoặc "MarianMT (Cũ)".'
         )
-    user_parts: list[dict] = [{'text': user_prompt}]
+    file_parts: list[dict] = [{'fileData': {'fileUri': u}} for u in (file_uris or []) if str(u or '').strip()]
+    user_parts: list[dict] = [*file_parts, {'text': user_prompt}]
     if images:
         for seg_id, jpg_bytes in images:
             if not jpg_bytes:
@@ -2897,10 +2934,10 @@ def _call_gemini(
                         'Khu vực mạng / VPN hiện tại không được Google Gemini API hỗ trợ. '
                         'Hãy tắt VPN hoặc chuyển sang tab "Groq / OpenAI".'
                     ) from exc
-                # Retry once with text-only bare minimal config if this model rejects images, thinkingConfig, or safetySettings.
+                # Retry once with minimal config (still preserving file_parts if provided so YouTube video isn't dropped).
                 minimal_payload = {
                     'systemInstruction': {'parts': [{'text': system_prompt}]},
-                    'contents': [{'role': 'user', 'parts': [{'text': user_prompt}]}],
+                    'contents': [{'role': 'user', 'parts': [*file_parts, {'text': user_prompt}]}],
                     'generationConfig': {'responseMimeType': 'application/json'},
                 }
                 try:
@@ -3270,7 +3307,11 @@ class Pipeline:
                     raise RuntimeError(f'File cookies không tồn tại: {cookies}')
                 args.extend(['--cookies', str(cookies)])
             args.extend(['-o', str(self.work / 'source.%(ext)s'), '--', source])
-            self.run_command(args)
+            try:
+                self.run_command(args)
+            except RuntimeError as exc:
+                msg = format_ytdlp_error(str(exc), has_cookies=bool(self.cfg.cookies_file))
+                raise RuntimeError(msg) from exc
             candidates = [p for p in self.work.glob('source.*') if p.suffix.lower() in {'.mp4','.webm','.mkv','.mov','.flv','.m4v','.avi','.ts'}]
             if len(candidates) != 1:
                 raise RuntimeError('Cần một video tải hoàn chỉnh. Không hỗ trợ phát trực tiếp. Bạn có thể chọn tệp video trên máy.')

@@ -25,6 +25,7 @@ from t2v import (
     T2V_PROVIDER_LABELS, T2V_RESOLUTIONS, T2V_SCENE_COUNTS, T2V_VISUAL_STYLES, T2V_WEB_SITES,
     export_clean_prompts_txt, export_prompt_txt, extract_script_from_source,
     format_scene_prompt_for_web, generate_scene_video, generate_storyboard_from_script,
+    generate_storyboard_from_youtube_gemini, is_youtube_url,
     load_t2v_project, load_t2v_settings, match_clips_to_scenes, merge_scene_videos,
     merge_storyboard_video, parse_prompt_txt, save_t2v_project, save_t2v_settings,
 )
@@ -4834,30 +4835,56 @@ class App(Tk):
         self.t2v_status_var.set('Đang đọc kịch bản từ nguồn video…')
         self._t2v_append_log(f'--- Bắt đầu đọc kịch bản: {source} ---')
 
+        gem_cfg = self._provider_configs.get('gemini', {})
+        gem_key = llm_key if llm_prov == 'gemini' else str(gem_cfg.get('api_key', '')).strip()
+        gem_model = llm_model if llm_prov == 'gemini' else str(gem_cfg.get('model', '')).strip()
+
         def job():
             try:
-                title, transcript = extract_script_from_source(
-                    source,
-                    cookies_file=cookies_path,
-                    whisper_model=whisper_model,
-                    stop=self._t2v_stop,
-                    log=lambda m: (self._emit_t2v('log', m), self._emit_t2v('status', m)),
-                )
-                self._emit_t2v('progress', 55.0)
-                chars, scenes = generate_storyboard_from_script(
-                    transcript,
-                    title=title,
-                    scene_count=scene_count,
-                    visual_style=visual_style,
-                    aspect_ratio=aspect_ratio,
-                    target_duration=duration,
-                    llm_provider=llm_prov,
-                    llm_model=llm_model,
-                    llm_base_url=llm_url,
-                    llm_api_key=llm_key,
-                    stop=self._t2v_stop,
-                    log=lambda m: (self._emit_t2v('log', m), self._emit_t2v('status', m)),
-                )
+                log_cb = lambda m: (self._emit_t2v('log', m), self._emit_t2v('status', m))
+                try:
+                    title, transcript = extract_script_from_source(
+                        source,
+                        cookies_file=cookies_path,
+                        whisper_model=whisper_model,
+                        stop=self._t2v_stop,
+                        log=log_cb,
+                    )
+                except Cancelled:
+                    raise
+                except Exception as extract_err:
+                    if is_youtube_url(source) and gem_key:
+                        log_cb(f'yt-dlp không tải được trực tiếp ({extract_err}). Chuyển sang Gemini đọc trực tiếp link YouTube…')
+                        self._emit_t2v('progress', 38.0)
+                        title, chars, scenes = generate_storyboard_from_youtube_gemini(
+                            source,
+                            scene_count=scene_count,
+                            visual_style=visual_style,
+                            aspect_ratio=aspect_ratio,
+                            target_duration=duration,
+                            llm_model=gem_model,
+                            llm_api_key=gem_key,
+                            stop=self._t2v_stop,
+                            log=log_cb,
+                        )
+                    else:
+                        raise
+                else:
+                    self._emit_t2v('progress', 55.0)
+                    chars, scenes = generate_storyboard_from_script(
+                        transcript,
+                        title=title,
+                        scene_count=scene_count,
+                        visual_style=visual_style,
+                        aspect_ratio=aspect_ratio,
+                        target_duration=duration,
+                        llm_provider=llm_prov,
+                        llm_model=llm_model,
+                        llm_base_url=llm_url,
+                        llm_api_key=llm_key,
+                        stop=self._t2v_stop,
+                        log=log_cb,
+                    )
                 self._emit_t2v('script_ready', (title, chars, scenes))
                 self._emit_t2v('done', (f'Đã chia {len(scenes)} cảnh từ "{title[:50]}" — bấm "📋 Copy" dán sang muse.ai hoặc "▶ Tạo API"!', None))
             except Cancelled as exc:

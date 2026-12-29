@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -87,6 +88,7 @@ from t2v import (
     T2V_RESOLUTIONS,
     T2V_SCENE_COUNTS,
     T2V_VISUAL_STYLES,
+    build_storyboard_from_source,
     export_clean_prompts_txt,
     export_prompt_txt,
     extract_script_from_source,
@@ -260,6 +262,12 @@ class DoRaBackend:
         self._lock = threading.RLock()
         self._window: Any = None
         self._shutdown_cb = None
+        self._rev = 1
+        self._runtime_version = local_runtime_version()
+        self._cached_vieneu_voices: list[dict[str, Any]] | None = None
+        self._cached_series_names: list[str] | None = None
+        self._cached_state_rev = 0
+        self._cached_state_bytes: bytes | None = None
 
         self.settings: dict[str, Any] = load_settings()
         self.t2v_settings: dict[str, Any] = load_t2v_settings()
@@ -296,6 +304,7 @@ class DoRaBackend:
         self.t2v_characters = ''
         self.t2v_scenes: list[SceneCard] = []
         self.t2v_busy = False
+        self.t2v_failed = False
         self.t2v_progress = 0.0
         self.t2v_status = 'Sẵn sàng — Dán link YouTube → Copy sang muse.ai → Nạp clip & Ghép MP4'
         self.t2v_logs: deque[str] = deque(maxlen=300)
@@ -331,6 +340,15 @@ class DoRaBackend:
         if check_updates_on_start:
             threading.Thread(target=self._delayed_auto_update_check, daemon=True).start()
 
+    def _bump(self, *, voices: bool = False, series: bool = False) -> None:
+        with self._lock:
+            self._rev += 1
+            self._cached_state_bytes = None
+            if voices:
+                self._cached_vieneu_voices = None
+            if series:
+                self._cached_series_names = None
+
     # -------------------- TELEMETRY & MEDIA REGISTRY --------------------
     def _probe_telemetry(self) -> None:
         gpu = _detect_gpu_label()
@@ -339,6 +357,7 @@ class DoRaBackend:
         with self._lock:
             self.gpu_label = gpu
             self.models_size = size_txt
+            self._bump()
 
     def register_media(self, path: str | Path) -> str:
         resolved = Path(path).expanduser().resolve()
@@ -418,6 +437,8 @@ class DoRaBackend:
         }
 
     def _serialize_vieneu_voices(self) -> list[dict[str, Any]]:
+        if self._cached_vieneu_voices is not None:
+            return self._cached_vieneu_voices
         customs = {c['id']: c for c in list_custom_voices()}
         out = []
         for code, label in get_vieneu_voice_choices():
@@ -432,7 +453,13 @@ class DoRaBackend:
                 'duration': round(float(cinfo.get('duration', 0.0)), 1) if cinfo else 0.0,
                 'ref_url': ref_url,
             })
+        self._cached_vieneu_voices = out
         return out
+
+    def _get_series_names(self) -> list[str]:
+        if self._cached_series_names is None:
+            self._cached_series_names = list_series_names()
+        return self._cached_series_names
 
     def _serialize_scenes(self) -> list[dict[str, Any]]:
         rows = []
@@ -467,10 +494,11 @@ class DoRaBackend:
             last_vid = self._resolve_last_dub_video()
             t2v_vid = self._resolve_last_t2v_video()
             return {
-                'settings': json.loads(json.dumps(self.settings)),
-                't2v_settings': json.loads(json.dumps(self.t2v_settings)),
+                'rev': self._rev,
+                'settings': self.settings,
+                't2v_settings': self.t2v_settings,
                 'vieneu_voices': self._serialize_vieneu_voices(),
-                'series_names': list_series_names(),
+                'series_names': self._get_series_names(),
                 'queue': list(self.queue),
                 'dub': {
                     'busy': self.dub_busy,
@@ -486,6 +514,7 @@ class DoRaBackend:
                 },
                 't2v': {
                     'busy': self.t2v_busy,
+                    'failed': self.t2v_failed,
                     'progress': round(self.t2v_progress, 1),
                     'status': self.t2v_status,
                     'source_url': self.t2v_source_url,
@@ -510,10 +539,23 @@ class DoRaBackend:
                 'telemetry': {
                     'gpu': self.gpu_label,
                     'models_size': self.models_size,
-                    'runtime_version': local_runtime_version(),
+                    'runtime_version': self._runtime_version,
                     'app_version': APP_VERSION,
                 },
             }
+
+    def get_state_bytes(self, client_rev: int | None = None) -> bytes:
+        """Return pre-encoded UTF-8 JSON bytes for /api/state; short-circuit with zero I/O when rev matches."""
+        with self._lock:
+            if client_rev is not None and client_rev == self._rev and not self._mic_recording:
+                return f'{{"unchanged":true,"rev":{self._rev}}}'.encode('ascii')
+            if not self._mic_recording and self._cached_state_bytes is not None and self._cached_state_rev == self._rev:
+                return self._cached_state_bytes
+            raw = json.dumps(self.get_state(), ensure_ascii=False).encode('utf-8')
+            if not self._mic_recording:
+                self._cached_state_bytes = raw
+                self._cached_state_rev = self._rev
+            return raw
 
     # -------------------- SETTINGS & PRESETS --------------------
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -544,6 +586,7 @@ class DoRaBackend:
                         })
             save_settings(self.settings)
             self.settings = load_settings()
+            self._bump()
             return self.settings
 
     def update_t2v_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -563,6 +606,7 @@ class DoRaBackend:
                         })
             save_t2v_settings(self.t2v_settings)
             self.t2v_settings = load_t2v_settings()
+            self._bump()
             return self.t2v_settings
 
     def apply_preset(self, preset_key: str) -> dict[str, Any]:
@@ -605,15 +649,19 @@ class DoRaBackend:
                 self.queue.append(entry)
                 existing.add(src)
                 added.append(entry)
+            if added:
+                self._bump()
         return added
 
     def remove_source(self, item_id: str) -> None:
         with self._lock:
             self.queue = [q for q in self.queue if q['id'] != item_id]
+            self._bump()
 
     def clear_sources(self) -> None:
         with self._lock:
             self.queue.clear()
+            self._bump()
 
     # -------------------- VOICE OPTIONS & CLONING --------------------
     def _build_voice_options(self) -> dict[str, Any]:
@@ -662,6 +710,7 @@ class DoRaBackend:
             raise RuntimeError('Đang có tiến trình xử lý, hãy đợi hoàn tất hoặc bấm Dừng.')
         profile = enroll_custom_voice(name or 'Giọng của tôi', Path(source_path))
         voice_id = f'{CUSTOM_VOICE_PREFIX}{profile["id"]}'
+        self._bump(voices=True)
         self.update_settings({
             'tts_provider': 'vieneu',
             'tts_providers': {'vieneu': {'voice': voice_id, 'api_key': ''}},
@@ -677,6 +726,7 @@ class DoRaBackend:
             raise RuntimeError('Đang có tiến trình xử lý.')
         ok = delete_custom_voice(voice_code)
         if ok:
+            self._bump(voices=True)
             choices = get_vieneu_voice_choices()
             if self.settings.get('tts_providers', {}).get('vieneu', {}).get('voice') == voice_code:
                 self.update_settings({'tts_providers': {'vieneu': {'voice': choices[0][0], 'api_key': ''}}})
@@ -692,6 +742,7 @@ class DoRaBackend:
             self._mic_recording = True
             self._mic_started_at = time.monotonic()
             self._mic_wav_path = self._preview_temp_dir / f'mic_{int(time.time())}.wav'
+            self._bump()
         return {'recording': True}
 
     def mic_stop_and_enroll(self, name: str) -> dict[str, Any]:
@@ -700,6 +751,7 @@ class DoRaBackend:
             wav = self._mic_wav_path
             self._mic_recording = False
             self._mic_recorder = None
+            self._bump()
         if not rec or not wav:
             raise RuntimeError('Chưa bắt đầu thu âm.')
         try:
@@ -716,6 +768,7 @@ class DoRaBackend:
             rec = self._mic_recorder
             self._mic_recording = False
             self._mic_recorder = None
+            self._bump()
         if rec:
             rec.abort()
 
@@ -737,12 +790,14 @@ class DoRaBackend:
                     else:
                         tag = 'info'
                 self.dub_logs.append({'text': line, 'level': tag})
+            self._bump()
 
     def _emit_dub(self, event: tuple[str, Any]) -> None:
         key, value = event
         with self._lock:
             if key == 'log':
                 self._append_dub_log(str(value))
+                return
             elif key == 'progress':
                 self.dub_progress = max(0.0, min(100.0, float(value)))
             elif key == 'path':
@@ -767,7 +822,10 @@ class DoRaBackend:
                 elif 'lỗi' in done_txt and '0 lỗi' not in done_txt:
                     self.dub_failed = True
                 self._review_payload = None
+                self._bump(series=True)
                 threading.Thread(target=self._probe_telemetry, daemon=True).start()
+                return
+            self._bump()
 
     def _build_video_options(self) -> tuple[list[str], dict[str, Any]]:
         s = self.settings
@@ -852,13 +910,16 @@ class DoRaBackend:
                 ],
             }
             self.dub_status = f'Tạm dừng · Đang chờ bạn xem & sửa phụ đề (Video {index}/{total})'
+            self._bump()
         while not evt.wait(0.2):
             if self.dub_stop.is_set():
                 with self._lock:
                     self._review_payload = None
+                    self._bump()
                 return False
         with self._lock:
             self._review_payload = None
+            self._bump()
         return bool(result.get('approved'))
 
     def submit_subtitle_review(self, approved: bool, edited_vi: list[str] | None = None) -> dict[str, Any]:
@@ -884,6 +945,7 @@ class DoRaBackend:
             self._append_dub_log(f'Đã lưu {len(updated)} dòng phụ đề đã chỉnh sửa — tiếp tục lồng tiếng…', 'ok')
         result['approved'] = bool(approved)
         evt.set()
+        self._bump()
         return {'ok': True}
 
     def start_dub(self) -> dict[str, Any]:
@@ -898,6 +960,7 @@ class DoRaBackend:
             self.dub_failed = False
             self.last_output_dir = None
             self.dub_status = 'Đang khởi động xử lý…'
+            self._bump()
         kwargs = {'review_request': self._request_subtitle_review} if opts.get('review_subtitles') else {}
         t = threading.Thread(
             target=run_batch,
@@ -918,6 +981,7 @@ class DoRaBackend:
             self.dub_busy = True
             self.preview_busy = True
             self.dub_status = 'Đang chuẩn bị giọng nghe thử…'
+            self._bump()
         cfg = Config(source='', output=DATA, **vopts)
         t = threading.Thread(
             target=run_voice_preview,
@@ -934,6 +998,7 @@ class DoRaBackend:
             self.dub_status = 'Đang dừng tác vụ…'
             evt = self._review_evt
             res = self._review_result
+            self._bump()
         if evt is not None and res is not None:
             res['approved'] = False
             evt.set()
@@ -959,13 +1024,15 @@ class DoRaBackend:
     def delete_series(self, name: str) -> dict[str, Any]:
         if name.strip():
             delete_series_memory(name.strip())
+        self._bump(series=True)
         self.update_settings({'translator_series': ''})
-        return {'ok': True, 'series_names': list_series_names()}
+        return {'ok': True, 'series_names': self._get_series_names()}
 
     # -------------------- TEXT-TO-VIDEO STORYBOARD --------------------
     def _append_t2v_log(self, msg: str) -> None:
         with self._lock:
             self.t2v_logs.append(str(msg).rstrip())
+            self._bump()
 
     def sync_t2v_board(self, payload: dict[str, Any]) -> None:
         with self._lock:
@@ -988,18 +1055,21 @@ class DoRaBackend:
                         error=str(raw.get('error') if 'error' in raw else (prev.error if prev else '')),
                     ))
                 self.t2v_scenes = new_cards
+            self._bump()
 
     def t2v_add_scene(self) -> dict[str, Any]:
         with self._lock:
             idx = len(self.t2v_scenes) + 1
             dur = int(self.t2v_settings.get('duration', 6) or 6)
             self.t2v_scenes.append(SceneCard(title=f'SCENE {idx}', prompt='', narration='', duration=dur))
+            self._bump()
             return {'scenes': self._serialize_scenes()}
 
     def t2v_delete_scene(self, idx: int) -> dict[str, Any]:
         with self._lock:
             if 0 <= idx < len(self.t2v_scenes):
                 self.t2v_scenes.pop(idx)
+                self._bump()
             return {'scenes': self._serialize_scenes()}
 
     def t2v_move_scene(self, idx: int, delta: int) -> dict[str, Any]:
@@ -1007,6 +1077,7 @@ class DoRaBackend:
             dst = idx + delta
             if 0 <= idx < len(self.t2v_scenes) and 0 <= dst < len(self.t2v_scenes):
                 self.t2v_scenes[idx], self.t2v_scenes[dst] = self.t2v_scenes[dst], self.t2v_scenes[idx]
+                self._bump()
             return {'scenes': self._serialize_scenes()}
 
     def t2v_clear_scenes(self) -> dict[str, Any]:
@@ -1014,6 +1085,8 @@ class DoRaBackend:
             self.t2v_scenes.clear()
             self.t2v_characters = ''
             self.t2v_last_merged = None
+            self.t2v_failed = False
+            self._bump()
             return {'scenes': []}
 
     def t2v_copy_scene_prompt(self, idx: int) -> dict[str, Any]:
@@ -1173,30 +1246,33 @@ class DoRaBackend:
             if not source:
                 raise ValueError('Hãy dán link YouTube hoặc chọn file video trước khi đọc kịch bản.')
             llm_prov, llm_model, llm_url, llm_key = self._resolve_script_llm()
+            gem_cfg = self.settings.get('providers', {}).get('gemini', {})
+            gem_key = llm_key if llm_prov == 'gemini' else str(gem_cfg.get('api_key', '')).strip()
+            gem_model = llm_model if llm_prov == 'gemini' else str(gem_cfg.get('model', '')).strip()
             ts = dict(self.t2v_settings)
             cookies_text = str(self.settings.get('cookies', '')).strip()
             cookies_path = Path(cookies_text).expanduser() if cookies_text else None
             whisper_model = str(self.settings.get('whisper', 'small'))
             self.t2v_stop.clear()
             self.t2v_busy = True
-            self.t2v_progress = 5.0
-            self.t2v_status = 'Đang đọc phụ đề / kịch bản từ nguồn…'
+            self.t2v_failed = False
+            self.t2v_progress = 8.0
+            self.t2v_status = 'Đang đọc kịch bản từ nguồn…'
+            self._bump()
+
+        def _on_prog(pct: float, msg: str) -> None:
+            with self._lock:
+                self.t2v_progress = max(0.0, min(100.0, float(pct)))
+                if msg:
+                    self.t2v_status = msg
+                self._bump()
 
         def job():
             try:
-                title, transcript = extract_script_from_source(
+                title, chars, scenes = build_storyboard_from_source(
                     source,
                     cookies_file=cookies_path,
                     whisper_model=whisper_model,
-                    stop=self.t2v_stop,
-                    log=self._append_t2v_log,
-                )
-                with self._lock:
-                    self.t2v_progress = 48.0
-                    self.t2v_status = f'AI đang phân tích kịch bản "{title[:48]}" và chia cảnh…'
-                chars, scenes = generate_storyboard_from_script(
-                    transcript,
-                    title=title,
                     scene_count=str(ts.get('scene_count', 'Tự động')),
                     visual_style=str(ts.get('visual_style', 'cinematic')),
                     aspect_ratio=str(ts.get('aspect_ratio', '16:9')),
@@ -1205,23 +1281,39 @@ class DoRaBackend:
                     llm_model=llm_model,
                     llm_base_url=llm_url,
                     llm_api_key=llm_key,
+                    gemini_fallback_model=gem_model,
+                    gemini_fallback_api_key=gem_key,
                     stop=self.t2v_stop,
                     log=self._append_t2v_log,
+                    progress=_on_prog,
                 )
                 with self._lock:
                     self.t2v_source_title = title
                     self.t2v_characters = chars
                     self.t2v_scenes = list(scenes)
                     self.t2v_last_merged = None
+                    self.t2v_failed = False
                     self.t2v_progress = 100.0
-                    self.t2v_status = f'✓ Đã chia xong {len(scenes)} cảnh — Copy sang muse.ai hoặc Tạo API!'
-            except Exception as exc:
+                    self.t2v_status = f'✓ Đã chia xong {len(scenes)} cảnh từ "{title[:42]}" — Copy sang muse.ai hoặc Tạo API!'
+                    self._bump()
+            except Cancelled as exc:
                 with self._lock:
-                    self.t2v_status = f'Lỗi: {exc}'
-                self._append_t2v_log(f'Lỗi đọc kịch bản: {exc}')
+                    self.t2v_progress = 0.0
+                    self.t2v_failed = False
+                    self.t2v_status = str(exc)
+                    self._bump()
+            except Exception as exc:
+                err_txt = str(exc).strip()
+                with self._lock:
+                    self.t2v_progress = 0.0
+                    self.t2v_failed = True
+                    self.t2v_status = f'Lỗi: {err_txt[:220]}'
+                    self._bump()
+                self._append_t2v_log(f'Lỗi đọc kịch bản: {err_txt}')
             finally:
                 with self._lock:
                     self.t2v_busy = False
+                    self._bump()
 
         t = threading.Thread(target=job, daemon=True)
         self.t2v_worker = t
@@ -1259,8 +1351,10 @@ class DoRaBackend:
             hw_encode = bool(self.settings.get('hw_encode', True))
             self.t2v_stop.clear()
             self.t2v_busy = True
+            self.t2v_failed = False
             self.t2v_progress = 2.0
             self.t2v_status = f'Đang tạo {len(target_idxs)} cảnh bằng {T2V_PROVIDER_LABELS.get(prov, prov)}…'
+            self._bump()
 
         def job():
             run_dir = out_root / f'Storyboard_{time.strftime("%Y%m%d_%H%M%S")}'
@@ -1268,6 +1362,7 @@ class DoRaBackend:
             clips_dir.mkdir(parents=True, exist_ok=True)
             with self._lock:
                 self.t2v_last_dir = run_dir
+                self._bump()
             try:
                 total = len(target_idxs)
                 for pos, idx in enumerate(target_idxs, 1):
@@ -1279,6 +1374,7 @@ class DoRaBackend:
                         card.error = ''
                         chars = self.t2v_characters
                         self.t2v_status = f'Đang tạo Cảnh {idx + 1} ({pos}/{total})…'
+                        self._bump()
                     dst = clips_dir / f'scene_{idx + 1:02d}.mp4'
                     try:
                         out_clip = generate_scene_video(
@@ -1301,14 +1397,17 @@ class DoRaBackend:
                         with self._lock:
                             self.t2v_scenes[idx].status = '✕ Lỗi'
                             self.t2v_scenes[idx].error = str(exc)
+                            self._bump()
                         self._append_t2v_log(f'✕ Cảnh {idx + 1} lỗi: {exc}')
                     else:
                         with self._lock:
                             self.t2v_scenes[idx].video_path = str(out_clip)
                             self.t2v_scenes[idx].status = '✓ Hoàn tất'
                             self.t2v_scenes[idx].error = ''
+                            self._bump()
                     with self._lock:
                         self.t2v_progress = round(pos * (80.0 if do_merge else 100.0) / max(1, total), 1)
+                        self._bump()
 
                 if do_merge and not self.t2v_stop.is_set():
                     self._run_merge_inner(run_dir, ts, voice_opts)
@@ -1316,16 +1415,23 @@ class DoRaBackend:
                     with self._lock:
                         self.t2v_progress = 100.0
                         self.t2v_status = '✓ Đã tạo xong các cảnh!'
+                        self._bump()
             except Cancelled as exc:
                 with self._lock:
+                    self.t2v_progress = 0.0
                     self.t2v_status = str(exc)
+                    self._bump()
             except Exception as exc:
                 with self._lock:
-                    self.t2v_status = f'Lỗi: {exc}'
+                    self.t2v_progress = 0.0
+                    self.t2v_failed = True
+                    self.t2v_status = f'Lỗi: {str(exc)[:220]}'
+                    self._bump()
                 self._append_t2v_log(f'Lỗi tạo video: {exc}')
             finally:
                 with self._lock:
                     self.t2v_busy = False
+                    self._bump()
 
         t = threading.Thread(target=job, daemon=True)
         self.t2v_worker = t
@@ -1338,6 +1444,7 @@ class DoRaBackend:
             hw_encode = bool(self.settings.get('hw_encode', True))
             self.t2v_status = f'Đang ghép {len(ready)} cảnh + lồng tiếng & phụ đề…'
             self.t2v_progress = max(self.t2v_progress, 82.0)
+            self._bump()
         if not ready:
             raise ValueError('Chưa có cảnh nào có clip video hợp lệ để ghép.')
         final_mp4 = run_dir / 'final_merged.mp4'
@@ -1345,6 +1452,7 @@ class DoRaBackend:
         def _on_merge_prog(p: float):
             with self._lock:
                 self.t2v_progress = round(82.0 + max(0.0, min(100.0, float(p))) * 0.18, 1)
+                self._bump()
 
         res = merge_storyboard_video(
             ready,
@@ -1368,8 +1476,10 @@ class DoRaBackend:
         with self._lock:
             self.t2v_last_merged = merged_path
             self.t2v_last_dir = merged_path.parent
+            self.t2v_failed = False
             self.t2v_progress = 100.0
             self.t2v_status = f'✓ Đã xuất xong video ghép: {merged_path.name}!'
+            self._bump()
         self._append_t2v_log(f'✓ Hoàn tất xuất MP4: {merged_path}')
 
     def t2v_start_merge(self) -> dict[str, Any]:
@@ -1384,8 +1494,10 @@ class DoRaBackend:
             out_root = Path(str(ts.get('output') or self.settings.get('output') or (Path.home() / 'DoRaStudio' / 'TextToVideo'))).expanduser()
             self.t2v_stop.clear()
             self.t2v_busy = True
+            self.t2v_failed = False
             self.t2v_progress = 10.0
             self.t2v_status = f'Đang chuẩn bị ghép {len(ready)} cảnh…'
+            self._bump()
 
         def job():
             run_dir = out_root / f'Storyboard_{time.strftime("%Y%m%d_%H%M%S")}'
@@ -1394,14 +1506,20 @@ class DoRaBackend:
                 self._run_merge_inner(run_dir, ts, voice_opts)
             except Cancelled as exc:
                 with self._lock:
+                    self.t2v_progress = 0.0
                     self.t2v_status = str(exc)
+                    self._bump()
             except Exception as exc:
                 with self._lock:
-                    self.t2v_status = f'Lỗi ghép MP4: {exc}'
+                    self.t2v_progress = 0.0
+                    self.t2v_failed = True
+                    self.t2v_status = f'Lỗi ghép MP4: {str(exc)[:220]}'
+                    self._bump()
                 self._append_t2v_log(f'Lỗi ghép MP4: {exc}')
             finally:
                 with self._lock:
                     self.t2v_busy = False
+                    self._bump()
 
         t = threading.Thread(target=job, daemon=True)
         self.t2v_worker = t
@@ -1412,6 +1530,7 @@ class DoRaBackend:
         self.t2v_stop.set()
         with self._lock:
             self.t2v_status = 'Đang dừng tác vụ Text → Video AI…'
+            self._bump()
         return {'cancelled': True}
 
     # -------------------- HISTORY, FOLDERS & MEDIA --------------------
@@ -1558,6 +1677,7 @@ class DoRaBackend:
             self.update_info = info
             self.update_check_done = True
             self.update_error = ''
+            self._bump()
         if info is None:
             return {'available': None, 'message': f'DoRa Studio v{APP_VERSION} đang là phiên bản mới nhất.'}
         return {
@@ -1581,10 +1701,12 @@ class DoRaBackend:
             self.update_progress = 0.0
             self.update_error = ''
             self.update_status = 'Đang tải bản vá nhanh…' if info.mode == 'patch' else 'Đang tải bộ cài cập nhật…'
+            self._bump()
 
         def _prog(p: float):
             with self._lock:
                 self.update_progress = max(0.0, min(100.0, float(p)))
+                self._bump()
 
         def job():
             try:
@@ -1593,12 +1715,14 @@ class DoRaBackend:
                     with self._lock:
                         self.update_status = f'✓ Đã cập nhật lên v{info.new_version}! Đang khởi động lại…'
                         self.update_progress = 100.0
+                        self._bump()
                     relaunch_app()
                 else:
                     exe = download_installer(info, progress=_prog)
                     with self._lock:
                         self.update_status = f'✓ Đã tải xong bộ cài v{info.new_version}! Đang mở trình cài đặt…'
                         self.update_progress = 100.0
+                        self._bump()
                     launch_installer(exe)
                 time.sleep(0.5)
                 if self._window is not None:
@@ -1611,6 +1735,7 @@ class DoRaBackend:
                     self.update_error = str(exc)
                     self.update_status = f'Lỗi cập nhật: {exc}'
                     self.update_busy = False
+                    self._bump()
 
         threading.Thread(target=job, daemon=True).start()
         return {'started': True}
@@ -1641,20 +1766,36 @@ def start_local_server(backend: DoRaBackend, html_provider) -> tuple[ThreadingHT
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
+        disable_nagle_algorithm = True
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+        def address_string(self) -> str:
+            return str(self.client_address[0])
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
         def _send_bytes(self, code: int, body: bytes, content_type: str, extra_headers: dict[str, str] | None = None):
-            self.send_response(code)
-            self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
+            phrase = HTTPStatus(code).phrase if code in HTTPStatus._value2member_map_ else 'OK'
+            lines = [
+                f'HTTP/1.1 {int(code)} {phrase}',
+                f'Content-Type: {content_type}',
+                f'Content-Length: {len(body)}',
+                'Cache-Control: no-store',
+            ]
+            if self.close_connection:
+                lines.append('Connection: close')
             if extra_headers:
                 for hk, hv in extra_headers.items():
-                    self.send_header(hk, hv)
-            self.end_headers()
-            self.wfile.write(body)
+                    lines.append(f'{hk}: {hv}')
+            head = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin-1')
+            self.wfile.write(head + body)
 
         def _send_json(self, code: int, obj: Any):
             raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')
@@ -1752,7 +1893,10 @@ def start_local_server(backend: DoRaBackend, html_provider) -> tuple[ThreadingHT
                 if parsed.path == '/api/catalog':
                     self._send_json(HTTPStatus.OK, backend.get_catalog())
                 elif parsed.path == '/api/state':
-                    self._send_json(HTTPStatus.OK, backend.get_state())
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    rev_raw = qs.get('rev', [''])[0]
+                    client_rev = int(rev_raw) if rev_raw.isdigit() else None
+                    self._send_bytes(HTTPStatus.OK, backend.get_state_bytes(client_rev), 'application/json; charset=utf-8')
                 elif parsed.path == '/api/history':
                     qs = urllib.parse.parse_qs(parsed.query)
                     q = qs.get('q', [''])[0]
@@ -1774,26 +1918,30 @@ def start_local_server(backend: DoRaBackend, html_provider) -> tuple[ThreadingHT
                 body = self._read_json()
                 p = parsed.path
                 if p == '/api/settings':
-                    self._send_json(HTTPStatus.OK, {'settings': backend.update_settings(body)})
+                    s = backend.update_settings(body)
+                    self._send_json(HTTPStatus.OK, {'settings': s, 'state': backend.get_state()})
                 elif p == '/api/t2v/settings':
-                    self._send_json(HTTPStatus.OK, {'t2v_settings': backend.update_t2v_settings(body)})
+                    ts = backend.update_t2v_settings(body)
+                    self._send_json(HTTPStatus.OK, {'t2v_settings': ts, 'state': backend.get_state()})
                 elif p == '/api/preset':
-                    self._send_json(HTTPStatus.OK, {'settings': backend.apply_preset(str(body.get('key', '')))})
+                    s = backend.apply_preset(str(body.get('key', '')))
+                    self._send_json(HTTPStatus.OK, {'settings': s, 'state': backend.get_state()})
                 elif p == '/api/queue/add':
-                    self._send_json(HTTPStatus.OK, {'added': backend.add_sources(str(body.get('text', '')))})
+                    added = backend.add_sources(str(body.get('text', '')))
+                    self._send_json(HTTPStatus.OK, {'added': added, 'state': backend.get_state()})
                 elif p == '/api/queue/pick_files':
                     files = backend.pick_dialog(
                         'open_multi', title='Chọn file video nguồn',
                         filetypes=[('Video', '*.mp4 *.mkv *.mov *.avi *.webm *.flv *.m4v *.ts'), ('Tất cả', '*.*')],
                     )
                     added = backend.add_sources('\n'.join(files)) if files else []
-                    self._send_json(HTTPStatus.OK, {'added': added})
+                    self._send_json(HTTPStatus.OK, {'added': added, 'state': backend.get_state()})
                 elif p == '/api/queue/remove':
                     backend.remove_source(str(body.get('id', '')))
-                    self._send_json(HTTPStatus.OK, {'ok': True})
+                    self._send_json(HTTPStatus.OK, {'ok': True, 'state': backend.get_state()})
                 elif p == '/api/queue/clear':
                     backend.clear_sources()
-                    self._send_json(HTTPStatus.OK, {'ok': True})
+                    self._send_json(HTTPStatus.OK, {'ok': True, 'state': backend.get_state()})
                 elif p == '/api/dub/start':
                     self._send_json(HTTPStatus.OK, backend.start_dub())
                 elif p == '/api/dub/stop':

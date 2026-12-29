@@ -247,6 +247,61 @@ class WebUIServerTests(unittest.TestCase):
             m_pol.assert_called_once()
             m_app.return_value.mainloop.assert_called_once()
 
+    def test_state_revision_short_circuit_and_embedded_post_state(self):
+        # Wait briefly for background _probe_telemetry thread to settle so rev doesn't bump mid-assertion on slow CI.
+        deadline = time.monotonic() + 2.0
+        while self.backend.gpu_label == 'Đang kiểm tra…' and time.monotonic() < deadline:
+            time.sleep(0.02)
+        _, _, raw1 = self._req('/api/state')
+        st1 = json.loads(raw1)
+        rev1 = st1['rev']
+        self.assertGreaterEqual(rev1, 1)
+
+        # Polling with the same revision must short-circuit with minimal payload
+        _, _, raw_same = self._req(f'/api/state?rev={rev1}')
+        same = json.loads(raw_same)
+        self.assertTrue(same.get('unchanged'))
+        self.assertEqual(same.get('rev'), rev1)
+
+        # Mutating settings must bump revision and return updated state in the same POST response
+        _, _, post_raw = self._req('/api/settings', method='POST', body={'mask': 12})
+        post_data = json.loads(post_raw)
+        self.assertIn('state', post_data)
+        rev2 = post_data['state']['rev']
+        self.assertGreater(rev2, rev1)
+        self.assertEqual(post_data['state']['settings']['mask'], 12)
+
+        # Polling with stale rev1 must now return full updated state (not unchanged)
+        _, _, raw_stale = self._req(f'/api/state?rev={rev1}')
+        stale = json.loads(raw_stale)
+        self.assertNotIn('unchanged', stale)
+        self.assertEqual(stale['rev'], rev2)
+
+    def test_html_avoids_webview2_lag_antipatterns(self):
+        html = webui_html.render_vip_pro_html('tok-perf')
+        self.assertNotIn('backdrop-filter', html)
+        self.assertIsNone(re.search(r'transition\s*:\s*all\b', html))
+        self.assertNotIn('startSpectrumLoop', html)
+        self.assertIn('syncSpectrumLoop', html)
+        self.assertIn('/api/state?rev=', html)
+
+    def test_t2v_read_script_error_resets_progress_and_sets_failed(self):
+        self.backend.update_settings({
+            'translator': 'gemini',
+            'providers': {'gemini': {'api_key': 'fake-key'}},
+        })
+        self.backend.sync_t2v_board({'source_url': 'https://www.youtube.com/watch?v=cyH8bLnCuho'})
+        with mock.patch('webui.build_storyboard_from_source', side_effect=RuntimeError('YouTube chặn IP tạm thời')):
+            self.backend.t2v_start_read_script()
+            if self.backend.t2v_worker:
+                self.backend.t2v_worker.join(timeout=3.0)
+        st = self.backend.get_state()['t2v']
+        self.assertFalse(st['busy'])
+        self.assertTrue(st['failed'])
+        self.assertEqual(st['progress'], 0.0)
+        self.assertIn('YouTube chặn IP tạm thời', st['status'])
+
 
 if __name__ == '__main__':
     unittest.main()
+

@@ -695,5 +695,114 @@ class MuseBridgeAndEdgeCaseTests(unittest.TestCase):
             self.assertEqual(restored.duration, 15)
 
 
+class YouTubeDirectFallbackTests(unittest.TestCase):
+    def test_format_ytdlp_error_translates_bot_check_403_and_unavailable(self):
+        bot_raw = (
+            'yt-dlp lỗi (mã 1): ERROR: [youtube] cyH8bLnCuho: '
+            "Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"
+        )
+        msg_no_ck = pipeline.format_ytdlp_error(bot_raw, has_cookies=False)
+        self.assertIn('YouTube đang yêu cầu xác minh', msg_no_ck)
+        self.assertIn('Cookies yt-dlp', msg_no_ck)
+        self.assertNotIn('--cookies-from-browser', msg_no_ck)
+
+        msg_with_ck = pipeline.format_ytdlp_error(bot_raw, has_cookies=True)
+        self.assertIn('cookies đã hết hạn', msg_with_ck)
+
+        msg_403 = pipeline.format_ytdlp_error('ERROR: HTTP Error 403: Forbidden')
+        self.assertIn('HTTP 403', msg_403)
+
+        msg_unavail = pipeline.format_ytdlp_error('ERROR: Video unavailable or private video')
+        self.assertIn('không khả dụng', msg_unavail)
+
+    def test_is_youtube_url_recognizes_public_links_only(self):
+        self.assertTrue(t2v.is_youtube_url('https://www.youtube.com/watch?v=cyH8bLnCuho'))
+        self.assertTrue(t2v.is_youtube_url('https://youtu.be/cyH8bLnCuho?t=10'))
+        self.assertTrue(t2v.is_youtube_url('https://m.youtube.com/shorts/abc123'))
+        self.assertFalse(t2v.is_youtube_url('https://www.douyin.com/video/123'))
+        self.assertFalse(t2v.is_youtube_url('/tmp/local_video.mp4'))
+
+    def test_call_gemini_serializes_file_data_uris(self):
+        captured: dict[str, object] = {}
+
+        def fake_post(url, payload, headers, stop, **kwargs):
+            captured['url'] = url
+            captured['payload'] = payload
+            return {
+                'candidates': [{'content': {'parts': [{'text': '{"ok": true}'}]}}],
+            }
+
+        with patch('pipeline._http_post_json', side_effect=fake_post):
+            text, used_model = pipeline._call_gemini(
+                'System prompt',
+                'User prompt',
+                'gemini-2.5-flash',
+                'key-123',
+                Event(),
+                file_uris=['https://www.youtube.com/watch?v=cyH8bLnCuho'],
+            )
+        self.assertEqual(text, '{"ok": true}')
+        self.assertEqual(used_model, 'gemini-2.5-flash')
+        parts = captured['payload']['contents'][0]['parts']
+        self.assertEqual(parts[0], {'fileData': {'fileUri': 'https://www.youtube.com/watch?v=cyH8bLnCuho'}})
+        self.assertEqual(parts[1], {'text': 'User prompt'})
+
+    def test_generate_storyboard_from_youtube_gemini_passes_file_uri(self):
+        fake_json = json.dumps({
+            'characters': 'Hero: young warrior in white robe',
+            'scenes': [
+                {'title': 'SCENE 1: Mở đầu', 'prompt': 'Wide mountain shot at dawn', 'narration': 'Bình minh trên đỉnh núi.'},
+                {'title': 'SCENE 2: Xuất kiếm', 'prompt': 'Close-up glowing sword', 'narration': 'Lưỡi kiếm bừng sáng.'},
+            ],
+        })
+        with patch('t2v._fetch_youtube_oembed_title', return_value='Hành trình kiếm khách'), \
+                patch('t2v._call_gemini', return_value=(fake_json, 'gemini-2.5-flash')) as gem_mock:
+            title, chars, scenes = t2v.generate_storyboard_from_youtube_gemini(
+                'https://www.youtube.com/watch?v=cyH8bLnCuho',
+                llm_api_key='gkey-test',
+                llm_model='gemini-2.5-flash',
+                scene_count='2',
+                visual_style='cinematic',
+                aspect_ratio='16:9',
+                target_duration=6,
+            )
+        self.assertEqual(title, 'Hành trình kiếm khách')
+        self.assertIn('young warrior', chars)
+        self.assertEqual(len(scenes), 2)
+        self.assertEqual(scenes[0].narration, 'Bình minh trên đỉnh núi.')
+        self.assertEqual(gem_mock.call_args.kwargs['file_uris'], ['https://www.youtube.com/watch?v=cyH8bLnCuho'])
+
+    def test_build_storyboard_from_source_falls_back_to_gemini_direct_youtube(self):
+        fake_scenes = [
+            t2v.SceneCard(title='SCENE 1', prompt='Snowy village', narration='Ngôi làng phủ tuyết.'),
+        ]
+        logs: list[str] = []
+        with patch('t2v.extract_script_from_source', side_effect=RuntimeError('YouTube đang yêu cầu xác minh không phải bot')), \
+                patch('t2v.generate_storyboard_from_youtube_gemini', return_value=('Video mẫu', 'Hero: fox', fake_scenes)) as fb_mock:
+            title, chars, scenes = t2v.build_storyboard_from_source(
+                'https://www.youtube.com/watch?v=cyH8bLnCuho',
+                llm_provider='gemini',
+                llm_model='gemini-2.5-flash',
+                llm_api_key='gkey-test',
+                log=logs.append,
+            )
+        fb_mock.assert_called_once()
+        self.assertEqual(title, 'Video mẫu')
+        self.assertEqual(chars, 'Hero: fox')
+        self.assertEqual(len(scenes), 1)
+        self.assertTrue(any('Gemini' in m for m in logs))
+
+        # Without Gemini key, raises clear Vietnamese error with guidance
+        with patch('t2v.extract_script_from_source', side_effect=RuntimeError('YouTube đang yêu cầu xác minh không phải bot')):
+            with self.assertRaisesRegex(RuntimeError, 'Gemini'):
+                t2v.build_storyboard_from_source(
+                    'https://www.youtube.com/watch?v=cyH8bLnCuho',
+                    llm_provider='openai',
+                    llm_api_key='groq-only',
+                    gemini_fallback_api_key='',
+                )
+
+
 if __name__ == '__main__':
     unittest.main()
+

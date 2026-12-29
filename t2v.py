@@ -39,6 +39,7 @@ from pipeline import (
     _whisper_model_dir,
     _ct2_model_path,
     extract_source,
+    format_ytdlp_error,
     close_vieneu_voice,
     load_vieneu_voice,
     load_voice,
@@ -832,8 +833,8 @@ def extract_script_from_source(
             code2, out2 = _run_subprocess_checked(dl_args, env=env, stop=stop, timeout=240)
             audio_cands = [p for p in work.glob('audio.*') if p.suffix.lower() not in ('.json', '.part', '.ytdl')]
             if code2 != 0 or not audio_cands:
-                tail = (out2 or out)[-1200:]
-                raise RuntimeError(f'Không tải được kịch bản hoặc âm thanh từ link:\n{tail}')
+                friendly = format_ytdlp_error(out2 or out, has_cookies=bool(cookies_file))
+                raise RuntimeError(friendly)
             audio_source = audio_cands[0]
         else:
             local = Path(cleaned).expanduser().resolve()
@@ -879,39 +880,38 @@ def extract_script_from_source(
         return title or 'Video kịch bản', transcript
 
 
-def generate_storyboard_from_script(
-    script_text: str,
-    *,
-    title: str = '',
-    scene_count: str = 'Tự động',
-    visual_style: str = 'cinematic',
-    aspect_ratio: str = '16:9',
-    target_duration: int = 6,
-    llm_provider: str = 'gemini',
-    llm_model: str = '',
-    llm_base_url: str = '',
-    llm_api_key: str = '',
-    stop: Event | None = None,
-    log: Callable[[str], None] | None = None,
-) -> tuple[str, list[SceneCard]]:
-    """Turn a raw video transcript into a consistent multi-scene visual storyboard using the configured LLM."""
-    cleaned_script = (script_text or '').strip()
-    if not cleaned_script:
-        raise ValueError('Kịch bản đầu vào đang trống.')
-    prov = (llm_provider or 'gemini').strip().lower()
-    if prov == 'marian':
-        raise RuntimeError(
-            'Chức năng phân tích kịch bản chia cảnh cần bộ dịch AI (Gemini, Groq / OpenAI, hoặc Ollama Local) '
-            'ở tab "Dịch & Lồng tiếng". Hãy chọn Gemini / Groq và nhập API key miễn phí.'
-        )
+def is_youtube_url(source: str) -> bool:
+    """Return True if source is a public YouTube watch/shorts/youtu.be URL."""
+    cleaned = extract_source(source)
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ('http', 'https'):
+        return False
+    host = (parsed.hostname or '').lower().lstrip('www.')
+    return host in ('youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be')
+
+
+def _fetch_youtube_oembed_title(url: str) -> str:
+    """Best-effort title lookup via YouTube's public oEmbed endpoint (no auth/yt-dlp needed)."""
+    try:
+        endpoint = 'https://www.youtube.com/oembed?url=' + urllib.parse.quote(url, safe='') + '&format=json'
+        req = urllib.request.Request(endpoint, headers={'Accept': 'application/json', 'User-Agent': 'DoRaStudio/3.0'})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode('utf-8', errors='replace'))
+        if isinstance(data, dict):
+            return str(data.get('title') or '').strip()[:240]
+    except Exception:
+        pass
+    return ''
+
+
+def _storyboard_system_prompt(scene_count: str, visual_style: str, aspect_ratio: str, target_duration: int) -> str:
     style_name, style_desc = T2V_VISUAL_STYLES.get(visual_style, T2V_VISUAL_STYLES['cinematic'])
     if str(scene_count).strip().isdigit():
         count_rule = f'Chia thành ĐÚNG {int(scene_count)} cảnh (SCENE 1 đến SCENE {int(scene_count)}).'
     else:
         count_rule = 'Tự chọn số cảnh hợp lý từ 5 đến 10 cảnh theo diễn biến nội dung (mỗi cảnh tương ứng 1 nhịp truyện rõ ràng).'
-
     est_words = max(10, min(95, round(int(target_duration) * 3.0)))
-    sys_p = (
+    return (
         'Bạn là đạo diễn hình ảnh (Storyboard Director) chuyên chuyển hóa kịch bản video thành chuỗi prompt tạo video AI điện ảnh.\n'
         f'Phong cách hình ảnh mục tiêu ({style_name}): {style_desc}\n'
         f'Tỷ lệ khung hình: {aspect_ratio}. Thời lượng mỗi cảnh gợi ý: {target_duration} giây.\n'
@@ -925,30 +925,17 @@ def generate_storyboard_from_script(
         f'   - "narration": lời thuyết minh / lời thoại bằng TIẾNG VIỆT tự nhiên, giàu cảm xúc, dài khoảng {max(8, est_words - 6)}–{est_words + 4} từ để đọc vừa khớp {target_duration} giây.\n'
         f'   - "duration": số giây nguyên (mặc định {target_duration}).\n'
         '4. Chỉ xuất DUY NHẤT JSON hợp lệ theo cấu trúc:\n'
-        '{"characters_description": "...", "scenes": [{"title": "SCENE 1: ...", "prompt": "...", "narration": "...", "duration": 8}]}'
+        '{"video_title": "...", "characters_description": "...", "scenes": [{"title": "SCENE 1: ...", "prompt": "...", "narration": "...", "duration": 8}]}'
     )
-    usr_payload = {
-        'video_title': (title or '')[:240],
-        'aspect_ratio': aspect_ratio,
-        'target_duration_sec': int(target_duration),
-        'script': cleaned_script[:14000],
-    }
-    usr_p = (
-        'Dựa vào kịch bản video sau, hãy xây dựng storyboard nhiều cảnh và trả về JSON:\n'
-        + json.dumps(usr_payload, ensure_ascii=False)
-    )
-    ev = stop or Event()
-    if log:
-        log(f'AI Đạo diễn ({prov}) · Đang phân tích kịch bản và chia cảnh storyboard…')
-    if prov == 'gemini':
-        raw, used = _call_gemini(sys_p, usr_p, llm_model, llm_api_key, ev, log, thinking_level='low')
-    elif prov == 'openai':
-        raw, used = _call_openai_compat(sys_p, usr_p, llm_model, llm_base_url, llm_api_key, ev, log)
-    elif prov == 'ollama':
-        raw, used = _call_ollama(sys_p, usr_p, llm_model, llm_base_url, ev, log)
-    else:
-        raise RuntimeError(f'Bộ AI không được hỗ trợ để tạo storyboard: {prov}')
 
+
+def _parse_storyboard_json(
+    raw: str,
+    *,
+    target_duration: int,
+    used: str,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, str, list[SceneCard]]:
     text = _extract_json_text(raw)
     data = _loads_lenient_json(text)
     if not isinstance(data, dict):
@@ -958,7 +945,8 @@ def generate_storyboard_from_script(
     if not isinstance(data, dict) or not isinstance(data.get('scenes'), list):
         raise RuntimeError('AI không trả về danh sách cảnh storyboard hợp lệ. Hãy thử bấm lại.')
 
-    characters = str(data.get('characters_description') or '').strip()
+    video_title = str(data.get('video_title') or data.get('title') or '').strip()[:240]
+    characters = str(data.get('characters_description') or data.get('characters') or '').strip()
     scenes: list[SceneCard] = []
     for idx, item in enumerate(data['scenes'], 1):
         if not isinstance(item, dict):
@@ -983,7 +971,180 @@ def generate_storyboard_from_script(
         raise RuntimeError('AI không tạo được cảnh nào từ kịch bản này.')
     if log:
         log(f'AI ({used}) đã chia xong {len(scenes)} cảnh storyboard sẵn sàng tạo video!')
+    return video_title, characters, scenes
+
+
+def generate_storyboard_from_youtube_gemini(
+    youtube_url: str,
+    *,
+    scene_count: str = 'Tự động',
+    visual_style: str = 'cinematic',
+    aspect_ratio: str = '16:9',
+    target_duration: int = 6,
+    llm_model: str = '',
+    llm_api_key: str = '',
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, str, list[SceneCard]]:
+    """Use Gemini's official YouTube fileUri Video Understanding API to build a storyboard directly without yt-dlp."""
+    cleaned = extract_source(youtube_url)
+    if not is_youtube_url(cleaned):
+        raise ValueError('URL không phải link YouTube công khai hợp lệ.')
+    oembed_title = _fetch_youtube_oembed_title(cleaned)
+    sys_p = _storyboard_system_prompt(scene_count, visual_style, aspect_ratio, int(target_duration))
+    usr_p = (
+        'Hãy xem và nghe toàn bộ nội dung video YouTube đính kèm, tóm tắt mạch truyện chính rồi chuyển thành storyboard nhiều cảnh '
+        f'(tỷ lệ {aspect_ratio}, mỗi cảnh khoảng {int(target_duration)} giây) theo đúng định dạng JSON đã yêu cầu.'
+    )
+    if oembed_title:
+        usr_p = f'Tiêu đề video: "{oembed_title}".\n' + usr_p
+    ev = stop or Event()
+    if log:
+        log('Gemini Direct · Đang phân tích trực tiếp hình ảnh & lời thoại từ link YouTube (không cần tải về máy)…')
+    raw, used = _call_gemini(
+        sys_p, usr_p, llm_model, llm_api_key, ev, log,
+        timeout=140, file_uris=[cleaned], thinking_level='low',
+    )
+    ai_title, characters, scenes = _parse_storyboard_json(raw, target_duration=int(target_duration), used=used, log=log)
+    return oembed_title or ai_title or 'Video YouTube', characters, scenes
+
+
+def generate_storyboard_from_script(
+    script_text: str,
+    *,
+    title: str = '',
+    scene_count: str = 'Tự động',
+    visual_style: str = 'cinematic',
+    aspect_ratio: str = '16:9',
+    target_duration: int = 6,
+    llm_provider: str = 'gemini',
+    llm_model: str = '',
+    llm_base_url: str = '',
+    llm_api_key: str = '',
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, list[SceneCard]]:
+    """Turn a raw video transcript into a consistent multi-scene visual storyboard using the configured LLM."""
+    cleaned_script = (script_text or '').strip()
+    if not cleaned_script:
+        raise ValueError('Kịch bản đầu vào đang trống.')
+    prov = (llm_provider or 'gemini').strip().lower()
+    if prov == 'marian':
+        raise RuntimeError(
+            'Chức năng phân tích kịch bản chia cảnh cần bộ dịch AI (Gemini, Groq / OpenAI, hoặc Ollama Local) '
+            'ở mục "AI & Xuất Video → Bộ dịch AI". Hãy chọn Gemini / Groq và nhập API key miễn phí.'
+        )
+    sys_p = _storyboard_system_prompt(scene_count, visual_style, aspect_ratio, int(target_duration))
+    usr_payload = {
+        'video_title': (title or '')[:240],
+        'aspect_ratio': aspect_ratio,
+        'target_duration_sec': int(target_duration),
+        'script': cleaned_script[:14000],
+    }
+    usr_p = (
+        'Dựa vào kịch bản video sau, hãy xây dựng storyboard nhiều cảnh và trả về JSON:\n'
+        + json.dumps(usr_payload, ensure_ascii=False)
+    )
+    ev = stop or Event()
+    if log:
+        log(f'AI Đạo diễn ({prov}) · Đang phân tích kịch bản và chia cảnh storyboard…')
+    if prov == 'gemini':
+        raw, used = _call_gemini(sys_p, usr_p, llm_model, llm_api_key, ev, log, thinking_level='low')
+    elif prov == 'openai':
+        raw, used = _call_openai_compat(sys_p, usr_p, llm_model, llm_base_url, llm_api_key, ev, log)
+    elif prov == 'ollama':
+        raw, used = _call_ollama(sys_p, usr_p, llm_model, llm_base_url, ev, log)
+    else:
+        raise RuntimeError(f'Bộ AI không được hỗ trợ để tạo storyboard: {prov}')
+
+    _ai_title, characters, scenes = _parse_storyboard_json(raw, target_duration=int(target_duration), used=used, log=log)
     return characters, scenes
+
+
+def build_storyboard_from_source(
+    source: str,
+    *,
+    cookies_file: Path | None = None,
+    whisper_model: str = 'small',
+    scene_count: str = 'Tự động',
+    visual_style: str = 'cinematic',
+    aspect_ratio: str = '16:9',
+    target_duration: int = 6,
+    llm_provider: str = 'gemini',
+    llm_model: str = '',
+    llm_base_url: str = '',
+    llm_api_key: str = '',
+    gemini_fallback_model: str = '',
+    gemini_fallback_api_key: str = '',
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+    progress: Callable[[float, str], None] | None = None,
+) -> tuple[str, str, list[SceneCard]]:
+    """Read script/video from YouTube or local file and divide into storyboard scenes.
+
+    For public YouTube links: tries fast caption/audio extraction first; if YouTube blocks local
+    yt-dlp downloads (e.g. 'Sign in to confirm you're not a bot'), automatically falls back to
+    Gemini's official YouTube fileUri Video Understanding API when a Gemini API key is available.
+    """
+    cleaned = extract_source(source)
+    if not cleaned:
+        raise ValueError('Hãy dán link YouTube / video hoặc chọn tệp video trên máy.')
+
+    yt_link = is_youtube_url(cleaned)
+    gem_key = (llm_api_key if llm_provider == 'gemini' else gemini_fallback_api_key).strip()
+    gem_model = (llm_model if llm_provider == 'gemini' else gemini_fallback_model).strip()
+
+    try:
+        title, transcript = extract_script_from_source(
+            cleaned,
+            cookies_file=cookies_file,
+            whisper_model=whisper_model,
+            stop=stop,
+            log=log,
+        )
+    except Cancelled:
+        raise
+    except Exception as extract_err:
+        if yt_link and gem_key:
+            if log:
+                log(f'yt-dlp không tải được trực tiếp ({extract_err}). Tự động chuyển sang Gemini đọc trực tiếp link YouTube…')
+            if progress:
+                progress(38.0, 'YouTube hạn chế tải cục bộ · Đang dùng Gemini đọc trực tiếp link YouTube…')
+            return generate_storyboard_from_youtube_gemini(
+                cleaned,
+                scene_count=scene_count,
+                visual_style=visual_style,
+                aspect_ratio=aspect_ratio,
+                target_duration=target_duration,
+                llm_model=gem_model,
+                llm_api_key=gem_key,
+                stop=stop,
+                log=log,
+            )
+        if yt_link and not gem_key:
+            raise RuntimeError(
+                f'{extract_err} (Mẹo: Nhập Gemini API Key miễn phí tại "AI & Xuất Video → Bộ dịch AI" '
+                'để AI đọc trực tiếp link YouTube mà không cần cookies.txt!)'
+            ) from extract_err
+        raise
+
+    if progress:
+        progress(52.0, f'AI đang phân tích kịch bản "{title[:48]}" và chia cảnh…')
+    chars, scenes = generate_storyboard_from_script(
+        transcript,
+        title=title,
+        scene_count=scene_count,
+        visual_style=visual_style,
+        aspect_ratio=aspect_ratio,
+        target_duration=target_duration,
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+        llm_base_url=llm_base_url,
+        llm_api_key=llm_api_key,
+        stop=stop,
+        log=log,
+    )
+    return title, chars, scenes
 
 
 def _download_binary(url: str, dest: Path, *, headers: dict[str, str] | None = None, stop: Event | None = None, timeout: int = 180) -> Path:
