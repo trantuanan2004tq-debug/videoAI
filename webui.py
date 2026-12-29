@@ -89,6 +89,7 @@ from t2v import (
     T2V_SCENE_COUNTS,
     T2V_VISUAL_STYLES,
     build_storyboard_from_source,
+    enhance_scenes_with_director_ai,
     export_clean_prompts_txt,
     export_prompt_txt,
     extract_script_from_source,
@@ -471,7 +472,8 @@ class DoRaBackend:
                 'title': card.title,
                 'prompt': card.prompt,
                 'narration': card.narration,
-                'duration': int(getattr(card, 'duration', 6) or 6),
+                'voice_direction': getattr(card, 'voice_direction', ''),
+                'duration': int(getattr(card, 'duration', 8) or 8),
                 'status': card.status,
                 'error': card.error,
                 'video_path': vpath,
@@ -594,7 +596,7 @@ class DoRaBackend:
             for key in (
                 'provider', 'scene_count', 'visual_style', 'aspect_ratio',
                 'duration', 'resolution', 'prefix', 'output', 'auto_merge',
-                'add_narration', 'burn_subtitles', 'orig_audio_vol',
+                'add_narration', 'burn_subtitles', 'native_voice_prompt', 'orig_audio_vol',
             ):
                 if key in patch:
                     self.t2v_settings[key] = patch[key]
@@ -1041,7 +1043,7 @@ class DoRaBackend:
             if 'characters' in payload:
                 self.t2v_characters = str(payload['characters'] or '')
             if isinstance(payload.get('scenes'), list):
-                default_dur = int(self.t2v_settings.get('duration', 6) or 6)
+                default_dur = int(self.t2v_settings.get('duration', 8) or 8)
                 new_cards: list[SceneCard] = []
                 for idx, raw in enumerate(payload['scenes']):
                     prev = self.t2v_scenes[idx] if idx < len(self.t2v_scenes) else None
@@ -1049,6 +1051,7 @@ class DoRaBackend:
                         title=str(raw.get('title') or f'SCENE {idx + 1}'),
                         prompt=str(raw.get('prompt') or ''),
                         narration=str(raw.get('narration') or ''),
+                        voice_direction=str(raw.get('voice_direction') if 'voice_direction' in raw else (prev.voice_direction if prev else '')),
                         duration=int(raw.get('duration') or (prev.duration if prev else default_dur)),
                         video_path=str(raw.get('video_path') if 'video_path' in raw else (prev.video_path if prev else '')),
                         status=str(raw.get('status') if 'status' in raw else (prev.status if prev else 'Chưa chạy')),
@@ -1060,7 +1063,7 @@ class DoRaBackend:
     def t2v_add_scene(self) -> dict[str, Any]:
         with self._lock:
             idx = len(self.t2v_scenes) + 1
-            dur = int(self.t2v_settings.get('duration', 6) or 6)
+            dur = int(self.t2v_settings.get('duration', 8) or 8)
             self.t2v_scenes.append(SceneCard(title=f'SCENE {idx}', prompt='', narration='', duration=dur))
             self._bump()
             return {'scenes': self._serialize_scenes()}
@@ -1095,16 +1098,19 @@ class DoRaBackend:
                 raise ValueError('Cảnh không tồn tại.')
             card = self.t2v_scenes[idx]
             ts = self.t2v_settings
+            inc_voice = bool(ts.get('native_voice_prompt', True))
             text = format_scene_prompt_for_web(
                 card,
                 characters=self.t2v_characters,
                 prefix=str(ts.get('prefix', '')).strip(),
                 aspect_ratio=str(ts.get('aspect_ratio', '16:9')),
-                duration=int(card.duration or ts.get('duration', 6)),
+                duration=int(card.duration or ts.get('duration', 8)),
+                include_voice=inc_voice,
             )
         _clipboard_set(text)
-        self._append_t2v_log(f'📋 Đã copy prompt Cảnh {idx + 1} (dán thẳng sang muse.ai / Flow).')
-        return {'text': text}
+        mode_note = 'Kịch bản Đạo diễn + Giọng Việt & SFX' if inc_voice else 'Hình ảnh chuyển động thuần (lồng tiếng DoRa)'
+        self._append_t2v_log(f'📋 Đã copy prompt Cảnh {idx + 1} ({mode_note}) — dán thẳng sang muse.ai / Flow!')
+        return {'text': text, 'include_voice': inc_voice}
 
     def t2v_assign_clip(self, idx: int, clip_path: str) -> dict[str, Any]:
         p = Path(clip_path).expanduser().resolve()
@@ -1125,7 +1131,7 @@ class DoRaBackend:
         if not file_paths:
             raise ValueError('Chưa chọn tệp clip video nào hợp lệ.')
         with self._lock:
-            dur = int(self.t2v_settings.get('duration', 6) or 6)
+            dur = int(self.t2v_settings.get('duration', 8) or 8)
             if not self.t2v_scenes:
                 for i in range(len(file_paths)):
                     self.t2v_scenes.append(SceneCard(title=f'SCENE {i + 1}', prompt='', narration='', duration=dur))
@@ -1150,7 +1156,7 @@ class DoRaBackend:
 
     def t2v_import_txt(self, path: str) -> dict[str, Any]:
         text = Path(path).read_text(encoding='utf-8-sig')
-        dur = int(self.t2v_settings.get('duration', 6) or 6)
+        dur = int(self.t2v_settings.get('duration', 8) or 8)
         chars, scenes = parse_prompt_txt(text, default_duration=dur)
         with self._lock:
             if chars:
@@ -1167,6 +1173,8 @@ class DoRaBackend:
                     self.t2v_characters,
                     self.t2v_scenes,
                     prefix=str(ts.get('prefix', '')).strip(),
+                    aspect_ratio=str(ts.get('aspect_ratio', '16:9')),
+                    include_voice=bool(ts.get('native_voice_prompt', True)),
                 )
             else:
                 content = export_prompt_txt(self.t2v_characters, self.t2v_scenes)
@@ -1185,13 +1193,14 @@ class DoRaBackend:
                 visual_style=str(ts.get('visual_style', 'cinematic')),
                 provider=str(ts.get('provider', 'gemini_omni')),
                 aspect_ratio=str(ts.get('aspect_ratio', '16:9')),
-                duration=int(ts.get('duration', 6)),
+                duration=int(ts.get('duration', 8)),
                 resolution=str(ts.get('resolution', '720p')),
                 prefix=str(ts.get('prefix', '')),
                 characters=self.t2v_characters,
                 auto_merge=bool(ts.get('auto_merge', True)),
                 add_narration=bool(ts.get('add_narration', True)),
                 burn_subtitles=bool(ts.get('burn_subtitles', True)),
+                native_voice_prompt=bool(ts.get('native_voice_prompt', True)),
                 orig_audio_vol=float(ts.get('orig_audio_vol', 0.25)),
                 scenes=list(self.t2v_scenes),
             )
@@ -1216,6 +1225,7 @@ class DoRaBackend:
             'auto_merge': proj.auto_merge,
             'add_narration': proj.add_narration,
             'burn_subtitles': proj.burn_subtitles,
+            'native_voice_prompt': proj.native_voice_prompt,
             'orig_audio_vol': proj.orig_audio_vol,
         })
         self._append_t2v_log(f'✓ Đã mở dự án {Path(path).name} ({len(proj.scenes)} cảnh).')
@@ -1276,7 +1286,8 @@ class DoRaBackend:
                     scene_count=str(ts.get('scene_count', 'Tự động')),
                     visual_style=str(ts.get('visual_style', 'cinematic')),
                     aspect_ratio=str(ts.get('aspect_ratio', '16:9')),
-                    target_duration=int(ts.get('duration', 6) or 6),
+                    target_duration=int(ts.get('duration', 8) or 8),
+                    native_voice=bool(ts.get('native_voice_prompt', True)),
                     llm_provider=llm_prov,
                     llm_model=llm_model,
                     llm_base_url=llm_url,
@@ -1294,7 +1305,7 @@ class DoRaBackend:
                     self.t2v_last_merged = None
                     self.t2v_failed = False
                     self.t2v_progress = 100.0
-                    self.t2v_status = f'✓ Đã chia xong {len(scenes)} cảnh từ "{title[:42]}" — Copy sang muse.ai hoặc Tạo API!'
+                    self.t2v_status = f'✓ Đã biên đạo {len(scenes)} cảnh Đạo diễn từ "{title[:40]}" — Copy thẳng sang muse.ai!'
                     self._bump()
             except Cancelled as exc:
                 with self._lock:
@@ -1310,6 +1321,77 @@ class DoRaBackend:
                     self.t2v_status = f'Lỗi: {err_txt[:220]}'
                     self._bump()
                 self._append_t2v_log(f'Lỗi đọc kịch bản: {err_txt}')
+            finally:
+                with self._lock:
+                    self.t2v_busy = False
+                    self._bump()
+
+        t = threading.Thread(target=job, daemon=True)
+        self.t2v_worker = t
+        t.start()
+        return {'started': True}
+
+    def t2v_start_enhance(self, indices: list[int] | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self.t2v_busy:
+                raise RuntimeError('Đang có tác vụ Text → Video AI đang chạy.')
+            if not self.t2v_scenes:
+                raise ValueError('Chưa có cảnh nào trên Storyboard để chuốt kịch bản Đạo diễn.')
+            llm_prov, llm_model, llm_url, llm_key = self._resolve_script_llm()
+            ts = dict(self.t2v_settings)
+            chars_snap = self.t2v_characters
+            scenes_snap = [SceneCard.from_dict(s.to_dict()) for s in self.t2v_scenes]
+            target_idxs = (
+                [int(i) for i in indices if 0 <= int(i) < len(scenes_snap)]
+                if indices is not None
+                else None
+            )
+            count_lbl = len(target_idxs) if target_idxs is not None else len(scenes_snap)
+            self.t2v_stop.clear()
+            self.t2v_busy = True
+            self.t2v_failed = False
+            self.t2v_progress = 20.0
+            self.t2v_status = f'AI Đạo diễn đang chuốt chuyển động & giọng thoại cho {count_lbl} cảnh…'
+            self._bump()
+
+        def job():
+            try:
+                new_chars, updated_scenes = enhance_scenes_with_director_ai(
+                    chars_snap,
+                    scenes_snap,
+                    indices=target_idxs,
+                    visual_style=str(ts.get('visual_style', 'cinematic')),
+                    aspect_ratio=str(ts.get('aspect_ratio', '16:9')),
+                    target_duration=int(ts.get('duration', 8) or 8),
+                    native_voice=bool(ts.get('native_voice_prompt', True)),
+                    llm_provider=llm_prov,
+                    llm_model=llm_model,
+                    llm_base_url=llm_url,
+                    llm_api_key=llm_key,
+                    stop=self.t2v_stop,
+                    log=self._append_t2v_log,
+                )
+                with self._lock:
+                    self.t2v_characters = new_chars
+                    self.t2v_scenes = updated_scenes
+                    self.t2v_failed = False
+                    self.t2v_progress = 100.0
+                    self.t2v_status = f'✓ Đã chuốt xong {count_lbl} cảnh chuẩn Kịch bản Đạo diễn Muse AI!'
+                    self._bump()
+            except Cancelled as exc:
+                with self._lock:
+                    self.t2v_progress = 0.0
+                    self.t2v_failed = False
+                    self.t2v_status = str(exc)
+                    self._bump()
+            except Exception as exc:
+                err_txt = str(exc).strip()
+                with self._lock:
+                    self.t2v_progress = 0.0
+                    self.t2v_failed = True
+                    self.t2v_status = f'Lỗi chuốt kịch bản: {err_txt[:220]}'
+                    self._bump()
+                self._append_t2v_log(f'Lỗi chuốt kịch bản Đạo diễn: {err_txt}')
             finally:
                 with self._lock:
                     self.t2v_busy = False
@@ -2003,6 +2085,9 @@ def start_local_server(backend: DoRaBackend, html_provider) -> tuple[ThreadingHT
                     if body:
                         backend.sync_t2v_board(body)
                     self._send_json(HTTPStatus.OK, backend.t2v_start_read_script())
+                elif p == '/api/t2v/enhance':
+                    idxs = body.get('indices') if isinstance(body, dict) else None
+                    self._send_json(HTTPStatus.OK, backend.t2v_start_enhance(idxs))
                 elif p == '/api/t2v/scene/add':
                     self._send_json(HTTPStatus.OK, backend.t2v_add_scene())
                 elif p == '/api/t2v/scene/delete':

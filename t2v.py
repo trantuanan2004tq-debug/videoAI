@@ -81,19 +81,19 @@ T2V_PROVIDER_DEFAULTS = {
 T2V_VISUAL_STYLES = {
     'cinematic': (
         'Điện ảnh thực tế',
-        'Ultra-realistic cinematic film photography, natural dramatic lighting, shallow depth of field, smooth camera movement, 24fps movie look.',
+        'Live-action 35mm cinema motion picture, continuous fluid subject movement, dynamic handheld and dolly camera choreography, natural atmospheric lighting, authentic human micro-expressions, lifelike physics, 24fps film grain (never static frames).',
     ),
     'anime3d': (
         'Hoạt hình 3D',
-        'High-end 3D CGI animation (Pixar / Donghua quality), expressive stylized characters, rich volumetric lighting, crisp textures, dynamic camera.',
+        'High-end 3D CGI cinema animation (Pixar / Donghua film quality), fluid expressive character acting and lip-sync, dynamic tracking camera, rich volumetric lighting, moving hair/cloth/particles, 24fps theatrical motion.',
     ),
     'anime2d': (
         'Anime 2D',
-        'Detailed 2D Japanese/Chinese anime art style, vibrant cel-shading, painterly backgrounds, expressive character motion, dramatic anime cinematography.',
+        'High-budget theatrical 2D anime animation, fluid hand-drawn character motion and facial expressions, sweeping dynamic cinematography, drifting clouds and volumetric sunbeams, vibrant cel-shading.',
     ),
     'documentary': (
         'Tài liệu / Review',
-        'Clean modern documentary / explainer visuals, crisp composition, informative B-roll scenes, balanced studio lighting, steady smooth pans.',
+        'Dynamic cinematic documentary live footage, real subjects in continuous motion, steady dolly/tracking camera moves, crisp natural lighting, authentic ambient sound and movement.',
     ),
 }
 T2V_ASPECT_RATIOS = ('16:9', '9:16')
@@ -108,60 +108,54 @@ T2V_WEB_SITES = (
 VIDEO_FILE_EXTS = frozenset({'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'})
 
 SAMPLE_PROMPT_TEMPLATE = """[CHARACTERS Description]
-A cheerful golden retriever puppy with fluffy warm golden fur and bright eyes, wearing a small red bandana. Cinematic daylight, shallow depth of field, realistic 4K film look.
+Puppy: A cheerful golden retriever puppy with fluffy warm golden fur, expressive dark eyes, wearing a red cotton bandana.
+Visual style: Live-action 35mm warm daylight cinema, fluid natural motion, shallow push-in cinematography, 24fps film grain.
 [END CHARACTERS Description]
 
 SCENE 1: Nắng sớm bên cửa sổ
-Wide cinematic shot of the golden retriever puppy waking up next to a sunlit window in a cozy wooden living room, gentle dust motes floating in morning sunbeams, slow dolly-in camera.
+[0-3s] Slow dolly-in shot across a wooden living room floor where golden morning dust motes drift through a tall sunlit window; the golden retriever puppy stretches its front paws, yawns widely, and shakes its fluffy ears. [3-6s] Camera glides down to eye level as the puppy tilts its head curiously, tail wagging rapidly against the floor, then trots eagerly toward the open doorway. [6-8s] Smooth handheld follow-shot as morning breeze flutters its red bandana while it pauses at the threshold, bright eyes sparkling.
+AUDIO & VIETNAMESE VOICE: Warm gentle Northern Vietnamese narrator voice-over, unhurried cheerful tone with a soft smile on "đầy hào hứng": "Một buổi sáng nắng nhẹ, chú cún nhỏ thức dậy đầy hào hứng bên khung cửa sổ." SFX: soft paws tapping on hardwood, gentle morning birdsong, faint curtains rustling in the breeze.
 VOICE: Một buổi sáng nắng nhẹ, chú cún nhỏ thức dậy đầy hào hứng bên khung cửa sổ.
+AUDIO: Giọng kể chuyện ấm áp vui tươi, nhấn nhẹ "đầy hào hứng" · SFX: tiếng chân trên sàn gỗ, chim hót sớm.
 
 SCENE 2: Chạy trên thảm cỏ xanh
-Tracking low-angle shot of the golden retriever puppy happily running across a lush green park lawn, ears bouncing, soft golden morning sunlight, joyful natural ambience.
+[0-4s] Low-angle tracking shot racing beside the golden retriever puppy as it bounds joyfully across a dewy green park lawn, ears flopping in rhythm and tiny water droplets kicking up from the grass. [4-8s] Camera arcs smoothly around its front as the puppy leaps over a fallen twig, tongue out in excitement, sunlight flaring softly through swaying park trees.
+AUDIO & VIETNAMESE VOICE: Lively upbeat Vietnamese narrator voice-over, energetic airy pacing: "Ra ngoài công viên, chú chạy tung tăng trên bãi cỏ xanh mướt." SFX: quick soft pawsteps on wet grass, happy panting, rustling leaves, warm daylight park ambience.
 VOICE: Ra ngoài công viên, chú chạy tung tăng trên bãi cỏ xanh mướt.
+AUDIO: Giọng dẫn nhịp nhanh hào hứng · SFX: bước chạy trên cỏ ướt, tiếng thở vui vẻ, gió lá cây.
 
 SCENE 3: Khám phá bông hoa vàng
-Close-up cinematic shot of the puppy gently sniffing a yellow dandelion flower while a white butterfly flutters nearby, soft bokeh background, gentle breeze.
+[0-4s] Intimate handheld close-up pushing gently toward the puppy as it slows down, lowers its wet nose to sniff a trembling yellow dandelion, whiskers twitching and eyes narrowing in wonder. [4-8s] A white butterfly flutters into frame and lands on a nearby petal; the puppy freezes playfully for a beat, then tilts its head sharply to follow the butterfly taking flight into golden bokeh.
+AUDIO & VIETNAMESE VOICE: Soft whimsical Vietnamese narrator voice-over, slight curious pause after "Bỗng nhiên": "Bỗng nhiên... chú dừng lại tò mò ngắm nhìn một chú bướm nhỏ đậu trên cành hoa." SFX: soft sniffing breath, delicate fluttering breeze, gentle acoustic chime undertone.
 VOICE: Bỗng nhiên, chú dừng lại tò mò ngắm nhìn một chú bướm nhỏ đậu trên cành hoa.
+AUDIO: Giọng kể nhẹ nhàng tò mò, ngắt nhịp sau "Bỗng nhiên" · SFX: tiếng khịt mũi nhẹ, gió thoảng.
 """
 
-T2V_GUIDE_TEXT = """HƯỚNG DẪN SỬ DỤNG NHANH — LUỒNG 0 ĐỒNG: YOUTUBE → MUSE.AI / FLOW → DORA STUDIO
+T2V_GUIDE_TEXT = """HƯỚNG DẪN SỬ DỤNG NHANH — KỊCH BẢN ĐẠO DIỄN CHO MUSE.AI / GOOGLE FLOW (0 ĐỒNG)
 
-Quy trình chuẩn (an toàn tài khoản 100%, không cần chia sẻ mật khẩu/cookie):
+Quy trình chuẩn (an toàn tài khoản 100%, không chia sẻ mật khẩu/cookie):
 
-BƯỚC 1 · Chuẩn bị AI đọc kịch bản (chỉ làm 1 lần)
-• Chuyển sang tab "🎙 Dịch & Lồng tiếng", chọn Gemini (hoặc Groq) và nhập API Key miễn phí.
-• Chọn giọng đọc tiếng Việt bạn thích (Edge Neural miễn phí, Piper Offline, FPT.AI hoặc Viettel AI).
+BƯỚC 1 · Chuẩn bị AI Đạo diễn (chỉ làm 1 lần)
+• Vào mục "AI & Xuất Video → Bộ dịch AI", chọn Google Gemini (miễn phí) hoặc Groq và dán API Key.
+• Với link YouTube bị hạn chế tải cục bộ, DoRa tự dùng Gemini đọc trực tiếp link YouTube không cần cookies.
 
-BƯỚC 2 · Dán link YouTube → AI tự chia cảnh & viết lời dẫn Việt
-• Quay lại tab "🎬 Text → Video AI".
-• Dán link YouTube (hoặc bấm "File" chọn video máy) → chọn Số cảnh, Phong cách, Tỷ lệ (16:9 / 9:16), Thời lượng (ví dụ 8s cho Google Flow, 10s–15s cho muse.ai).
-• Bấm "✨ Đọc kịch bản & Chia cảnh".
-• DoRa sẽ tự tạo:
-  - Mô tả nhân vật đồng nhất ([CHARACTERS Description])
-  - Prompt tiếng Anh điện ảnh cho từng cảnh (SCENE 1..N)
-  - Lời dẫn tiếng Việt tự nhiên cho từng cảnh (bạn có thể sửa trực tiếp trên từng card!).
+BƯỚC 2 · Dán link YouTube → AI viết kịch bản Đạo diễn theo từng nhịp giây
+• Vào mục "Text → Video AI", chọn chế độ âm thanh ngay trên thanh công cụ:
+  - 🎙 Muse tạo giọng & SFX (Khuyên dùng): Prompt có đủ nhịp chuyển động [0-3s] [3-6s]..., góc máy, biểu cảm nhân vật, lời thoại tiếng Việt kèm chỉ đạo nhấn nhá/âm điệu/khẩu hình + âm thanh môi trường SFX. Khi ghép MP4, DoRa giữ nguyên 100% giọng gốc của Muse và gắn thêm phụ đề Việt nếu bật!
+  - 🔊 DoRa lồng tiếng: Prompt tập trung 100% hình ảnh chuyển động điện ảnh + SFX nền (không thoại đè), sau đó DoRa tự lồng giọng Việt từ Phòng Giọng nói (VieNeu Clone / Edge / Piper).
+• Chọn Thời lượng mỗi cảnh (khuyên dùng 8s–15s trên muse.ai / Google Flow để video chuyển động mượt, tránh bị đơ khung hình).
+• Bấm "✦ Chia cảnh AI" (hoặc bấm "✦ Chuốt Đạo diễn" để nâng cấp các cảnh sẵn có thành kịch bản chuyển động mượt).
 
-BƯỚC 3 · Copy prompt sạch sang muse.ai / Google Flow / PixVerse tạo video
-• Bấm "🌐 Mở muse.ai" (hoặc mở Google Flow / PixVerse đã đăng nhập sẵn trên trình duyệt của bạn).
-• Trên từng card cảnh, bấm nút "📋 Copy" — DoRa tự ghép sẵn Tiền tố + Mô tả nhân vật + Prompt tiếng Anh SẠCH (tuyệt đối không dính dòng VOICE tiếng Việt).
-• Hoặc bấm "📋 Prompt sạch" để xuất toàn bộ prompt sạch ra file .txt.
-• Dán prompt sang muse.ai tạo video rồi tải từng clip MP4 về máy (nên lưu vào chung 1 thư mục, hoặc đặt tên scene_1.mp4, scene_2.mp4... — nếu tải liên tiếp từ trình duyệt, DoRa cũng tự nhận theo thứ tự thời gian tải!).
+BƯỚC 3 · Copy prompt Đạo diễn sang muse.ai / Google Flow tạo video
+• Bấm "Mở muse.ai" (hoặc "Flow") đã đăng nhập sẵn trên trình duyệt của bạn.
+• Trên từng card cảnh, bấm "📋 Copy Prompt" — DoRa tự lọc CHỈ giữ những nhân vật xuất hiện trong cảnh đó (không nhồi thừa nhân vật gây đứng hình!), kèm đầy đủ kịch bản chuyển động + chỉ đạo giọng thoại & SFX.
+• Dán prompt sang muse.ai tạo video rồi tải từng clip MP4 về chung 1 thư mục (đặt tên scene_1.mp4, scene_2.mp4... hoặc tải theo đúng thứ tự cảnh).
 
-BƯỚC 4 · Nạp clip về DoRa → Tự lồng tiếng Việt + Phụ đề + Ghép MP4
-• Cách nhanh (nhiều clip): Bấm "📥 Nạp clip" → chọn tất cả các file MP4 vừa tải (hoặc chọn thư mục) → DoRa tự xếp đúng vào từng cảnh SCENE 1..N.
-• Cách lẻ / đổi từng cảnh: Bấm "📂 Clip" ngay trên card cảnh đó.
-• Mẹo Hybrid 0 đồng cho video dài: Cảnh mở đầu/cao trào nạp clip thật từ muse.ai / Google Flow; các cảnh còn lại chọn "Pollinations (Free)" rồi bấm "▶ Tạo API" (chọn CÓ để chỉ tạo cảnh còn thiếu!).
-• Bật:
-  ☑ Lồng Việt — DoRa tự căn độ dài khung hình cuối nếu lời đọc dài hơn clip, KHÔNG BAO GIỜ bị cắt cụt câu!
-  ☑ Phụ đề — tự chia câu dễ đọc, xuất kèm file subtitle_vi.srt.
-  ☑ Âm gốc (mặc định 25%) — giữ nhẹ tiếng hiệu ứng môi trường từ muse.ai phía sau giọng đọc Việt.
-• Bấm "🎬 Ghép & Xuất MP4" → DoRa xử lý trên bản sao tạm (KHÔNG làm hỏng file gốc bạn tải về) và xuất ra final_merged.mp4 + subtitle_vi.srt.
-• Bấm "▶ Xem kết quả" hoặc "Thư mục" ở góc trên phải để kiểm tra thành quả!
-
-XỬ LÝ LỖI THƯỜNG GẶP
-• Clip tải về bị báo "tệp không hợp lệ": Kiểm tra lại file đã tải xong hoàn toàn chưa (không phải file .crdownload hoặc file 0 KB).
-• Giọng Edge Neural đôi lúc quá tải: DoRa tự động dự phòng sang giọng Edge khác hoặc Piper Offline.
-• Muốn đổi giọng đọc hoặc sửa lỗi chính tả lời dẫn: Sửa ngay trên card rồi bấm lại "🎬 Ghép & Xuất MP4" — không cần tải lại clip!
+BƯỚC 4 · Nạp clip về DoRa → Ghép MP4 hoàn chỉnh + Phụ đề Việt
+• Bấm "Nạp clip về" → chọn tất cả clip MP4 vừa tải → DoRa tự khớp đúng Cảnh 01..N.
+• Nếu dùng chế độ "🎙 Muse tạo giọng & SFX": DoRa giữ 100% âm thanh + giọng nói gốc từ Muse AI và chỉ ghép liền mạch + gắn phụ đề Việt sắc nét.
+• Nếu dùng chế độ "🔊 DoRa lồng tiếng": DoRa tự đọc lời thoại Việt bằng giọng bạn chọn, tự kéo êm khung hình cuối nếu lời đọc dài hơn clip.
+• Bấm "Ghép MP4" → xuất ra final_merged.mp4 + subtitle_vi.srt mà KHÔNG làm hỏng file gốc bạn tải về!
 """
 
 
@@ -170,6 +164,7 @@ class SceneCard:
     title: str = ''
     prompt: str = ''
     narration: str = ''
+    voice_direction: str = ''
     duration: int = 8
     status: str = 'Chưa chạy'
     video_path: str = ''
@@ -180,6 +175,7 @@ class SceneCard:
             'title': self.title,
             'prompt': self.prompt,
             'narration': self.narration,
+            'voice_direction': self.voice_direction,
             'duration': int(self.duration),
             'status': self.status,
             'video_path': self.video_path,
@@ -196,6 +192,7 @@ class SceneCard:
             title=str(raw.get('title') or '').strip(),
             prompt=str(raw.get('prompt') or '').strip(),
             narration=str(raw.get('narration') or '').strip(),
+            voice_direction=str(raw.get('voice_direction') or '').strip(),
             duration=dur,
             status=str(raw.get('status') or 'Chưa chạy').strip(),
             video_path=str(raw.get('video_path') or '').strip(),
@@ -215,6 +212,7 @@ class StoryboardProject:
     auto_merge: bool = True
     add_narration: bool = True
     burn_subtitles: bool = True
+    native_voice_prompt: bool = True
     orig_audio_vol: float = 0.25
     source_url: str = ''
     source_title: str = ''
@@ -225,7 +223,7 @@ def default_t2v_settings() -> dict:
     return {
         'provider': 'gemini_omni',
         'aspect_ratio': '16:9',
-        'duration': 6,
+        'duration': 8,
         'resolution': '720p',
         'visual_style': 'cinematic',
         'scene_count': 'Tự động',
@@ -233,6 +231,7 @@ def default_t2v_settings() -> dict:
         'auto_merge': True,
         'add_narration': True,
         'burn_subtitles': True,
+        'native_voice_prompt': True,
         'orig_audio_vol': 0.25,
         'output': str(Path.home() / 'DoRaStudio' / 'TextToVideo'),
         'providers': {k: dict(v) for k, v in T2V_PROVIDER_DEFAULTS.items()},
@@ -263,7 +262,7 @@ def load_t2v_settings() -> dict:
         cfg['visual_style'] = 'cinematic'
     if isinstance(raw.get('duration'), int) and not isinstance(raw.get('duration'), bool) and 3 <= raw['duration'] <= 30:
         cfg['duration'] = raw['duration']
-    for key in ('auto_merge', 'add_narration', 'burn_subtitles'):
+    for key in ('auto_merge', 'add_narration', 'burn_subtitles', 'native_voice_prompt'):
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
     if isinstance(raw.get('orig_audio_vol'), (int, float)) and not isinstance(raw.get('orig_audio_vol'), bool):
@@ -307,9 +306,67 @@ _VOICE_LINE_RE = re.compile(
     r'^\s*(?:VOICE|NARRATION|LỜI\s*THOẠI|LỜI\s*DẪN)\s*[:：]\s*(.+)$',
     re.IGNORECASE,
 )
+_AUDIO_DIR_LINE_RE = re.compile(
+    r'^\s*(?:AUDIO|SFX|CHỈ\s*ĐẠO\s*GIỌNG|VOICE\s*DIRECTION)\s*[:：]\s*(.+)$',
+    re.IGNORECASE,
+)
+_CHAR_ENTRY_SPLIT_RE = re.compile(
+    r'(?:^|\n+|\.\s+)(?:[-•*]\s*)?(?=[^\n.:;]{1,36}:\s+)',
+)
+_STYLE_LABEL_RE = re.compile(
+    r'^(?:visual\s*style|style|phong\s*cách|setting|bối\s*cảnh|mood|lighting|cinematography|tone|world|environment)$',
+    re.IGNORECASE,
+)
+_STATIC_PHOTO_RE = re.compile(
+    r'\b(?:ultra-realistic\s+)?(?:cinematic\s+)?film\s+photography\b|\bstill\s+photograph(?:y)?\b',
+    re.IGNORECASE,
+)
 
 
-def parse_prompt_txt(text: str, *, default_duration: int = 6) -> tuple[str, list[SceneCard]]:
+def _select_scene_characters(characters: str, scene_text: str) -> str:
+    """Keep only characters actually appearing in this scene (plus Visual style) when >=2 named characters exist."""
+    raw = (characters or '').strip()
+    if not raw:
+        return ''
+    chunks = [c.strip().lstrip('-•*').strip() for c in _CHAR_ENTRY_SPLIT_RE.split(raw) if c and c.strip()]
+    named: list[tuple[str, str]] = []
+    styles: list[str] = []
+    other: list[str] = []
+    for chunk in chunks:
+        m = re.match(r'^([^\n.:;]{1,36}):\s+(.+)$', chunk, re.DOTALL)
+        if not m:
+            other.append(chunk)
+            continue
+        label = m.group(1).strip()
+        desc = m.group(2).strip()
+        if not desc:
+            continue
+        if _STYLE_LABEL_RE.match(label):
+            styles.append(f'{label}: {desc}')
+        else:
+            named.append((label, f'{label}: {desc}'))
+
+    # Only filter when there is a multi-character cast (>=2 named entries); single-character or unstructured text stays intact.
+    if len(named) < 2:
+        return raw
+
+    haystack = scene_text or ''
+    matched: list[str] = []
+    for name, entry in named:
+        pat = rf'(?<!\w){re.escape(name)}(?!\w)'
+        if re.search(pat, haystack, re.IGNORECASE):
+            matched.append(entry)
+
+    out_parts = [*matched, *styles, *other]
+    return '\n'.join(out_parts).strip()
+
+
+def _soften_static_photo_terms(text: str) -> str:
+    """Replace still-photography phrasing that biases video AI models into generating static frames."""
+    return _STATIC_PHOTO_RE.sub('live-action 35mm cinema motion footage', text)
+
+
+def parse_prompt_txt(text: str, *, default_duration: int = 8) -> tuple[str, list[SceneCard]]:
     """Parse Muse/DoRa multi-scene prompt .txt format into (characters_description, scenes)."""
     raw = (text or '').lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
     characters = ''
@@ -325,12 +382,14 @@ def parse_prompt_txt(text: str, *, default_duration: int = 6) -> tuple[str, list
     current_title = ''
     current_prompt: list[str] = []
     current_narration: list[str] = []
+    current_audio: list[str] = []
     found_header = False
 
     def flush():
-        nonlocal current_title, current_prompt, current_narration
+        nonlocal current_title, current_prompt, current_narration, current_audio
         p_text = '\n'.join(current_prompt).strip()
         n_text = ' '.join(current_narration).strip()
+        a_text = ' '.join(current_audio).strip()
         if p_text or current_title:
             idx = len(scenes) + 1
             title = current_title or f'SCENE {idx}'
@@ -338,11 +397,13 @@ def parse_prompt_txt(text: str, *, default_duration: int = 6) -> tuple[str, list
                 title=title,
                 prompt=p_text or title,
                 narration=n_text,
+                voice_direction=a_text,
                 duration=default_duration,
             ))
         current_title = ''
         current_prompt = []
         current_narration = []
+        current_audio = []
 
     for line in lines:
         hdr = _SCENE_HEADER_RE.match(line)
@@ -357,7 +418,12 @@ def parse_prompt_txt(text: str, *, default_duration: int = 6) -> tuple[str, list
             vm = _VOICE_LINE_RE.match(line)
             if vm:
                 current_narration.append(vm.group(1).strip())
-            elif line.strip() or current_prompt:
+                continue
+            am = _AUDIO_DIR_LINE_RE.match(line)
+            if am:
+                current_audio.append(am.group(1).strip())
+                continue
+            if line.strip() or current_prompt:
                 current_prompt.append(line.rstrip())
 
     if found_header:
@@ -371,18 +437,24 @@ def parse_prompt_txt(text: str, *, default_duration: int = 6) -> tuple[str, list
     for idx, blk in enumerate(blocks, 1):
         p_lines = []
         n_lines = []
+        a_lines = []
         for ln in blk.splitlines():
             vm = _VOICE_LINE_RE.match(ln)
             if vm:
                 n_lines.append(vm.group(1).strip())
-            else:
-                p_lines.append(ln.strip())
+                continue
+            am = _AUDIO_DIR_LINE_RE.match(ln)
+            if am:
+                a_lines.append(am.group(1).strip())
+                continue
+            p_lines.append(ln.strip())
         prompt_text = ' '.join(p_lines).strip()
         if prompt_text:
             scenes.append(SceneCard(
                 title=f'SCENE {idx}',
                 prompt=prompt_text,
                 narration=' '.join(n_lines).strip(),
+                voice_direction=' '.join(a_lines).strip(),
                 duration=default_duration,
             ))
     return characters, scenes
@@ -404,21 +476,43 @@ def export_prompt_txt(characters: str, scenes: list[SceneCard]) -> str:
             parts.append(card.prompt.strip())
         if card.narration.strip():
             parts.append(f'VOICE: {card.narration.strip()}')
+        if getattr(card, 'voice_direction', '').strip():
+            parts.append(f'AUDIO: {card.voice_direction.strip()}')
         parts.append('')
     return '\n'.join(parts).strip() + '\n'
 
 
-def compose_scene_prompt(card: SceneCard, *, characters: str = '', prefix: str = '') -> str:
+def compose_scene_prompt(
+    card: SceneCard,
+    *,
+    characters: str = '',
+    prefix: str = '',
+    filter_characters: bool = False,
+) -> str:
     bits: list[str] = []
     if prefix and prefix.strip():
         bits.append(prefix.strip())
-    if characters and characters.strip():
-        bits.append(f'Consistent characters & style: {characters.strip()}')
+    char_block = (characters or '').strip()
+    if char_block and filter_characters:
+        char_block = _select_scene_characters(char_block, f'{card.title}\n{card.prompt}\n{card.narration}')
+    if char_block:
+        bits.append(f'Consistent characters & style:\n{char_block}' if '\n' in char_block else f'Consistent characters & style: {char_block}')
     if card.prompt and card.prompt.strip():
         bits.append(card.prompt.strip())
     elif card.title and card.title.strip():
         bits.append(card.title.strip())
     return '\n'.join(bits).strip()
+
+
+def _strip_embedded_voice_section(prompt_text: str) -> str:
+    """Remove an embedded AUDIO & VIETNAMESE VOICE block when user explicitly wants a silent visual-only prompt."""
+    cleaned = re.sub(
+        r'\n*\s*AUDIO\s*&\s*VIETNAMESE\s*VOICE\s*[:：].*$',
+        '',
+        prompt_text or '',
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return cleaned.strip()
 
 
 def format_scene_prompt_for_web(
@@ -428,19 +522,65 @@ def format_scene_prompt_for_web(
     prefix: str = '',
     aspect_ratio: str = '',
     duration: int | None = None,
+    include_voice: bool = False,
 ) -> str:
-    """Format a clean visual prompt ready to paste into muse.ai, Google Flow, or PixVerse (never includes VOICE)."""
-    base = compose_scene_prompt(card, characters=characters, prefix=prefix)
+    """Format a director-grade prompt ready to paste into muse.ai, Google Flow, or PixVerse.
+
+    - Filters multi-character cast blocks so ONLY characters appearing in this scene are included.
+    - Replaces static 'film photography' phrasing with live-action motion phrasing.
+    - When include_voice=True, embeds native Vietnamese dialogue/narration, vocal delivery/emphasis & Foley SFX direction.
+    - When include_voice=False, keeps a clean visual-only motion prompt (never leaks VOICE lines).
+    """
+    prompt_body = (card.prompt or '').strip()
+    if not include_voice:
+        prompt_body = _strip_embedded_voice_section(prompt_body)
+    prompt_body = _soften_static_photo_terms(prompt_body)
+    tmp_card = SceneCard(
+        title=card.title,
+        prompt=prompt_body,
+        narration=card.narration,
+        voice_direction=getattr(card, 'voice_direction', ''),
+        duration=card.duration,
+    )
+    char_clean = _soften_static_photo_terms(characters or '')
+    base = compose_scene_prompt(tmp_card, characters=char_clean, prefix=_soften_static_photo_terms(prefix or ''), filter_characters=True)
     if not base:
         return ''
+
+    if include_voice:
+        narr = (card.narration or '').strip()
+        vdir = (getattr(card, 'voice_direction', '') or '').strip()
+        prompt_low = prompt_body.lower()
+        narr_probe = narr[:28].lower() if narr else ''
+        narr_already_in_prompt = bool(narr_probe and narr_probe in prompt_low)
+        if narr and not narr_already_in_prompt:
+            audio_lines = ['AUDIO & VIETNAMESE VOICE DIRECTION:']
+            audio_lines.append(
+                f'- Spoken Vietnamese line (generate native natural Vietnamese speech directly in the video audio with authentic cadence, clear pronunciation, and emotional emphasis): "{narr}"'
+            )
+            if vdir:
+                audio_lines.append(f'- Vocal delivery, pacing & SFX: {vdir}')
+            else:
+                audio_lines.append(
+                    '- Vocal delivery & soundscape: Expressive cinematic Vietnamese voice (natural lip-sync if character speaks on camera, or warm evocative narrator voice-over), realistic pauses and inflection, layered with lifelike ambient atmosphere and Foley SFX synced to on-screen motion.'
+                )
+            base = f'{base}\n\n' + '\n'.join(audio_lines)
+        elif vdir and vdir[:24].lower() not in prompt_low:
+            base = f'{base}\nVOCAL & SFX DIRECTION: {vdir}'
+
     specs: list[str] = []
     if aspect_ratio in T2V_ASPECT_RATIOS:
         specs.append(f'Aspect ratio {aspect_ratio}')
     if isinstance(duration, int) and 3 <= duration <= 30:
-        specs.append(f'{duration}s shot')
-    if specs:
-        return f"{base}\n({', '.join(specs)}, no on-screen text or subtitles.)"
-    return base
+        specs.append(f'{duration}s continuous live-action motion shot')
+    else:
+        specs.append('continuous live-action motion shot')
+    if include_voice:
+        specs.append('fluid natural character & camera movement throughout with synchronized Vietnamese voice and ambient SFX')
+    else:
+        specs.append('fluid natural character & camera movement throughout, ambient SFX only without spoken dialogue')
+    specs.append('strictly NOT a static image or slideshow, no on-screen text or subtitles')
+    return f"{base}\n({', '.join(specs)}.)"
 
 
 def export_clean_prompts_txt(
@@ -448,11 +588,13 @@ def export_clean_prompts_txt(
     scenes: list[SceneCard],
     *,
     prefix: str = '',
+    aspect_ratio: str = '',
+    include_voice: bool = False,
 ) -> str:
-    """Export clean visual prompts ONLY (no VOICE narration lines) for muse.ai / Google Flow / Tool Muse."""
+    """Export Muse/Flow-ready prompts to .txt (supports both Director Native Voice mode and clean visual-only mode)."""
     parts: list[str] = []
-    char_clean = (characters or '').strip()
-    if char_clean:
+    char_clean = _soften_static_photo_terms((characters or '').strip())
+    if char_clean and not include_voice:
         parts.extend([
             '[CHARACTERS Description]',
             char_clean,
@@ -465,11 +607,21 @@ def export_clean_prompts_txt(
         if not _SCENE_HEADER_RE.match(title):
             title = f'SCENE {idx}: {title}' if title else f'SCENE {idx}'
         parts.append(title)
-        prompt_line = card.prompt.strip()
-        if pref and prompt_line:
-            parts.append(f'{pref} {prompt_line}')
-        elif prompt_line:
-            parts.append(prompt_line)
+        if include_voice:
+            parts.append(format_scene_prompt_for_web(
+                card,
+                characters=char_clean,
+                prefix=pref,
+                aspect_ratio=aspect_ratio,
+                duration=int(card.duration or 8),
+                include_voice=True,
+            ))
+        else:
+            prompt_line = _soften_static_photo_terms(_strip_embedded_voice_section(card.prompt.strip()))
+            if pref and prompt_line:
+                parts.append(f'{_soften_static_photo_terms(pref)} {prompt_line}')
+            elif prompt_line:
+                parts.append(prompt_line)
         parts.append('')
     return '\n'.join(parts).strip() + '\n'
 
@@ -608,6 +760,7 @@ def save_t2v_project(path: Path, project: StoryboardProject) -> Path:
         'auto_merge': project.auto_merge,
         'add_narration': project.add_narration,
         'burn_subtitles': project.burn_subtitles,
+        'native_voice_prompt': bool(project.native_voice_prompt),
         'orig_audio_vol': float(project.orig_audio_vol),
         'source_url': project.source_url,
         'source_title': project.source_title,
@@ -643,6 +796,7 @@ def load_t2v_project(path: Path) -> StoryboardProject:
         auto_merge=bool(raw.get('auto_merge', True)),
         add_narration=bool(raw.get('add_narration', True)),
         burn_subtitles=bool(raw.get('burn_subtitles', True)),
+        native_voice_prompt=bool(raw.get('native_voice_prompt', True)),
         orig_audio_vol=orig_vol,
         source_url=str(raw.get('source_url') or ''),
         source_title=str(raw.get('source_title') or ''),
@@ -904,28 +1058,80 @@ def _fetch_youtube_oembed_title(url: str) -> str:
     return ''
 
 
-def _storyboard_system_prompt(scene_count: str, visual_style: str, aspect_ratio: str, target_duration: int) -> str:
+def _timeline_beats_guide(target_duration: int) -> str:
+    dur = max(4, min(30, int(target_duration or 8)))
+    if dur <= 6:
+        mid = max(2, dur // 2)
+        return f'2 nhịp chuyển động liên tục: [0-{mid}s] ... [{mid}-{dur}s] ...'
+    if dur <= 12:
+        b1 = max(2, round(dur * 0.32))
+        b2 = max(b1 + 2, round(dur * 0.68))
+        return f'3 nhịp chuyển động liên tục: [0-{b1}s] ... [{b1}-{b2}s] ... [{b2}-{dur}s] ...'
+    if dur <= 20:
+        step = dur // 4
+        return f'4 nhịp chuyển động liên tục: [0-{step}s] ... [{step}-{step * 2}s] ... [{step * 2}-{step * 3}s] ... [{step * 3}-{dur}s] ...'
+    step = dur // 5
+    return f'5 nhịp chuyển động liên tục: [0-{step}s] ... [{step}-{step * 2}s] ... [{step * 2}-{step * 3}s] ... [{step * 3}-{step * 4}s] ... [{step * 4}-{dur}s] ...'
+
+
+def _storyboard_system_prompt(
+    scene_count: str,
+    visual_style: str,
+    aspect_ratio: str,
+    target_duration: int,
+    *,
+    native_voice: bool = True,
+) -> str:
     style_name, style_desc = T2V_VISUAL_STYLES.get(visual_style, T2V_VISUAL_STYLES['cinematic'])
+    dur = max(4, min(30, int(target_duration or 8)))
     if str(scene_count).strip().isdigit():
         count_rule = f'Chia thành ĐÚNG {int(scene_count)} cảnh (SCENE 1 đến SCENE {int(scene_count)}).'
     else:
-        count_rule = 'Tự chọn số cảnh hợp lý từ 5 đến 10 cảnh theo diễn biến nội dung (mỗi cảnh tương ứng 1 nhịp truyện rõ ràng).'
-    est_words = max(10, min(95, round(int(target_duration) * 3.0)))
+        count_rule = 'Tự chọn số cảnh hợp lý từ 5 đến 10 cảnh theo diễn biến nội dung (mỗi cảnh là một phân đoạn điện ảnh trọn vẹn, nối mạch truyện tự nhiên).'
+    est_words = max(10, min(80, round(dur * 2.6)))
+    beats_guide = _timeline_beats_guide(dur)
+
+    if native_voice:
+        voice_rules = (
+            '4. CHỈ ĐẠO GIỌNG THOẠI TIẾNG VIỆT & ÂM THANH TRỰC TIẾP TRONG VIDEO (BẮT BUỘC cho Muse AI / Veo 3 / Flow):\n'
+            '   - Ở cuối mỗi trường "prompt", LUÔN thêm đúng khối:\n'
+            '     AUDIO & VIETNAMESE VOICE: <Mô tả rõ AI ĐANG NÓI bằng tiếng Anh: nhân vật nói trực tiếp trên khung hình khớp khẩu hình (on-screen character dialogue with natural lip-sync) HAY giọng dẫn chuyện điện ảnh (expressive Vietnamese narrator voice-over), giới tính/độ tuổi/vùng miền (Northern/Southern Vietnamese), sắc thái cảm xúc, nhịp nhanh/chậm, chỗ ngắt nghỉ (...) và nhấn mạnh từ khóa nào>: "<Nguyên văn lời thoại / lời dẫn tiếng Việt>" SFX: <Âm thanh hiện trường Foley & tiếng môi trường khớp từng chuyển động hình ảnh + nhạc nền tinh tế>.\n'
+            '   - Ví dụ chuẩn:\n'
+            '     AUDIO & VIETNAMESE VOICE: Lục speaks directly on screen with natural lip-sync in a low, urgent Northern Vietnamese male whisper, pausing slightly after "anh" and stressing "đừng quay lại": "Mận, nắm chặt tay anh... đi chậm thôi, đừng quay lại nhìn." SFX: wet footsteps crunching on hillside gravel, night wind rustling wild grass, soft snap of mimosa leaves folding shut, Mận\'s trembling breath, faint eerie đàn bầu drone.\n'
+            '   - Trường "voice_direction": tóm tắt ngắn bằng TIẾNG VIỆT cách nhấn nhá giọng & SFX để người dùng đọc nhanh trên thẻ cảnh (ví dụ: "Lục thì thầm gấp gáp, ngắt sau \'anh\', nhấn \'đừng quay lại\' · SFX: gió đêm, bước chân sỏi, lá khép").\n'
+        )
+    else:
+        voice_rules = (
+            '4. CHẾ ĐỘ HÌNH ẢNH THUẦN + SFX NỀN (không tạo giọng nói đè vì DoRa sẽ lồng tiếng Việt riêng):\n'
+            '   - Ở cuối mỗi trường "prompt", thêm 1 dòng ngắn "AMBIENT SFX: <âm thanh môi trường & tiếng động Foley khớp hành động, tuyệt đối không có giọng nói/hội thoại>".\n'
+            '   - Trường "voice_direction": ghi chú ngắn tiếng Việt về nhịp cảm xúc để người dùng tham khảo khi lồng tiếng.\n'
+        )
+
     return (
-        'Bạn là đạo diễn hình ảnh (Storyboard Director) chuyên chuyển hóa kịch bản video thành chuỗi prompt tạo video AI điện ảnh.\n'
+        'Bạn là ĐẠO DIỄN ĐIỆN ẢNH & CHUYÊN GIA PROMPT VIDEO AI (Muse AI / Veo 3 / Google Flow / Kling) đẳng cấp điện ảnh.\n'
         f'Phong cách hình ảnh mục tiêu ({style_name}): {style_desc}\n'
-        f'Tỷ lệ khung hình: {aspect_ratio}. Thời lượng mỗi cảnh gợi ý: {target_duration} giây.\n'
-        'Quy tắc bắt buộc:\n'
+        f'Tỷ lệ khung hình: {aspect_ratio}. Thời lượng mỗi cảnh: {dur} giây.\n\n'
+        'NGUYÊN TẮC TỐI THƯỢNG — TUYỆT ĐỐI KHÔNG TẠO VIDEO ẢNH TĨNH / SLIDESHOW:\n'
+        '• CẤM TUYỆT ĐỐI các từ gợi ảnh tĩnh như "film photography", "photograph", "photo", "still image", "portrait of", "picture of".\n'
+        '• MỌI CẢNH PHẢI LÀ CẢNH QUAY CHUYỂN ĐỘNG LIÊN TỤC (live-action / animated motion) từ giây đầu đến giây cuối!\n'
+        f'• BẮT BUỘC viết trường "prompt" theo dạng KỊCH BẢN ĐẠO DIỄN CHIA NHỊP THỜI GIAN ({beats_guide}):\n'
+        '  - Mở đầu bằng chuyển động máy quay cụ thể (low-angle tracking shot, handheld follow-cam, slow dolly push-in, sweeping crane descent, smooth orbit, rack-focus reveal).\n'
+        '  - Mỗi nhịp mô tả hành động cơ thể sống động (bước chân, nắm tay, xoay người, rút vật, thở dốc), biểu cảm khuôn mặt chi tiết (ánh mắt liếc nhìn, cau mày, môi mấp máy, mồ hôi, run rẩy) và chuyển động vật lý môi trường (sương mù cuộn trôi, gió thổi vạt áo/tóc, ánh đèn dầu chập chờn, lá cây rung động phản ứng thật).\n'
+        '  - KHÔNG BAO GIỜ viết cảnh phong cảnh đứng yên không có chuyển động rõ rệt; nếu là cảnh thiết lập bối cảnh vẫn phải có vật thể/sương/gió/ánh sáng/bước chân chuyển động liên tục.\n\n'
+        'QUY TẮC ĐỊNH DẠNG BẮT BUỘC:\n'
         f'1. {count_rule}\n'
-        '2. Viết mục "characters_description" bằng TIẾNG ANH súc tích mô tả ngoại hình, tuổi, trang phục, bối cảnh và phong cách hình ảnh '
-        'cố định cho các nhân vật chính để giữ ĐỒNG NHẤT NHÂN VẬT xuyên suốt mọi cảnh.\n'
-        '3. Mỗi cảnh gồm:\n'
-        '   - "title": tiêu đề ngắn bằng tiếng Việt (ví dụ: "SCENE 1: Mở đầu tại khu rừng sương mù")\n'
-        '   - "prompt": prompt tạo video chi tiết bằng TIẾNG ANH (gồm góc máy, chuyển động camera, hành động nhân vật, bối cảnh, ánh sáng, không khí, hiệu ứng âm thanh) — tuyệt đối không dùng chữ hiển thị thừa trên màn hình.\n'
-        f'   - "narration": lời thuyết minh / lời thoại bằng TIẾNG VIỆT tự nhiên, giàu cảm xúc, dài khoảng {max(8, est_words - 6)}–{est_words + 4} từ để đọc vừa khớp {target_duration} giây.\n'
-        f'   - "duration": số giây nguyên (mặc định {target_duration}).\n'
-        '4. Chỉ xuất DUY NHẤT JSON hợp lệ theo cấu trúc:\n'
-        '{"video_title": "...", "characters_description": "...", "scenes": [{"title": "SCENE 1: ...", "prompt": "...", "narration": "...", "duration": 8}]}'
+        '2. Trường "characters_description" (TIẾNG ANH): viết MỖI NHÂN VẬT 1 DÒNG RIÊNG theo mẫu "Tên: tuổi, khuôn mặt, mái tóc, trang phục, đạo cụ đặc trưng." (giữ nguyên tên tiếng Việt của nhân vật nếu có) và dòng cuối là "Visual style: <mô tả phong cách điện ảnh chuyển động, không dùng từ photography>".\n'
+        '3. Trong mỗi cảnh:\n'
+        '   - "title": tiêu đề ngắn tiếng Việt (ví dụ: "SCENE 1: Bước chân đêm rằm trên đồi trinh nữ").\n'
+        '   - "prompt": kịch bản quay phim Đạo diễn bằng TIẾNG ANH chia rõ từng nhịp giây [0-Xs] [X-Ys]..., chỉ gọi tên các nhân vật THỰC SỰ xuất hiện trong cảnh đó (mô tả gọn trang phục/hành động để khớp nhân vật), biểu cảm, ánh sáng, chuyển động camera liên tục + khối âm thanh/thoại ở cuối.\n'
+        f'   - "narration": nguyên văn lời thoại hoặc lời thuyết minh bằng TIẾNG VIỆT tự nhiên, giàu kịch tính, dài khoảng {max(8, est_words - 6)}–{est_words + 4} từ để đọc vừa khớp {dur} giây (nếu có thoại nhân vật trong prompt thì trùng khớp hoàn toàn câu tiếng Việt đó).\n'
+        '   - "voice_direction": ghi chú chỉ đạo giọng & SFX ngắn gọn bằng tiếng Việt.\n'
+        f'   - "duration": số giây nguyên (mặc định {dur}).\n'
+        f'{voice_rules}'
+        '5. Chỉ xuất DUY NHẤT JSON hợp lệ theo đúng cấu trúc:\n'
+        '{"video_title": "...", "characters_description": "Name1: ...\\nName2: ...\\nVisual style: ...", '
+        f'"scenes": [{{"title": "SCENE 1: ...", "prompt": "[0-3s] ... [3-6s] ...\\n{"AUDIO & VIETNAMESE VOICE: ..." if native_voice else "AMBIENT SFX: ..."}", '
+        '"narration": "...", "voice_direction": "...", "duration": 8}]}'
     )
 
 
@@ -965,12 +1171,13 @@ def _parse_storyboard_json(
             title=raw_title,
             prompt=prompt,
             narration=str(item.get('narration') or '').strip(),
+            voice_direction=str(item.get('voice_direction') or item.get('audio_direction') or '').strip(),
             duration=dur,
         ))
     if not scenes:
         raise RuntimeError('AI không tạo được cảnh nào từ kịch bản này.')
     if log:
-        log(f'AI ({used}) đã chia xong {len(scenes)} cảnh storyboard sẵn sàng tạo video!')
+        log(f'AI Đạo diễn ({used}) đã chia xong {len(scenes)} cảnh kịch bản chuyển động sẵn sàng đưa sang Muse / Flow!')
     return video_title, characters, scenes
 
 
@@ -980,7 +1187,8 @@ def generate_storyboard_from_youtube_gemini(
     scene_count: str = 'Tự động',
     visual_style: str = 'cinematic',
     aspect_ratio: str = '16:9',
-    target_duration: int = 6,
+    target_duration: int = 8,
+    native_voice: bool = True,
     llm_model: str = '',
     llm_api_key: str = '',
     stop: Event | None = None,
@@ -991,9 +1199,12 @@ def generate_storyboard_from_youtube_gemini(
     if not is_youtube_url(cleaned):
         raise ValueError('URL không phải link YouTube công khai hợp lệ.')
     oembed_title = _fetch_youtube_oembed_title(cleaned)
-    sys_p = _storyboard_system_prompt(scene_count, visual_style, aspect_ratio, int(target_duration))
+    sys_p = _storyboard_system_prompt(
+        scene_count, visual_style, aspect_ratio, int(target_duration), native_voice=native_voice,
+    )
     usr_p = (
-        'Hãy xem và nghe toàn bộ nội dung video YouTube đính kèm, tóm tắt mạch truyện chính rồi chuyển thành storyboard nhiều cảnh '
+        'Hãy xem và nghe toàn bộ nội dung video YouTube đính kèm, nắm trọn cốt truyện, tâm lý từng nhân vật, thoại cao trào và bối cảnh, '
+        'rồi biên đạo thành kịch bản quay phim Đạo diễn nhiều cảnh chuyển động liên tục theo từng nhịp giây '
         f'(tỷ lệ {aspect_ratio}, mỗi cảnh khoảng {int(target_duration)} giây) theo đúng định dạng JSON đã yêu cầu.'
     )
     if oembed_title:
@@ -1016,7 +1227,8 @@ def generate_storyboard_from_script(
     scene_count: str = 'Tự động',
     visual_style: str = 'cinematic',
     aspect_ratio: str = '16:9',
-    target_duration: int = 6,
+    target_duration: int = 8,
+    native_voice: bool = True,
     llm_provider: str = 'gemini',
     llm_model: str = '',
     llm_base_url: str = '',
@@ -1024,7 +1236,7 @@ def generate_storyboard_from_script(
     stop: Event | None = None,
     log: Callable[[str], None] | None = None,
 ) -> tuple[str, list[SceneCard]]:
-    """Turn a raw video transcript into a consistent multi-scene visual storyboard using the configured LLM."""
+    """Turn a raw video transcript into a director-grade multi-scene storyboard using the configured LLM."""
     cleaned_script = (script_text or '').strip()
     if not cleaned_script:
         raise ValueError('Kịch bản đầu vào đang trống.')
@@ -1034,20 +1246,24 @@ def generate_storyboard_from_script(
             'Chức năng phân tích kịch bản chia cảnh cần bộ dịch AI (Gemini, Groq / OpenAI, hoặc Ollama Local) '
             'ở mục "AI & Xuất Video → Bộ dịch AI". Hãy chọn Gemini / Groq và nhập API key miễn phí.'
         )
-    sys_p = _storyboard_system_prompt(scene_count, visual_style, aspect_ratio, int(target_duration))
+    sys_p = _storyboard_system_prompt(
+        scene_count, visual_style, aspect_ratio, int(target_duration), native_voice=native_voice,
+    )
     usr_payload = {
         'video_title': (title or '')[:240],
         'aspect_ratio': aspect_ratio,
         'target_duration_sec': int(target_duration),
+        'native_vietnamese_voice_in_video': bool(native_voice),
         'script': cleaned_script[:14000],
     }
     usr_p = (
-        'Dựa vào kịch bản video sau, hãy xây dựng storyboard nhiều cảnh và trả về JSON:\n'
+        'Dựa vào kịch bản video sau, hãy biên đạo thành kịch bản quay phim Đạo diễn nhiều cảnh chuyển động liên tục (không ảnh tĩnh) '
+        'và trả về JSON:\n'
         + json.dumps(usr_payload, ensure_ascii=False)
     )
     ev = stop or Event()
     if log:
-        log(f'AI Đạo diễn ({prov}) · Đang phân tích kịch bản và chia cảnh storyboard…')
+        log(f'AI Đạo diễn ({prov}) · Đang biên đạo kịch bản chuyển động & chỉ đạo thoại cho từng cảnh…')
     if prov == 'gemini':
         raw, used = _call_gemini(sys_p, usr_p, llm_model, llm_api_key, ev, log, thinking_level='low')
     elif prov == 'openai':
@@ -1069,7 +1285,8 @@ def build_storyboard_from_source(
     scene_count: str = 'Tự động',
     visual_style: str = 'cinematic',
     aspect_ratio: str = '16:9',
-    target_duration: int = 6,
+    target_duration: int = 8,
+    native_voice: bool = True,
     llm_provider: str = 'gemini',
     llm_model: str = '',
     llm_base_url: str = '',
@@ -1080,7 +1297,7 @@ def build_storyboard_from_source(
     log: Callable[[str], None] | None = None,
     progress: Callable[[float, str], None] | None = None,
 ) -> tuple[str, str, list[SceneCard]]:
-    """Read script/video from YouTube or local file and divide into storyboard scenes.
+    """Read script/video from YouTube or local file and divide into director-grade storyboard scenes.
 
     For public YouTube links: tries fast caption/audio extraction first; if YouTube blocks local
     yt-dlp downloads (e.g. 'Sign in to confirm you're not a bot'), automatically falls back to
@@ -1116,6 +1333,7 @@ def build_storyboard_from_source(
                 visual_style=visual_style,
                 aspect_ratio=aspect_ratio,
                 target_duration=target_duration,
+                native_voice=native_voice,
                 llm_model=gem_model,
                 llm_api_key=gem_key,
                 stop=stop,
@@ -1129,7 +1347,7 @@ def build_storyboard_from_source(
         raise
 
     if progress:
-        progress(52.0, f'AI đang phân tích kịch bản "{title[:48]}" và chia cảnh…')
+        progress(52.0, f'AI Đạo diễn đang biên đạo kịch bản "{title[:44]}"…')
     chars, scenes = generate_storyboard_from_script(
         transcript,
         title=title,
@@ -1137,6 +1355,7 @@ def build_storyboard_from_source(
         visual_style=visual_style,
         aspect_ratio=aspect_ratio,
         target_duration=target_duration,
+        native_voice=native_voice,
         llm_provider=llm_provider,
         llm_model=llm_model,
         llm_base_url=llm_base_url,
@@ -1145,6 +1364,138 @@ def build_storyboard_from_source(
         log=log,
     )
     return title, chars, scenes
+
+
+def enhance_scenes_with_director_ai(
+    characters: str,
+    scenes: list[SceneCard],
+    *,
+    indices: list[int] | None = None,
+    visual_style: str = 'cinematic',
+    aspect_ratio: str = '16:9',
+    target_duration: int = 8,
+    native_voice: bool = True,
+    llm_provider: str = 'gemini',
+    llm_model: str = '',
+    llm_base_url: str = '',
+    llm_api_key: str = '',
+    stop: Event | None = None,
+    log: Callable[[str], None] | None = None,
+) -> tuple[str, list[SceneCard]]:
+    """Upgrade existing rough/static storyboard scenes into beat-by-beat Director Shot Scripts with Vietnamese voice & SFX."""
+    if not scenes:
+        raise ValueError('Chưa có cảnh nào trên Storyboard để nâng cấp.')
+    target_idxs = (
+        [i for i in indices if 0 <= i < len(scenes)]
+        if indices is not None
+        else list(range(len(scenes)))
+    )
+    if not target_idxs:
+        raise ValueError('Không tìm thấy cảnh hợp lệ để nâng cấp.')
+    prov = (llm_provider or 'gemini').strip().lower()
+    if prov == 'marian':
+        raise RuntimeError('Cần cấu hình Gemini, Groq/OpenAI hoặc Ollama trong "AI & Xuất Video → Bộ dịch AI" để chuốt kịch bản Đạo diễn.')
+
+    style_name, style_desc = T2V_VISUAL_STYLES.get(visual_style, T2V_VISUAL_STYLES['cinematic'])
+    dur = max(4, min(30, int(target_duration or 8)))
+    beats_guide = _timeline_beats_guide(dur)
+    voice_block = (
+        'BẮT BUỘC cuối mỗi "prompt" có khối AUDIO & VIETNAMESE VOICE: chỉ rõ nhân vật thoại khớp khẩu hình hay giọng dẫn chuyện Việt, '
+        'giới tính/độ tuổi/vùng miền, nhịp nhấn nhá/ngắt nghỉ, nguyên văn câu thoại tiếng Việt trong ngoặc kép "...", và SFX hiện trường chi tiết. '
+        'Đồng thời viết "voice_direction" tóm tắt ngắn tiếng Việt.'
+        if native_voice else
+        'Chế độ hình ảnh thuần: cuối mỗi "prompt" chỉ có dòng AMBIENT SFX (tiếng động môi trường khớp chuyển động, không có lời thoại).'
+    )
+    sys_p = (
+        'Bạn là ĐẠO DIỄN ĐIỆN ẢNH bậc thầy chuyên viết lại các prompt video AI đang bị tĩnh/khô cứng thành kịch bản quay phim sống động cho Muse AI / Veo 3 / Flow.\n'
+        f'Phong cách ({style_name}): {style_desc}\n'
+        f'Tỷ lệ: {aspect_ratio} · Thời lượng mục tiêu mỗi cảnh: {dur}s ({beats_guide}).\n'
+        'Quy tắc:\n'
+        '1. Giữ nguyên ĐÚNG số lượng và thứ tự các cảnh được gửi vào (trả về đúng "index" tương ứng).\n'
+        '2. Xóa bỏ hoàn toàn từ gợi ảnh tĩnh ("film photography", "photo", "still"). Biến mỗi cảnh thành chuỗi chuyển động vật lý thật, góc máy chuyển động mượt (tracking/dolly/handheld/push-in), biểu cảm gương mặt sống động, ánh sáng và bối cảnh có hồn.\n'
+        '3. Chuẩn hóa "characters_description" về dạng MỖI NHÂN VẬT 1 DÒNG ("Tên: ngoại hình, tuổi, trang phục, đạo cụ.") + dòng cuối "Visual style: ...".\n'
+        f'4. {voice_block}\n'
+        '5. Giữ đúng cốt truyện và cải thiện lời thoại tiếng Việt "narration" cho tự nhiên, giàu cảm xúc điện ảnh.\n'
+        '6. Chỉ xuất JSON hợp lệ: {"characters_description": "...", "scenes": [{"index": 0, "title": "...", "prompt": "...", "narration": "...", "voice_direction": "...", "duration": 8}]}'
+    )
+    usr_payload = {
+        'characters_description': (characters or '').strip(),
+        'scenes': [
+            {
+                'index': idx,
+                'title': scenes[idx].title,
+                'prompt': scenes[idx].prompt,
+                'narration': scenes[idx].narration,
+                'voice_direction': getattr(scenes[idx], 'voice_direction', ''),
+                'duration': int(scenes[idx].duration or dur),
+            }
+            for idx in target_idxs
+        ],
+    }
+    usr_p = 'Hãy chuốt lại các cảnh sau thành Kịch bản Đạo diễn chuyển động mượt chuẩn Muse AI:\n' + json.dumps(usr_payload, ensure_ascii=False)
+    ev = stop or Event()
+    if log:
+        log(f'AI Đạo diễn ({prov}) · Đang nâng cấp {len(target_idxs)} cảnh sang chuẩn Kịch bản Đạo diễn Muse AI…')
+    if prov == 'gemini':
+        raw, used = _call_gemini(sys_p, usr_p, llm_model, llm_api_key, ev, log, thinking_level='low')
+    elif prov == 'openai':
+        raw, used = _call_openai_compat(sys_p, usr_p, llm_model, llm_base_url, llm_api_key, ev, log)
+    elif prov == 'ollama':
+        raw, used = _call_ollama(sys_p, usr_p, llm_model, llm_base_url, ev, log)
+    else:
+        raise RuntimeError(f'Bộ AI không được hỗ trợ: {prov}')
+
+    text = _extract_json_text(raw)
+    data = _loads_lenient_json(text)
+    if not isinstance(data, dict):
+        s_i, e_i = text.find('{'), text.rfind('}')
+        if 0 <= s_i < e_i:
+            data = _loads_lenient_json(text[s_i:e_i + 1])
+    if not isinstance(data, dict) or not isinstance(data.get('scenes'), list):
+        raise RuntimeError('AI không trả về kịch bản nâng cấp hợp lệ. Hãy thử lại.')
+
+    new_chars = str(data.get('characters_description') or data.get('characters') or '').strip() or characters
+    updated = [SceneCard.from_dict(s.to_dict()) for s in scenes]
+    by_idx = {}
+    for pos, item in enumerate(data['scenes']):
+        if not isinstance(item, dict):
+            continue
+        idx_val = item.get('index')
+        if isinstance(idx_val, int) and idx_val in target_idxs:
+            by_idx[idx_val] = item
+        elif pos < len(target_idxs):
+            by_idx[target_idxs[pos]] = item
+
+    changed = 0
+    for idx in target_idxs:
+        item = by_idx.get(idx)
+        if not item:
+            continue
+        p_txt = str(item.get('prompt') or '').strip()
+        if p_txt:
+            updated[idx].prompt = p_txt
+            changed += 1
+        t_txt = str(item.get('title') or '').strip()
+        if t_txt:
+            updated[idx].title = t_txt if _SCENE_HEADER_RE.match(t_txt) else f'SCENE {idx + 1}: {t_txt}'
+        n_txt = str(item.get('narration') or '').strip()
+        if n_txt:
+            updated[idx].narration = n_txt
+        v_txt = str(item.get('voice_direction') or item.get('audio_direction') or '').strip()
+        if v_txt:
+            updated[idx].voice_direction = v_txt
+        try:
+            d_val = int(item.get('duration') or updated[idx].duration or dur)
+            if 3 <= d_val <= 30:
+                updated[idx].duration = d_val
+        except (TypeError, ValueError):
+            pass
+
+    if not changed:
+        raise RuntimeError('Không nhận được nội dung cảnh nâng cấp từ AI.')
+    if log:
+        log(f'✓ AI Đạo diễn ({used}) đã nâng cấp {changed} cảnh sang kịch bản chuyển động + chỉ đạo thoại!')
+    return new_chars, updated
 
 
 def _download_binary(url: str, dest: Path, *, headers: dict[str, str] | None = None, stop: Event | None = None, timeout: int = 180) -> Path:

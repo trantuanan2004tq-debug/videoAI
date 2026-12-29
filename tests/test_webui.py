@@ -301,7 +301,54 @@ class WebUIServerTests(unittest.TestCase):
         self.assertEqual(st['progress'], 0.0)
         self.assertIn('YouTube chặn IP tạm thời', st['status'])
 
+    def test_t2v_director_voice_mode_and_enhance_endpoint(self):
+        self.backend.update_settings({
+            'translator': 'gemini',
+            'providers': {'gemini': {'api_key': 'fake-key'}},
+        })
+        self._req('/api/t2v/settings', method='POST', body={
+            'native_voice_prompt': True, 'add_narration': False, 'orig_audio_vol': 1.0, 'duration': 10,
+        })
+        self._req('/api/t2v/sync', method='POST', body={
+            'characters': 'Lục: 26yo man in blue vest.\nMận: 20yo woman in brown tunic.\nTám Cân: man in fedora.\nVisual style: Live-action 35mm cinema.',
+            'scenes': [{
+                'title': 'SCENE 1: Đồi đêm',
+                'prompt': '[0-5s] Tracking shot of Lục guiding Mận up a misty hill.',
+                'narration': 'Đi cẩn thận nhé Mận.',
+                'voice_direction': "Lục thì thầm ấm áp, nhấn 'cẩn thận' · SFX: gió đêm",
+                'duration': 10,
+            }],
+        })
+        with mock.patch('webui._clipboard_set', return_value=True):
+            _, _, cp_raw = self._req('/api/t2v/scene/copy', method='POST', body={'index': 0})
+        cp = json.loads(cp_raw)
+        self.assertTrue(cp['include_voice'])
+        self.assertIn('Lục:', cp['text'])
+        self.assertNotIn('Tám Cân:', cp['text'])
+        self.assertIn('Đi cẩn thận nhé Mận.', cp['text'])
+        self.assertIn('AUDIO & VIETNAMESE VOICE DIRECTION:', cp['text'])
+
+        # Enhance endpoint upgrades scene asynchronously
+        upgraded = [t2v.SceneCard(
+            title='SCENE 1: Đồi đêm nâng cấp',
+            prompt='[0-5s] Fluid tracking shot... [5-10s] Push-in close-up...\nAUDIO & VIETNAMESE VOICE: Lục whispers: "Đi cẩn thận nhé Mận."',
+            narration='Đi cẩn thận nhé Mận.',
+            voice_direction='Lục thì thầm · SFX: lá cây',
+            duration=10,
+        )]
+        with mock.patch('webui.enhance_scenes_with_director_ai', return_value=('Lục: updated', upgraded)):
+            status, _, raw = self._req('/api/t2v/enhance', method='POST', body={'indices': [0]})
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(raw)['started'])
+            if self.backend.t2v_worker:
+                self.backend.t2v_worker.join(timeout=3.0)
+        st = self.backend.get_state()['t2v']
+        self.assertFalse(st['busy'])
+        self.assertFalse(st['failed'])
+        self.assertEqual(st['scenes'][0]['voice_direction'], 'Lục thì thầm · SFX: lá cây')
+
 
 if __name__ == '__main__':
     unittest.main()
+
 
