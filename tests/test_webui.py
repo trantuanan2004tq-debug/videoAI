@@ -326,14 +326,25 @@ class WebUIServerTests(unittest.TestCase):
         self.assertIn('Lục:', cp['text'])
         self.assertNotIn('Tám Cân:', cp['text'])
         self.assertIn('Đi cẩn thận nhé Mận.', cp['text'])
-        self.assertIn('AUDIO & VIETNAMESE VOICE DIRECTION:', cp['text'])
+        self.assertIn('1. Scene Context:', cp['text'])
+        self.assertIn('7. Voice & Sound Direction:', cp['text'])
+        self.assertIn('9. Negative Constraints:', cp['text'])
+        self.assertIn('10. Technical Specifications:', cp['text'])
+        self.assertEqual(cp['audit']['sections_found'], 10)
+        self.assertTrue(cp['audit']['passed'])
 
-        # Enhance endpoint upgrades scene asynchronously
+        # State exposes live Quality Audit metadata for every scene card
+        st_before = self.backend.get_state()['t2v']
+        self.assertIn('audit', st_before['scenes'][0])
+        self.assertFalse(st_before['scenes'][0]['audit']['passed'])  # raw 1-line prompt not yet 10 sections
+
+        # Enhance endpoint upgrades scene asynchronously to full 10-section prompt -> passes audit!
+        _, sample_scenes = t2v.parse_prompt_txt(t2v.SAMPLE_PROMPT_TEMPLATE, default_duration=10)
         upgraded = [t2v.SceneCard(
             title='SCENE 1: Đồi đêm nâng cấp',
-            prompt='[0-5s] Fluid tracking shot... [5-10s] Push-in close-up...\nAUDIO & VIETNAMESE VOICE: Lục whispers: "Đi cẩn thận nhé Mận."',
-            narration='Đi cẩn thận nhé Mận.',
-            voice_direction='Lục thì thầm · SFX: lá cây',
+            prompt=sample_scenes[0].prompt,
+            narration=sample_scenes[0].narration,
+            voice_direction='Thuyết minh ngoài khung hình · SFX: lá cây',
             duration=10,
         )]
         with mock.patch('webui.enhance_scenes_with_director_ai', return_value=('Lục: updated', upgraded)):
@@ -345,10 +356,13 @@ class WebUIServerTests(unittest.TestCase):
         st = self.backend.get_state()['t2v']
         self.assertFalse(st['busy'])
         self.assertFalse(st['failed'])
-        self.assertEqual(st['scenes'][0]['voice_direction'], 'Lục thì thầm · SFX: lá cây')
+        self.assertEqual(st['scenes'][0]['voice_direction'], 'Thuyết minh ngoài khung hình · SFX: lá cây')
+        self.assertTrue(st['scenes'][0]['audit']['passed'])
+        self.assertEqual(st['scenes'][0]['audit']['sections_found'], 10)
 
 
 if __name__ == '__main__':
     unittest.main()
+
 
 

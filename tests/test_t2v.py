@@ -804,108 +804,228 @@ class YouTubeDirectFallbackTests(unittest.TestCase):
 
 
 class DirectorPromptAndVoiceTests(unittest.TestCase):
-    def test_select_scene_characters_filters_multi_cast_and_preserves_style(self):
+    def test_select_scene_characters_filters_multi_cast_and_preserves_global_consistency(self):
         cast = (
-            'Lục: 26 years old, sturdy man wearing a dark blue quilted vest. '
-            'Mận: 20 years old, young pregnant woman wearing a dark brown tunic. '
-            'Tám Cân: overweight man wearing a brown fedora, gold tooth. '
-            'Cụ Khoan: 79-year-old frail elder with long white beard. '
+            'Lục: 26 years old, sturdy man wearing a dark blue quilted vest.\n'
+            'Mận: 20 years old, young pregnant woman wearing a dark brown tunic.\n'
+            'Tám Cân: overweight man wearing a brown fedora, gold tooth.\n'
+            'Cụ Khoan: 79-year-old frail elder with long white beard.\n'
+            'Environment & Era: 1960s Northern Vietnam rural hillside at midnight under pale moonlight.\n'
+            'Narrator Voice: Warm deep Northern Vietnamese male storyteller, measured eerie cadence.\n'
             'Visual style: Live-action 35mm Vietnamese period cinema, 24fps.'
         )
-        # Scene with only Lục and Mận must NOT inject Tám Cân or Cụ Khoan
+        # Scene with only Lục and Mận keeps them + global Environment/Narrator/Style, excludes Tám Cân & Cụ Khoan
         s_pair = t2v._select_scene_characters(cast, 'Lục grips a lantern while guiding Mận up the misty hill.')
         self.assertIn('Lục:', s_pair)
         self.assertIn('Mận:', s_pair)
+        self.assertIn('Environment & Era:', s_pair)
+        self.assertIn('Narrator Voice:', s_pair)
         self.assertIn('Visual style:', s_pair)
         self.assertNotIn('Tám Cân', s_pair)
         self.assertNotIn('Cụ Khoan', s_pair)
 
-        # Pure establishing shot with no named characters keeps only Visual style
+        # Pure establishing shot with no named characters keeps global environment/narrator/style only
         s_hill = t2v._select_scene_characters(cast, 'Low-angle tracking shot over a misty hill as mimosa leaves fold shut.')
+        self.assertIn('Environment & Era:', s_hill)
         self.assertIn('Visual style:', s_hill)
         self.assertNotIn('Lục:', s_hill)
         self.assertNotIn('Tám Cân', s_hill)
 
-    def test_format_scene_prompt_native_voice_vs_silent_and_anti_static_motion(self):
+    def test_format_scene_prompt_emits_all_10_sections_native_voice_and_silent_mode(self):
         cast = (
             'Lục: 26yo sturdy man in dark blue quilted vest.\n'
             'Mận: 20yo pregnant woman in dark brown tunic.\n'
+            'Tám Cân: man in brown fedora.\n'
             'Visual style: Ultra-realistic cinematic film photography, 24fps.'
         )
         card = t2v.SceneCard(
             title='SCENE 1: Đêm trên đồi trinh nữ',
-            prompt='[0-4s] Ultra-realistic cinematic film photography of Lục stepping carefully through midnight mist, mimosa leaves folding shut. [4-8s] Camera pushes in as Lục whispers urgently to Mận.',
+            prompt='[0.0s-4.0s] Ultra-realistic cinematic film photography of Lục stepping carefully through midnight mist, mimosa leaves folding shut. [4.0s-8.0s] Camera pushes in as Lục whispers urgently to Mận.',
             narration='Mận, nắm chặt tay anh... đừng quay lại nhìn.',
-            voice_direction="Lục thì thầm gấp gáp, nhấn 'đừng quay lại' · SFX: gió đêm, lá trinh nữ khép lại",
+            voice_direction="Lục thoại trực tiếp khớp khẩu hình, thì thầm gấp gáp, nhấn 'đừng quay lại' · SFX: gió đêm, lá trinh nữ khép lại",
             duration=8,
         )
         muse_prompt = t2v.format_scene_prompt_for_web(
             card, characters=cast, aspect_ratio='16:9', duration=8, include_voice=True,
         )
-        self.assertNotIn('film photography', muse_prompt.lower())
-        self.assertIn('live-action 35mm cinema motion footage', muse_prompt)
-        self.assertIn('AUDIO & VIETNAMESE VOICE DIRECTION:', muse_prompt)
-        self.assertIn('Mận, nắm chặt tay anh... đừng quay lại nhìn.', muse_prompt)
-        self.assertIn("nhấn 'đừng quay lại'", muse_prompt)
-        self.assertIn('strictly NOT a static image or slideshow', muse_prompt)
+        # All 10 mandatory headings present in order
+        for num, label in t2v.DIRECTOR_PROMPT_SECTIONS:
+            self.assertIn(f'{num}. {label}:', muse_prompt)
+        # Static photo wording sanitized outside Negative Constraints
+        parsed = t2v.parse_director_sections(muse_prompt)
+        self.assertEqual(len(parsed), 10)
+        pos_body = '\n'.join(v for k, v in parsed.items() if k != 9)
+        self.assertNotIn('film photography', pos_body.lower())
+        self.assertIn('live-action 35mm cinema motion footage', pos_body)
+        # Verbatim Vietnamese dialogue, emphasis & lip-sync vs off-screen rule preserved
+        self.assertIn('Mận, nắm chặt tay anh... đừng quay lại nhìn.', parsed[7])
+        self.assertIn("nhấn 'đừng quay lại'", parsed[7])
+        self.assertIn('off-screen narrator voice-over', parsed[7])
+        self.assertIn('Lục:', parsed[3])
+        self.assertNotIn('Tám Cân:', parsed[3])
+        self.assertIn('No static images', parsed[9])
+        self.assertIn('no slideshow effect', parsed[9])
+        self.assertIn('Duration: 8s', parsed[10])
+        self.assertIn('24fps fluid live-action cinematic video', parsed[10])
+        # Formatted output must pass the 11-point Quality Audit!
+        au = t2v.audit_director_prompt(muse_prompt, narration=card.narration, duration=8, include_voice=True)
+        self.assertTrue(au['passed'], f'Expected formatted prompt to pass audit: {au}')
+        self.assertEqual(au['sections_found'], 10)
 
-        # Silent visual-only mode strips embedded AUDIO & VIETNAMESE VOICE section and never leaks narration
-        card_with_embedded = t2v.SceneCard(
+        # Silent visual-only mode on a pre-structured 10-section prompt scrubs voice & enforces silent sections 7, 9, 10
+        structured_card = t2v.SceneCard(
             title='SCENE 2',
-            prompt='[0-4s] Tracking shot of Lục running.\nAUDIO & VIETNAMESE VOICE: Lục shouts: "Chạy mau!" SFX: footsteps.',
-            narration='Chạy mau!',
+            prompt=muse_prompt,
+            narration=card.narration,
             duration=8,
         )
         silent_prompt = t2v.format_scene_prompt_for_web(
-            card_with_embedded, characters=cast, aspect_ratio='16:9', duration=8, include_voice=False,
+            structured_card, characters=cast, aspect_ratio='16:9', duration=8, include_voice=False,
         )
-        self.assertNotIn('AUDIO & VIETNAMESE VOICE', silent_prompt)
-        self.assertNotIn('Chạy mau!', silent_prompt)
-        self.assertIn('ambient SFX only without spoken dialogue', silent_prompt)
+        silent_parsed = t2v.parse_director_sections(silent_prompt)
+        self.assertEqual(len(silent_parsed), 10)
+        self.assertNotIn('Mận, nắm chặt tay anh', silent_prompt)
+        self.assertIn('strictly NO spoken dialogue', silent_parsed[7])
+        self.assertIn('keep mouths closed', silent_parsed[7])
+        self.assertIn('no spoken dialogue', silent_parsed[9].lower())
+        self.assertIn('no spoken dialogue', silent_parsed[10].lower())
 
-    def test_storyboard_system_prompt_enforces_beats_and_forbids_static_photo(self):
+    def test_storyboard_system_prompt_enforces_10_sections_6_roles_and_11_point_audit(self):
         p_voice = t2v._storyboard_system_prompt('6', 'cinematic', '16:9', 10, native_voice=True)
-        self.assertIn('[0-3s]', p_voice)
-        self.assertIn('AUDIO & VIETNAMESE VOICE:', p_voice)
-        self.assertIn('film photography', p_voice)  # explicitly listed in forbidden rule
-        self.assertIn('voice_direction', p_voice)
+        self.assertIn('6 vai trò', p_voice)
+        self.assertIn('Tính chính xác của kịch bản', p_voice)
+        self.assertIn('Single continuous shot', p_voice)
+        self.assertIn('Multi-shot sequence', p_voice)
+        self.assertIn('KIỂM ĐỊNH CHẤT LƯỢNG BẮT BUỘC', p_voice)
+        self.assertIn('khớp khẩu hình', p_voice.lower() if 'khớp khẩu hình' in p_voice.lower() else 'đồng bộ khẩu hình')
+        self.assertIn('KHÔNG mấp máy môi', p_voice)
+        for num, label in t2v.DIRECTOR_PROMPT_SECTIONS:
+            self.assertIn(f'{num}. {label}:', p_voice)
 
         p_silent = t2v._storyboard_system_prompt('6', 'cinematic', '16:9', 10, native_voice=False)
-        self.assertIn('AMBIENT SFX:', p_silent)
-        self.assertNotIn('AUDIO & VIETNAMESE VOICE:', p_silent)
+        self.assertIn('strictly NO spoken dialogue', p_silent)
+        self.assertNotIn('Native Vietnamese voice-over', p_silent)
 
-    def test_enhance_scenes_with_director_ai_rewrites_static_scene_with_voice_direction(self):
+    def test_audit_director_prompt_catches_static_terms_shot_conflict_and_speech_overflow(self):
+        # 1. Sample template scenes must pass the 11-point audit with high scores
+        _, sample_scenes = t2v.parse_prompt_txt(t2v.SAMPLE_PROMPT_TEMPLATE, default_duration=8)
+        self.assertEqual(len(sample_scenes), 3)
+        for sc in sample_scenes:
+            au = t2v.audit_director_prompt(sc.prompt, narration=sc.narration, duration=sc.duration, include_voice=True)
+            self.assertTrue(au['passed'], f'Sample scene failed audit: {sc.title} -> {au}')
+            self.assertEqual(au['sections_found'], 10)
+            self.assertEqual(au['shot_mode'], 'single_continuous')
+
+        # 2. Static photography prompt fails with clear issues
+        bad_static = t2v.audit_director_prompt(
+            'Ultra-realistic cinematic film photography of a misty hill at midnight.',
+            narration='Đêm khuya thanh vắng.',
+            duration=8,
+            include_voice=True,
+        )
+        self.assertFalse(bad_static['passed'])
+        self.assertLess(bad_static['score'], 60)
+        self.assertTrue(any('ảnh tĩnh' in x for x in bad_static['issues']))
+
+        # 3. Contradictory Single continuous shot + Multi-shot sequence is flagged as conflict
+        conflict_prompt = sample_scenes[0].prompt.replace(
+            '6. Camera Direction: Single continuous shot;',
+            '6. Camera Direction: Single continuous shot combined with Multi-shot sequence;',
+        )
+        bad_conflict = t2v.audit_director_prompt(
+            conflict_prompt, narration=sample_scenes[0].narration, duration=8, include_voice=True,
+        )
+        self.assertFalse(bad_conflict['passed'])
+        self.assertEqual(bad_conflict['shot_mode'], 'conflict')
+        self.assertTrue(any('Mâu thuẫn' in x for x in bad_conflict['issues']))
+
+        # 4. Very long Vietnamese speech on a 5s shot flags duration overflow
+        long_vi = (
+            'Đêm nay trăng sáng vằng vặc trên đồi trinh nữ, từng bước chân của Lục và Mận vang lên giòn tan trên sỏi đá '
+            'khi sương lạnh tràn về khắp thung lũng mờ ảo phía sau lưng hai người.'
+        )
+        est = t2v.estimate_vietnamese_speech_seconds(long_vi)
+        self.assertGreater(est, 12.0)
+        overflow_au = t2v.audit_director_prompt(sample_scenes[0].prompt, narration=long_vi, duration=5, include_voice=True)
+        self.assertTrue(any('dài hơn thời lượng cảnh' in x for x in overflow_au['issues']))
+
+    def test_parse_storyboard_json_coerces_dict_sections_and_auto_extends_speech_duration(self):
+        long_line = (
+            'Trong đêm rằm tĩnh mịch trên sườn đồi đầy sương trắng, Lục nắm chặt bàn tay run rẩy của Mận, '
+            'khẽ nhắc vợ bước thật chậm qua những khóm trinh nữ đang khép lá vì gió lạnh.'
+        )
+        fake_raw = json.dumps({
+            'video_title': 'Đồi Trinh Nữ',
+            'characters_description': 'Lục: 26yo man.\nEnvironment & Era: 1960s rural hill.',
+            'scenes': [{
+                'title': 'SCENE 1: Đêm sương trên đồi',
+                'prompt_sections': {
+                    '1': 'Opening suspense beat on the misty hillside.',
+                    '2': 'Live-action 35mm cinema motion footage, cool moonlight palette.',
+                    '3': 'Lục and Mận climbing the damp dirt path under moonlight.',
+                    '4': f'[0.0s-8.0s] Lục guides Mận forward as mimosa leaves fold; narrator speaks: "{long_line}"',
+                    '5': 'Steady footsteps bending wet grass, billowing fog, folding mimosa leaves.',
+                    '6': 'Single continuous shot; low-angle tracking shot moving beside them with soft parallax.',
+                    '7': f'Off-screen Northern Vietnamese narrator (characters keep mouths closed): "{long_line}" SFX: wind, rustling leaves.',
+                    '8': 'Pair rounds the ridge toward the lantern glow ahead.',
+                    '9': 'No static image, no slideshow, no unintended lip movement, no on-screen text.',
+                    '10': 'Duration: 15s; Aspect ratio: 16:9; Single continuous shot; 24fps live-action video.',
+                },
+                'narration': long_line,
+                'voice_direction': 'Thuyết minh ngoài khung hình · SFX: gió đêm',
+                'duration': 6,  # intentionally too short for long_line -> must auto-extend!
+            }],
+        }, ensure_ascii=False)
+        logs: list[str] = []
+        title, chars, scenes = t2v._parse_storyboard_json(
+            fake_raw, target_duration=6, used='gemini-2.5-flash', native_voice=True, log=logs.append,
+        )
+        self.assertEqual(title, 'Đồi Trinh Nữ')
+        self.assertEqual(len(scenes), 1)
+        self.assertIn('1. Scene Context:', scenes[0].prompt)
+        self.assertIn('10. Technical Specifications:', scenes[0].prompt)
+        # Duration automatically extended so Vietnamese narration is never rushed/truncated
+        self.assertGreaterEqual(scenes[0].duration, 14)
+        self.assertTrue(any('Kiểm định chất lượng: 1/1 đạt chuẩn' in m for m in logs))
+
+    def test_enhance_scenes_with_director_ai_rewrites_static_scene_to_10_section_standard(self):
+        _, sample_scenes = t2v.parse_prompt_txt(t2v.SAMPLE_PROMPT_TEMPLATE, default_duration=8)
+        ten_sec_prompt = sample_scenes[0].prompt
         scenes = [
             t2v.SceneCard(
                 title='SCENE 1: Đồi trinh nữ',
                 prompt='Ultra-realistic cinematic film photography of a misty hill at midnight.',
                 narration='Đêm rằm trên đồi trinh nữ lạnh buốt.',
-                duration=10,
+                duration=8,
             ),
         ]
         fake_resp = json.dumps({
-            'characters_description': 'Lục: 26yo sturdy man in dark blue vest.\nVisual style: Live-action 35mm Vietnamese cinema.',
+            'characters_description': 'Lục: 26yo sturdy man in dark blue vest.\nEnvironment & Era: 1960s misty hill.\nVisual style: Live-action 35mm Vietnamese cinema.',
             'scenes': [{
                 'index': 0,
                 'title': 'SCENE 1: Bước chân trên đồi trinh nữ',
-                'prompt': '[0-4s] Low-angle tracking shot through drifting mist as boots brush mimosa leaves folding shut. [4-10s] Camera rises to Lục glancing cautiously.\nAUDIO & VIETNAMESE VOICE: Deep Northern Vietnamese male narrator, slow eerie cadence: "Đêm rằm trên đồi trinh nữ lạnh buốt." SFX: night wind, folding leaves.',
-                'narration': 'Đêm rằm trên đồi trinh nữ lạnh buốt.',
-                'voice_direction': 'Giọng kể nam trầm chậm rãi · SFX: gió đêm, lá trinh nữ khép lại',
-                'duration': 10,
+                'prompt': ten_sec_prompt,
+                'narration': sample_scenes[0].narration,
+                'voice_direction': 'Thuyết minh ngoài khung hình · SFX: gió đêm, lá trinh nữ khép lại',
+                'duration': 8,
             }],
         }, ensure_ascii=False)
         with patch('t2v._call_gemini', return_value=(fake_resp, 'gemini-2.5-flash')):
             new_chars, updated = t2v.enhance_scenes_with_director_ai(
-                'Old chars', scenes, indices=[0], target_duration=10, native_voice=True,
+                'Old chars', scenes, indices=[0], target_duration=8, native_voice=True,
                 llm_provider='gemini', llm_api_key='gkey',
             )
         self.assertIn('Live-action 35mm Vietnamese cinema', new_chars)
-        self.assertIn('[0-4s]', updated[0].prompt)
-        self.assertIn('AUDIO & VIETNAMESE VOICE:', updated[0].prompt)
+        self.assertIn('1. Scene Context:', updated[0].prompt)
+        self.assertIn('7. Voice & Sound Direction:', updated[0].prompt)
+        self.assertIn('10. Technical Specifications:', updated[0].prompt)
         self.assertIn('lá trinh nữ khép lại', updated[0].voice_direction)
+        au = t2v.audit_director_prompt(updated[0].prompt, narration=updated[0].narration, duration=updated[0].duration, include_voice=True)
+        self.assertTrue(au['passed'])
 
 
 if __name__ == '__main__':
     unittest.main()
+
 
 

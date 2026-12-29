@@ -428,6 +428,25 @@ input[type="range"].warn-range { accent-color: var(--warning); }
   color: #fff; font-family: var(--font-mono); font-size: 11px; font-weight: 700;
 }
 .scene-body { padding: 12px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+.audit-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 8px; border-radius: 8px; font-size: 10.5px; font-weight: 700;
+  border: 1px solid var(--border); background: var(--card); min-width: 0;
+}
+.audit-bar.ok {
+  border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.1); color: var(--success);
+}
+.audit-bar.warn {
+  border-color: rgba(245, 158, 11, 0.5); background: rgba(245, 158, 11, 0.11); color: var(--warning);
+}
+.audit-bar.err {
+  border-color: rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.11); color: var(--error);
+}
+.sc-dur {
+  background: rgba(0, 0, 0, 0.7); color: #fff; border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 6px; padding: 1px 5px; font-family: var(--font-mono); font-size: 11px; font-weight: 700; cursor: pointer;
+}
+.sc-dur option { background: var(--card); color: var(--fg); }
 .overflow-menu {
   border-radius: 11px; border: 1px solid var(--border); background: var(--bg);
   padding: 9px; display: flex; flex-wrap: wrap; gap: 7px;
@@ -823,7 +842,7 @@ _BODY = r"""
                 <button id="t2v-mode-dora" type="button" onclick="setT2vAudioMode('dora')" class="seg-btn" title="Prompt chỉ tạo hình ảnh chuyển động + SFX nền (không lời thoại), DoRa tự lồng tiếng Việt bằng giọng bạn chọn">🔊 DoRa lồng tiếng</button>
               </div>
             </div>
-            <span id="t2v-mode-hint" class="muted" style="font-size:11px">Prompt chia nhịp chuyển động [0-3s]... + chỉ đạo thoại Việt, khẩu hình &amp; SFX cho muse.ai</span>
+            <span id="t2v-mode-hint" class="muted" style="font-size:11px">Chuẩn Đạo diễn 10 mục mặc định · Kiểm định 11 tiêu chí · Thoại Việt khớp khẩu hình/thuyết minh &amp; SFX</span>
           </div>
         </div>
 
@@ -832,7 +851,7 @@ _BODY = r"""
             <div class="row" style="gap:7px">
               <button id="t2v-merge-btn" type="button" onclick="startT2vMerge()" class="btn btn-green btn-sm">Ghép MP4 (0/0)</button>
               <button type="button" onclick="importT2vClips()" class="btn btn-cyan btn-sm">Nạp clip về</button>
-              <button id="t2v-enhance-btn" type="button" onclick="enhanceT2vScenes(null)" class="btn btn-sm" title="Nâng cấp toàn bộ cảnh hiện có thành Kịch bản Đạo diễn chuyển động mượt + chỉ đạo thoại Việt">✦ Chuốt Đạo diễn</button>
+              <button id="t2v-enhance-btn" type="button" onclick="enhanceT2vScenes(null)" class="btn btn-sm" title="Nâng cấp &amp; tự kiểm định toàn bộ cảnh hiện có lên Chuẩn Đạo diễn 10 mục (chống ảnh tĩnh + 4 lớp chuyển động + thoại Việt chuẩn)">✦ Chuốt Đạo diễn</button>
               <button type="button" onclick="openWeb('https://muse.ai')" class="btn btn-sm">Mở muse.ai</button>
               <button type="button" onclick="openWeb('https://labs.google/fx/tools/flow')" class="btn btn-sm">Flow</button>
               <button id="t2v-gen-btn" type="button" onclick="startT2vGenerate(null)" class="btn btn-sm">▶ Tạo API</button>
@@ -1976,8 +1995,8 @@ function renderT2vPage(force = false) {
   document.getElementById('t2v-mode-muse').classList.toggle('active', museVoiceOn);
   document.getElementById('t2v-mode-dora').classList.toggle('active', !museVoiceOn);
   document.getElementById('t2v-mode-hint').textContent = museVoiceOn
-    ? 'Prompt Đạo diễn chia nhịp [0-3s]... + thoại tiếng Việt, nhấn nhá, khẩu hình & SFX cho muse.ai'
-    : 'Prompt hình ảnh chuyển động thuần + SFX nền · DoRa tự lồng tiếng Việt bằng giọng ở Phòng Giọng nói';
+    ? 'Chuẩn Đạo diễn 10 mục mặc định · Kiểm định 11 tiêu chí · Thoại Việt khớp khẩu hình/thuyết minh & SFX'
+    : 'Chuẩn Đạo diễn 10 mục (Hình ảnh chuyển động thuần + SFX nền) · DoRa tự lồng tiếng từ Phòng Giọng nói';
 
   const voiceBadge = ts.add_narration ? ' · Lồng Việt' : ` · Âm gốc ${Math.round((ts.orig_audio_vol ?? 1) * 100)}%`;
   const post = `${ts.aspect_ratio} · ${ts.resolution}${voiceBadge}` + (ts.burn_subtitles ? ' + Sub' : '');
@@ -2012,7 +2031,10 @@ function renderT2vPage(force = false) {
   // Only re-render scene DOM when structural data changed (avoid breaking user typing inside inputs)
   const editingScene = document.activeElement && document.activeElement.closest('#storyboard-grid');
   const sig = t2vView + '|' + JSON.stringify(t.scenes.map(s => [
-    s.index, s.status, s.video_url, s.error, s.title.length, s.prompt.length, s.narration.length, (s.voice_direction || '').length,
+    s.index, s.status, s.video_url, s.error, s.duration,
+    s.title.length, s.prompt.length, s.narration.length, (s.voice_direction || '').length,
+    s.audit ? s.audit.score : 0, s.audit ? s.audit.sections_found : 0, s.audit ? (s.audit.passed ? 1 : 0) : 0,
+    s.audit ? s.audit.est_speech_sec : 0,
   ]));
   if (force || (!editingScene && sig !== lastBoardSig)) {
     lastBoardSig = sig;
@@ -2023,10 +2045,10 @@ function renderT2vPage(force = false) {
 async function setT2vAudioMode(mode) {
   if (mode === 'muse') {
     await patchT2vSettings({ native_voice_prompt: true, add_narration: false, orig_audio_vol: 1.0 });
-    toast('🎙 Đã bật chế độ Muse tạo giọng & SFX (giữ 100% âm gốc khi ghép MP4)!', 'ok');
+    toast('🎙 Đã bật chế độ Muse tạo giọng & SFX (Chuẩn 10 mục · giữ 100% âm gốc khi ghép MP4)!', 'ok');
   } else {
     await patchT2vSettings({ native_voice_prompt: false, add_narration: true, orig_audio_vol: 0.25 });
-    toast('🔊 Đã bật chế độ DoRa lồng tiếng (Prompt hình ảnh thuần + DoRa tự đọc Việt)!', 'ok');
+    toast('🔊 Đã bật chế độ DoRa lồng tiếng (Chuẩn 10 mục hình ảnh thuần + DoRa tự đọc Việt)!', 'ok');
   }
 }
 
@@ -2049,16 +2071,33 @@ function renderStoryboardCards() {
     </div>`;
     return;
   }
+  const baseDurs = (CAT && Array.isArray(CAT.t2v_durations) && CAT.t2v_durations.length)
+    ? CAT.t2v_durations
+    : [5, 8, 10, 15, 20, 30];
   wrap.innerHTML = scenes.map((sc, i) => {
     const isErr = sc.status.includes('Lỗi') || sc.status.includes('✕');
     const stColor = sc.has_video ? 'var(--success)' : (isErr ? 'var(--error)' : 'var(--warning)');
+    const durVal = Number(sc.duration || 8);
+    const durChoices = Array.from(new Set([...baseDurs, durVal])).sort((a, b) => a - b);
+    const durOpts = durChoices.map(d => `<option value="${d}"${d === durVal ? ' selected' : ''}>${d}s</option>`).join('');
+    const au = sc.audit || { score: 0, passed: false, sections_found: 0, est_speech_sec: 0, shot_mode: 'unspecified', issues: [] };
+    const issues = Array.isArray(au.issues) ? au.issues : [];
+    const auCls = au.passed ? 'ok' : (au.score >= 55 ? 'warn' : 'err');
+    const shotTag = au.shot_mode === 'single_continuous' ? '1-shot' : (au.shot_mode === 'multi_shot' ? 'Multi-shot' : (au.shot_mode === 'conflict' ? 'Mâu thuẫn shot' : ''));
+    const speechTag = au.est_speech_sec > 0 ? `Thoại ~${au.est_speech_sec}s/${durVal}s` : '';
+    const auRight = au.passed
+      ? [shotTag, speechTag].filter(Boolean).join(' · ')
+      : (issues[0] || 'Bấm ✦ Đạo diễn để chuẩn hóa');
+    const auTitle = issues.length
+      ? 'Kiểm định 11 tiêu chí Đạo diễn:\n• ' + issues.join('\n• ')
+      : `Đạt chuẩn Đạo diễn 10 mục (${au.score}/100đ)${speechTag ? ' · ' + speechTag : ''}`;
     return `
       <div class="scene-card ${sc.has_video ? 'ready' : (isErr ? 'err' : '')}" data-sc-idx="${i}">
         <div class="scene-media art-${(i % 4) + 1}">
           ${sc.has_video ? `<video muted preload="metadata" src="${esc(sc.video_url)}#t=0.1"></video>` : ''}
           <div class="scene-media-top">
             <span class="media-tag">Cảnh ${String(i + 1).padStart(2, '0')}</span>
-            <span class="media-tag">${sc.duration}s</span>
+            <select class="sc-dur" title="Thời lượng riêng cho cảnh này (giây)" onchange="onSceneDurationChange(this)">${durOpts}</select>
           </div>
           <div class="scene-media-bot">
             <span class="media-tag" style="color:${stColor}">${esc(sc.status)}</span>
@@ -2074,13 +2113,17 @@ function renderStoryboardCards() {
               <button type="button" onclick="deleteT2vScene(${i})" class="btn btn-xs btn-danger-soft" title="Xóa cảnh">×</button>
             </div>
           </div>
-          <textarea class="txa sc-prompt" style="min-height:98px;font-size:11.5px;line-height:1.45" placeholder="Kịch bản Đạo diễn theo nhịp [0-3s] [3-6s]... hành động, góc máy, biểu cảm &amp; chỉ đạo thoại tiếng Việt cho muse.ai…" oninput="scheduleT2vSync()">${esc(sc.prompt)}</textarea>
-          <input type="text" class="inp sc-narr" style="padding:6px 9px;font-size:11.5px" placeholder="Lời thoại / lời dẫn tiếng Việt (dùng cho giọng Muse &amp; phụ đề .SRT)…" value="${esc(sc.narration)}" oninput="scheduleT2vSync()" />
-          <input type="text" class="inp sc-vdir" style="padding:5px 9px;font-size:11px;color:var(--link)" placeholder="🎙 Chỉ đạo giọng &amp; SFX (VD: Thì thầm gấp gáp, nhấn 'đừng quay lại' · SFX: gió đêm, lá khép)…" value="${esc(sc.voice_direction || '')}" oninput="scheduleT2vSync()" />
+          <div class="audit-bar ${auCls}" title="${esc(auTitle)}">
+            <span style="white-space:nowrap">${au.passed ? '✓' : '⚠'} ${au.sections_found}/10 mục · ${au.score}đ</span>
+            <span class="trunc" style="font-weight:600;opacity:0.92;max-width:62%;text-align:right">${esc(auRight)}</span>
+          </div>
+          <textarea class="txa sc-prompt" style="min-height:142px;font-family:var(--font-mono);font-size:11px;line-height:1.45" placeholder="Chuẩn Đạo diễn 10 mục: 1. Scene Context → 4. Timed Visual &amp; Audio Timeline [0.0s-3.0s]... → 7. Voice &amp; Sound Direction → 10. Technical Specifications…" oninput="scheduleT2vSync()" onblur="syncT2vAll('soft')">${esc(sc.prompt)}</textarea>
+          <input type="text" class="inp sc-narr" style="padding:6px 9px;font-size:11.5px" placeholder="Lời thoại / lời dẫn tiếng Việt giữ nguyên văn (dùng cho giọng Muse &amp; phụ đề .SRT)…" value="${esc(sc.narration)}" oninput="scheduleT2vSync()" onblur="syncT2vAll('soft')" />
+          <input type="text" class="inp sc-vdir" style="padding:5px 9px;font-size:11px;color:var(--link)" placeholder="🎙 Chỉ đạo giọng (khớp khẩu hình / thuyết minh ngoài khung hình) &amp; SFX theo giây…" value="${esc(sc.voice_direction || '')}" oninput="scheduleT2vSync()" />
           ${sc.error ? `<div class="text-err" style="font-size:11px">${esc(sc.error)}</div>` : ''}
           <div class="row-between" style="gap:5px;margin-top:2px">
             <button type="button" onclick="copyScenePrompt(this, ${i})" class="btn btn-xs ${sc.has_video ? '' : 'btn-primary'} grow">📋 Copy Prompt</button>
-            <button type="button" onclick="enhanceT2vScenes([${i}])" class="btn btn-xs" title="Chuốt riêng cảnh này thành kịch bản Đạo diễn chuyển động + giọng thoại">✦ Đạo diễn</button>
+            <button type="button" onclick="enhanceT2vScenes([${i}])" class="btn btn-xs" title="Chuốt &amp; kiểm định riêng cảnh này lên Chuẩn Đạo diễn 10 mục">✦ Đạo diễn</button>
             <button type="button" onclick="pickSceneClip(${i})" class="btn btn-xs btn-cyan">Clip</button>
             <button type="button" onclick="startT2vGenerate([${i}])" class="btn btn-xs" title="Tạo riêng cảnh này bằng API">▶ API</button>
           </div>
@@ -2095,19 +2138,25 @@ function collectScenesFromDom() {
   return Array.from(cards).map((el, idx) => {
     const prev = STATE.t2v.scenes[idx] || {};
     const vdirEl = el.querySelector('.sc-vdir');
+    const durEl = el.querySelector('.sc-dur');
     return {
       title: el.querySelector('.sc-title').value,
       prompt: el.querySelector('.sc-prompt').value,
       narration: el.querySelector('.sc-narr').value,
       voice_direction: vdirEl ? vdirEl.value : (prev.voice_direction || ''),
-      duration: prev.duration || STATE.t2v_settings.duration || 8,
+      duration: durEl ? Number(durEl.value) : (prev.duration || STATE.t2v_settings.duration || 8),
     };
   });
 }
 
 function scheduleT2vSync() {
   clearTimeout(t2vSyncTimer);
-  t2vSyncTimer = setTimeout(syncT2vAll, 450);
+  t2vSyncTimer = setTimeout(() => syncT2vAll(false), 450);
+}
+
+async function onSceneDurationChange(selEl) {
+  if (selEl) selEl.blur();
+  await syncT2vAll(true);
 }
 
 async function syncT2vMeta() {
@@ -2117,7 +2166,7 @@ async function syncT2vMeta() {
   });
 }
 
-async function syncT2vAll() {
+async function syncT2vAll(refreshAfter = false) {
   const payload = {
     source_url: document.getElementById('t2v-source-inp').value,
     characters: document.getElementById('t2v-chars-inp').value,
@@ -2125,6 +2174,8 @@ async function syncT2vAll() {
   const sc = collectScenesFromDom();
   if (sc) payload.scenes = sc;
   await api('/api/t2v/sync', 'POST', payload);
+  if (refreshAfter === true) await refreshState(true);
+  else if (refreshAfter === 'soft') await refreshState(false);
 }
 
 async function pasteT2vSource() {
@@ -2177,8 +2228,8 @@ async function copyScenePrompt(btn, i) {
     btn.textContent = '✓ Đã copy';
     toast(
       res.include_voice
-        ? `✓ Đã copy Prompt Đạo diễn + Giọng Việt Cảnh ${i + 1} — dán thẳng sang muse.ai!`
-        : `✓ Đã copy Prompt hình ảnh Cảnh ${i + 1} — dán sang muse.ai / Flow!`,
+        ? `✓ Đã copy Prompt Đạo diễn 10 mục (+ Giọng Việt & SFX) Cảnh ${i + 1} — dán thẳng sang muse.ai!`
+        : `✓ Đã copy Prompt Đạo diễn 10 mục (Hình ảnh thuần) Cảnh ${i + 1} — dán sang muse.ai / Flow!`,
       'ok',
     );
     setTimeout(() => { btn.textContent = old; }, 1600);

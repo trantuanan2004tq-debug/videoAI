@@ -88,6 +88,7 @@ from t2v import (
     T2V_RESOLUTIONS,
     T2V_SCENE_COUNTS,
     T2V_VISUAL_STYLES,
+    audit_director_prompt,
     build_storyboard_from_source,
     enhance_scenes_with_director_ai,
     export_clean_prompts_txt,
@@ -464,21 +465,30 @@ class DoRaBackend:
 
     def _serialize_scenes(self) -> list[dict[str, Any]]:
         rows = []
+        inc_voice = bool(self.t2v_settings.get('native_voice_prompt', True))
         for idx, card in enumerate(self.t2v_scenes):
             vpath = card.video_path or ''
             has_vid = bool(vpath and Path(vpath).is_file())
+            dur = max(3, min(30, int(getattr(card, 'duration', 8) or 8)))
+            audit = audit_director_prompt(
+                card.prompt,
+                narration=card.narration,
+                duration=dur,
+                include_voice=inc_voice,
+            )
             rows.append({
                 'index': idx,
                 'title': card.title,
                 'prompt': card.prompt,
                 'narration': card.narration,
                 'voice_direction': getattr(card, 'voice_direction', ''),
-                'duration': int(getattr(card, 'duration', 8) or 8),
+                'duration': dur,
                 'status': card.status,
                 'error': card.error,
                 'video_path': vpath,
                 'has_video': has_vid,
                 'video_url': self.media_url(vpath) if has_vid else '',
+                'audit': audit,
             })
         return rows
 
@@ -1047,12 +1057,16 @@ class DoRaBackend:
                 new_cards: list[SceneCard] = []
                 for idx, raw in enumerate(payload['scenes']):
                     prev = self.t2v_scenes[idx] if idx < len(self.t2v_scenes) else None
+                    try:
+                        sc_dur = max(3, min(30, int(raw.get('duration') or (prev.duration if prev else default_dur))))
+                    except (TypeError, ValueError):
+                        sc_dur = prev.duration if prev else default_dur
                     new_cards.append(SceneCard(
                         title=str(raw.get('title') or f'SCENE {idx + 1}'),
                         prompt=str(raw.get('prompt') or ''),
                         narration=str(raw.get('narration') or ''),
                         voice_direction=str(raw.get('voice_direction') if 'voice_direction' in raw else (prev.voice_direction if prev else '')),
-                        duration=int(raw.get('duration') or (prev.duration if prev else default_dur)),
+                        duration=sc_dur,
                         video_path=str(raw.get('video_path') if 'video_path' in raw else (prev.video_path if prev else '')),
                         status=str(raw.get('status') if 'status' in raw else (prev.status if prev else 'Chưa chạy')),
                         error=str(raw.get('error') if 'error' in raw else (prev.error if prev else '')),
@@ -1099,18 +1113,20 @@ class DoRaBackend:
             card = self.t2v_scenes[idx]
             ts = self.t2v_settings
             inc_voice = bool(ts.get('native_voice_prompt', True))
+            dur = max(3, min(30, int(card.duration or ts.get('duration', 8) or 8)))
             text = format_scene_prompt_for_web(
                 card,
                 characters=self.t2v_characters,
                 prefix=str(ts.get('prefix', '')).strip(),
                 aspect_ratio=str(ts.get('aspect_ratio', '16:9')),
-                duration=int(card.duration or ts.get('duration', 8)),
+                duration=dur,
                 include_voice=inc_voice,
             )
+            copy_audit = audit_director_prompt(text, narration=card.narration, duration=dur, include_voice=inc_voice)
         _clipboard_set(text)
-        mode_note = 'Kịch bản Đạo diễn + Giọng Việt & SFX' if inc_voice else 'Hình ảnh chuyển động thuần (lồng tiếng DoRa)'
-        self._append_t2v_log(f'📋 Đã copy prompt Cảnh {idx + 1} ({mode_note}) — dán thẳng sang muse.ai / Flow!')
-        return {'text': text, 'include_voice': inc_voice}
+        mode_note = 'Chuẩn Đạo diễn 10 mục + Giọng Việt & SFX' if inc_voice else 'Chuẩn Đạo diễn 10 mục (Hình ảnh thuần — lồng tiếng DoRa)'
+        self._append_t2v_log(f'📋 Đã copy prompt Cảnh {idx + 1} ({mode_note} · {copy_audit["sections_found"]}/10 mục) — dán thẳng sang muse.ai / Flow!')
+        return {'text': text, 'include_voice': inc_voice, 'audit': copy_audit}
 
     def t2v_assign_clip(self, idx: int, clip_path: str) -> dict[str, Any]:
         p = Path(clip_path).expanduser().resolve()
@@ -1305,7 +1321,16 @@ class DoRaBackend:
                     self.t2v_last_merged = None
                     self.t2v_failed = False
                     self.t2v_progress = 100.0
-                    self.t2v_status = f'✓ Đã biên đạo {len(scenes)} cảnh Đạo diễn từ "{title[:40]}" — Copy thẳng sang muse.ai!'
+                    passed_cnt = sum(
+                        1 for sc in scenes
+                        if audit_director_prompt(
+                            sc.prompt,
+                            narration=sc.narration,
+                            duration=int(sc.duration or 8),
+                            include_voice=bool(ts.get('native_voice_prompt', True)),
+                        )['passed']
+                    )
+                    self.t2v_status = f'✓ Đã biên đạo {len(scenes)} cảnh chuẩn Đạo diễn 10 mục ({passed_cnt}/{len(scenes)} đạt chuẩn) từ "{title[:36]}" — Copy thẳng sang muse.ai!'
                     self._bump()
             except Cancelled as exc:
                 with self._lock:
@@ -1351,7 +1376,7 @@ class DoRaBackend:
             self.t2v_busy = True
             self.t2v_failed = False
             self.t2v_progress = 20.0
-            self.t2v_status = f'AI Đạo diễn đang chuốt chuyển động & giọng thoại cho {count_lbl} cảnh…'
+            self.t2v_status = f'AI Đạo diễn đang chuốt chuẩn 10 mục & kiểm định 11 tiêu chí cho {count_lbl} cảnh…'
             self._bump()
 
         def job():
@@ -1376,7 +1401,7 @@ class DoRaBackend:
                     self.t2v_scenes = updated_scenes
                     self.t2v_failed = False
                     self.t2v_progress = 100.0
-                    self.t2v_status = f'✓ Đã chuốt xong {count_lbl} cảnh chuẩn Kịch bản Đạo diễn Muse AI!'
+                    self.t2v_status = f'✓ Đã chuốt xong {count_lbl} cảnh chuẩn Đạo diễn 10 mục cho Muse AI!'
                     self._bump()
             except Cancelled as exc:
                 with self._lock:
